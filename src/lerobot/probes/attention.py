@@ -1100,8 +1100,18 @@ def probe_cli(cfg: ProbeAttentionConfig):
     adapter = ProbablePolicy.for_config(cfg, device, dataset=dataset)
     run(adapter, dataset, cfg, output_dir)
     logging.info(f"Done. Output saved to {output_dir}/")
+    if getattr(p, "enable_attention_budget", False):
+        # the budget reads the same capture and has no command of its own
+        from lerobot.probes import attention_budget
+
+        attention_budget.run(adapter, dataset, cfg, os.path.join(p.output_dir, "attention_budget"))
 
 
 if __name__ == "__main__":
     register_config_choices()
+    from lerobot.scripts.rl_offline import _extract_config_path_args, _preprocess_config_yaml
+
+    config_path, remaining = _extract_config_path_args(sys.argv[1:])
+    if config_path:
+        sys.argv = [sys.argv[0], *remaining, f"--config_path={_preprocess_config_yaml(config_path)}"]
     probe_cli()

@@ -410,6 +410,10 @@ class Trainer(ABC):
             from lerobot.rl.flux3.rl_flux3_trainer import Flux3Trainer
 
             return Flux3Trainer()
+        if policy_type == "tinyflux_rl":
+            from lerobot.rl.tinyflux.rl_tinyflux_trainer import TinyFluxTrainer
+
+            return TinyFluxTrainer()
         raise ValueError(
             f"No Trainer registered for policy type {policy_type!r}. "
             f"Add a new rl_<model>.py and register it in Trainer.for_config()."

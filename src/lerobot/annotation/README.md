@@ -83,6 +83,7 @@ M=lerobot.annotation.rebot
 uv run python -m $M.window_prepare <work>     # per window: sheets, signal plots, signals.csv, window.json (holds)
 # one Opus 5.5 agent per window, prompt = window name + "follow rebot/WINDOW_BRIEF.md" -> <work>/<window>/labels.json
 uv run python -m $M.window_assemble <work>    # table.json, mistakes.json, frames.csv (1 s look-ahead), review.md
+#   a validation pass takes its speed cuts from the training pass: window_assemble <work> <training work>/table.json
 uv run python -m $M.window_render <work>      # videos/<window>.mp4, labels burned in: what the user reviews
 uv run python -m $M.tip_motion <root> <episode> --segments <labels file>   # tip path measures of any segments
 ```

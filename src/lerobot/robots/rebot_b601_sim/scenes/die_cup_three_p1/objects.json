@@ -57,15 +57,15 @@
     "cap": 10.0,
     "miss_mm": 0.0,
     "grasp_miss_mm": 0.0,
-    "lift_mm": 55.6,
+    "lift_mm": 55.8,
     "hold_deg": -40.5,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     1.7,
-     0.3
+     1.4,
+     0.2
     ],
     "rel_mm": [
-     1.5,
+     -0.5,
      1.0,
      11.9
     ],
@@ -73,7 +73,7 @@
      0.0,
      0.0
     ],
-    "yaw_in_place_deg": 5.8,
+    "yaw_in_place_deg": 4.1,
     "place_moved_mm": 0.0
    },
    {
@@ -82,23 +82,23 @@
     "cap": 10.0,
     "miss_mm": 0.0,
     "grasp_miss_mm": 0.0,
-    "lift_mm": 55.6,
+    "lift_mm": 55.8,
     "hold_deg": -40.5,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     0.3,
-     0.6
+     0.4,
+     0.5
     ],
     "rel_mm": [
-     -4.2,
-     -17.1,
-     14.1
+     -7.3,
+     -17.0,
+     11.9
     ],
     "goal_mm": [
      0.0,
      0.0
     ],
-    "yaw_in_place_deg": -3.1,
+    "yaw_in_place_deg": -158.1,
     "place_moved_mm": 0.0
    },
    {
@@ -107,23 +107,23 @@
     "cap": 10.0,
     "miss_mm": 0.0,
     "grasp_miss_mm": 0.0,
-    "lift_mm": 55.7,
+    "lift_mm": 55.8,
     "hold_deg": -40.5,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     -0.4,
-     -0.4
+     0.0,
+     -0.0
     ],
     "rel_mm": [
-     1.2,
-     -0.1,
+     -0.0,
+     0.7,
      27.9
     ],
     "goal_mm": [
      0.0,
      0.0
     ],
-    "yaw_in_place_deg": 96.3,
+    "yaw_in_place_deg": 95.8,
     "place_moved_mm": 0.0
    }
   ],
@@ -173,14 +173,14 @@
      "why": "reached die_transport"
     },
     {
-     "t": 9.2,
+     "t": 9.17,
      "cursor": 2,
      "stage": "die_over",
      "reward": 0.2833,
      "why": "reached die_over"
     },
     {
-     "t": 9.2,
+     "t": 9.17,
      "cursor": 3,
      "stage": "die_over",
      "reward": 0.2833,
@@ -215,7 +215,7 @@
      "why": "stage die_2_approach"
     },
     {
-     "t": 19.44,
+     "t": 19.47,
      "cursor": 5,
      "stage": "die_2_contact",
      "reward": 0.4,
@@ -236,21 +236,21 @@
      "why": "stage die_2_lifted"
     },
     {
-     "t": 22.27,
+     "t": 22.24,
      "cursor": 6,
      "stage": "die_2_transport",
      "reward": 0.5667,
      "why": "reached die_2_transport"
     },
     {
-     "t": 24.44,
+     "t": 24.4,
      "cursor": 6,
      "stage": "die_2_over",
      "reward": 0.6167,
      "why": "reached die_2_over"
     },
     {
-     "t": 24.44,
+     "t": 24.4,
      "cursor": 7,
      "stage": "die_2_over",
      "reward": 0.6167,
@@ -285,7 +285,7 @@
      "why": "stage die_3_approach"
     },
     {
-     "t": 34.64,
+     "t": 34.67,
      "cursor": 9,
      "stage": "die_3_contact",
      "reward": 0.7333,
@@ -313,14 +313,14 @@
      "why": "reached die_3_transport"
     },
     {
-     "t": 39.67,
+     "t": 39.64,
      "cursor": 10,
      "stage": "die_3_over",
      "reward": 0.95,
      "why": "reached die_3_over"
     },
     {
-     "t": 39.67,
+     "t": 39.64,
      "cursor": 11,
      "stage": "die_3_over",
      "reward": 0.95,
@@ -360,7 +360,7 @@
       "drop": null,
       "off_desk": false,
       "basket_moved_m": 0.0,
-      "displaced_m": 0.1749
+      "displaced_m": 0.1764
      }
     },
     "die_2": {
@@ -369,7 +369,7 @@
      "drops": 0,
      "placed": true,
      "raw": {
-      "d_finger_surface_m": 0.1374,
+      "d_finger_surface_m": 0.1373,
       "contact": false,
       "lift_m": 0.0035,
       "d_basket_m": 0.0,
@@ -380,7 +380,7 @@
       "drop": null,
       "off_desk": false,
       "basket_moved_m": 0.0,
-      "displaced_m": 0.1596
+      "displaced_m": 0.1603
      }
     },
     "die_3": {
@@ -400,7 +400,7 @@
       "drop": null,
       "off_desk": false,
       "basket_moved_m": 0.0,
-      "displaced_m": 0.2882
+      "displaced_m": 0.2893
      }
     }
    },

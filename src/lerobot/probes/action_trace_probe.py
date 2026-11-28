@@ -2257,6 +2257,7 @@ def cli(cfg: ActionTraceProbeConfig):
 
 def main() -> None:
     # Same pre-parse machinery as rl_offline: register policy configs, strip inactive-model YAML fields.
+    import lerobot.rl.flux3.rl_flux3  # noqa: F401 — registers Flux3RLConfig
     import lerobot.rl.molmoact2.rl_molmoact2  # noqa: F401 — registers MolmoAct2RLConfig
     import lerobot.rl.pi05.rl_pi05  # noqa: F401 — registers PI05RLConfig
     from lerobot.robots import rebot_b601_follower, so_follower  # noqa: F401 — registers robot configs

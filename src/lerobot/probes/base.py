@@ -92,16 +92,22 @@ class ProbablePolicy(ABC):
         """
         Instantiate the right adapter for ``cfg.policy.type``.
 
-        Loads dataset (if not given), policy, and pre/post-processors via the
-        existing Trainer + policy factories, then wraps everything in the
-        matching adapter subclass.
+        Loads the dataset (if not given); the adapter's ``load`` builds the policy
+        and the pre/post-processors.
         """
-        from lerobot.policies.factory import make_policy
         from lerobot.probes.utils import load_probe_dataset
-        from lerobot.rl.rl_trainer import Trainer
 
         if dataset is None:
             dataset = load_probe_dataset(cfg)
+
+        adapter_cls = _adapter_for_type(getattr(cfg.policy, "type", None))
+        return adapter_cls.load(cfg, device, dataset)
+
+    @classmethod
+    def load(cls, cfg, device: torch.device, dataset) -> "ProbablePolicy":
+        """Policy and pre/post-processors via the Trainer + policy factories."""
+        from lerobot.policies.factory import make_policy
+        from lerobot.rl.rl_trainer import Trainer
 
         trainer = Trainer.for_config(cfg)
         preprocessor, postprocessor = trainer.make_processors(
@@ -116,8 +122,7 @@ class ProbablePolicy(ABC):
         policy.eval()
         policy.to(device)
 
-        adapter_cls = _adapter_for_type(getattr(cfg.policy, "type", None))
-        return adapter_cls(policy, preprocessor, postprocessor, device, cfg)
+        return cls(policy, preprocessor, postprocessor, device, cfg)
 
     # ── Action prediction ────────────────────────────────────────────────────
 
@@ -470,6 +475,9 @@ def _adapter_for_type(policy_type: str | None) -> type[ProbablePolicy]:
     if policy_type in ("molmoact2_rl", "molmoact2"):
         from lerobot.probes.adapters.molmoact2 import MolmoAct2Adapter
         return MolmoAct2Adapter
+    if policy_type in ("flux3_rl", "flux3"):
+        from lerobot.probes.adapters.flux3 import Flux3Adapter
+        return Flux3Adapter
     raise ValueError(
         f"No probe adapter registered for policy type {policy_type!r}. "
         f"Add one in lerobot/probes/adapters/ and register it in _adapter_for_type()."

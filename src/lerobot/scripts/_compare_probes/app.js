@@ -6,7 +6,7 @@ const L=window.ProbeCompare,h=L.h;
 const natural=(a,b)=>String(a).localeCompare(String(b),undefined,{numeric:true});
 const finite=x=>typeof x==='number'&&Number.isFinite(x);
 const HIDDEN=/spatial_memorization|jacobian|mem_temporal_attention|critic_value|value_distribution|future_visual_cases/i;
-const CAMERA={img_external_0:'external_0',img_external_1:'external_1',img_wrist_0:'wrist_0',depth:'depth'};
+const CAMERA={img_external_0:'external_0',img_external_1:'external_1',img_wrist_0:'wrist_0',depth:'depth',img_top:'top',img_wrist:'wrist'};
 
 /* One rule per probe id. parse(key) -> {facets:{Axis:value}} for a faceted output,
    {facets, extra:file} for a per-cell side file, or null for a flat card.
@@ -14,12 +14,20 @@ const CAMERA={img_external_0:'external_0',img_external_1:'external_1',img_wrist_
 const RULES={
  attention:{
   parse(key){const m=key.match(/^ep(\d+)_L(\d+)\/(.+)$/);if(!m)return null;const f={Episode:String(+m[1]),Layer:String(+m[2])};
-   const v=m[3].match(/^overlay_(img_external_0|img_external_1|img_wrist_0|depth)_(summary|heads)\.mp4$/);
-   if(v){f.Camera=CAMERA[v[1]];f.View=v[2]==='summary'?'mean over heads':'per head';return {facets:f};}
+   // flux3 has one overlay per camera and observation time: overlay_img_top_-1s_summary.mp4
+   const v=m[3].match(/^overlay_(img_external_0|img_external_1|img_wrist_0|depth|img_top|img_wrist)(?:_([+-]\d+s))?_(summary|heads)\.mp4$/);
+   if(v){f.Camera=CAMERA[v[1]];if(v[2])f.Time=v[2];f.View=v[3]==='summary'?'mean over heads':'per head';return {facets:f};}
    return {facets:f,extra:m[3]};},
-  order:{Camera:['external_0','external_1','wrist_0','depth'],View:['mean over heads','per head']},
+  order:{Camera:['external_0','external_1','wrist_0','depth','top','wrist'],Time:['+0s','-1s','-2s'],View:['mean over heads','per head']},
   extraLabel:f=>`Also for episode ${f.Episode}, layer ${f.Layer}`,
   wall:{axis:'Camera',columns:2}
+ },
+ future_video:{
+  parse(key){const m=key.match(/_frame(\d+)(_mistake)?\.mp4$/);if(!m)return null;return {facets:{Frame:m[1],Caption:m[2]?'mistakes are made':'no mistakes are made'}};},
+  order:{Caption:['no mistakes are made','mistakes are made']}
+ },
+ action_trace_sim:{
+  parse(key){const m=key.match(/^anchor\d+_ep(\d+)_fr(\d+)\.mp4$/);if(!m)return null;return {facets:{Episode:String(+m[1]),Frame:String(+m[2])}};}
  },
  sim:{
   parse(key){const m=key.match(/^([^/]+)\/videos\/ep(\d+)_(top|wrist|wrist_depth)\.mp4$/);if(!m)return null;return {facets:{Scene:m[1],'Sim episode':m[2],Camera:m[3]}};},

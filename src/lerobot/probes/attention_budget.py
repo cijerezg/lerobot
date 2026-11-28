@@ -164,6 +164,7 @@ from lerobot.probes.utils import (
     probe_frame_inputs,
     probe_image_stride,
     sample_episodes_evenly,
+    sample_frames_across_subtasks,
 )
 
 _EPS = 1e-12
@@ -211,8 +212,18 @@ _SEGMENT_COLORS = {
 _INK = "#0b0b0b"
 
 
+# Segments an adapter names itself (flux3: one row per snapshot and per state token), in order of appearance.
+_OTHER_COLORS = [
+    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b",
+    "#e377c2", "#7f7f7f", "#bcbd22", "#17becf", "#393b79", "#ad494a",
+]
+_other_color: dict[str, str] = {}
+
+
 def _color(name: str) -> str:
-    return _SEGMENT_COLORS.get(name, "#808080")
+    if name in _SEGMENT_COLORS:
+        return _SEGMENT_COLORS[name]
+    return _other_color.setdefault(name, _OTHER_COLORS[len(_other_color) % len(_OTHER_COLORS)])
 
 
 def _segment_columns(result, encoder_len: int) -> dict[str, list[int]]:
@@ -237,6 +248,10 @@ def _segment_columns(result, encoder_len: int) -> dict[str, list[int]]:
     for name, indices in (result.extras.get("image_patch_indices_by_segment") or {}).items():
         parent = str(name).split("_crop")[0]
         segments.setdefault(parent, []).extend(int(i) for i in indices)
+
+    # Columns an adapter names directly (flux3: text, future video, each state token, the action tokens).
+    for name, indices in (result.extras.get("column_segments") or {}).items():
+        segments[name] = [int(i) for i in indices]
 
     depth_segment = result.extras.get("depth_segment")
     if depth_segment:
@@ -985,10 +1000,15 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
     pointmap_config = getattr(cfg.policy, "pointmap_config", None)
     want_fd = bool(getattr(p, "budget_fd_sensitivity", False))
 
-    samples = sample_episodes_evenly(
-        dataset, int(getattr(p, "budget_n_frames_per_episode", None) or p.n_frames_per_episode),
-        p.max_episodes, p.random_seed, probe_image_stride(cfg),
-    )
+    if getattr(p, "n_frames_across_subtasks", None):
+        samples = sorted(sample_frames_across_subtasks(
+            dataset, int(p.n_frames_across_subtasks), p.random_seed, probe_image_stride(cfg),
+        ))
+    else:
+        samples = sample_episodes_evenly(
+            dataset, int(getattr(p, "budget_n_frames_per_episode", None) or p.n_frames_per_episode),
+            p.max_episodes, p.random_seed, probe_image_stride(cfg),
+        )
     if not samples:
         logging.warning("[attention_budget] no frames selected.")
         return

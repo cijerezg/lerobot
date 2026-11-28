@@ -1,0 +1,50 @@
+{
+ "shoulder_pan": {
+  "gain": 0.0,
+  "viscous": -0.2727,
+  "dry": 1.1239,
+  "inertia": 0.0651,
+  "offset": 0.0402,
+  "left_std": 0.513
+ },
+ "shoulder_lift": {
+  "gain": 0.9958,
+  "viscous": -2.8401,
+  "dry": 2.0842,
+  "inertia": 0.5109,
+  "offset": 1.015,
+  "left_std": 0.941
+ },
+ "elbow_flex": {
+  "gain": -0.0318,
+  "viscous": -1.8123,
+  "dry": 1.5759,
+  "inertia": 0.1638,
+  "offset": -6.8731,
+  "left_std": 1.377
+ },
+ "wrist_flex": {
+  "gain": 1.0547,
+  "viscous": 0.6093,
+  "dry": 0.0691,
+  "inertia": 0.0509,
+  "offset": -0.1369,
+  "left_std": 0.29
+ },
+ "wrist_yaw": {
+  "gain": 1.4279,
+  "viscous": 0.2962,
+  "dry": 0.0873,
+  "inertia": 0.0284,
+  "offset": 0.0397,
+  "left_std": 0.097
+ },
+ "wrist_roll": {
+  "gain": 5.6257,
+  "viscous": -0.0042,
+  "dry": 0.1068,
+  "inertia": 0.0074,
+  "offset": 0.0562,
+  "left_std": 0.075
+ }
+}

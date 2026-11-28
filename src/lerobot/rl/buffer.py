@@ -1745,7 +1745,7 @@ def concatenate_batch_transitions(
     }
 
     left_batch_transitions[ACTION] = torch.cat(
-        [left_batch_transitions[ACTION][:, :, :action_dim], right_batch_transition[ACTION]],
+        [left_batch_transitions[ACTION][..., :action_dim], right_batch_transition[ACTION]],
         dim=0,
     )
     left_batch_transitions["reward"] = torch.cat(

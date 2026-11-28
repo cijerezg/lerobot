@@ -57,6 +57,7 @@ ARM_BODIES = ("link1", "link2", "link3", "link4", "link5", "link6", "gripper_end
 DEPTH_UNITS_M = 1e-4
 DEPTH_MIN_M = 0.07
 DEPTH_MAX_M = 2.5
+BASE_FLEX_POS = (0.0, 0.0, 0.14)  # config.base_flex: the two hinges under the arm, at the height of the shoulder_lift axis
 START_RUN_IN_S = 0.3  # a start velocity (scene numeric start_vel): the arm moves at it for this long before the start pose
 
 
@@ -74,6 +75,26 @@ def from_qpos(qpos: np.ndarray) -> np.ndarray:
 def depth_sidecar(depth_m: np.ndarray) -> np.ndarray:
     kept = np.where((depth_m >= DEPTH_MIN_M) & (depth_m <= DEPTH_MAX_M), depth_m, 0.0)
     return np.round(kept / DEPTH_UNITS_M).astype(np.uint16)
+
+
+def twin_spec(scene, gravcomp: bool = True, base_flex: float | None = None, base_flex_damping: float = 15.0) -> mujoco.MjSpec:
+    """The scene file as the sim robot steps it (config fields of the same names)."""
+    spec = mujoco.MjSpec.from_file(str(scene))
+    if gravcomp:
+        for name in ARM_BODIES:
+            spec.body(name).gravcomp = 1.0
+    # Folded at the park pose the forearm sits 1 cm inside the base links (joint zero correction); as a contact the arm
+    # servos push against it with up to 17 N*m, where the follower's motors read about 0.
+    for name in ("link1", "link2"):
+        spec.add_exclude(bodyname1=name, bodyname2="link4")
+    if base_flex is not None:
+        base = spec.body("base_link")
+        base.gravcomp = 1.0
+        spec.add_exclude(bodyname1="world", bodyname2="base_link")  # the base stands on the desk; as a contact it holds the hinges still
+        for axis in ((1, 0, 0), (0, 1, 0)):
+            base.add_joint(name=f"base_flex_{'xy'[axis[1]]}", type=mujoco.mjtJoint.mjJNT_HINGE, pos=BASE_FLEX_POS, axis=axis,
+                           stiffness=base_flex, damping=base_flex_damping)
+    return spec
 
 
 class RebotB601Sim(Robot):
@@ -136,10 +157,7 @@ class RebotB601Sim(Robot):
     @check_if_already_connected
     def connect(self, calibrate: bool = True) -> None:
         scene = scene_path(self.config.scene)
-        spec = mujoco.MjSpec.from_file(str(scene))
-        if self.config.gravcomp:
-            for name in ARM_BODIES:
-                spec.body(name).gravcomp = 1.0
+        spec = twin_spec(scene, self.config.gravcomp, self.config.base_flex, self.config.base_flex_damping)
         self.model = spec.compile()
         self.model.opt.timestep = 1.0 / (self.config.fps * self.config.substeps)
         self._fingers = [self.model.actuator("joint_left").id, self.model.actuator("joint_right").id]
@@ -147,6 +165,7 @@ class RebotB601Sim(Robot):
             self.model.actuator_forcerange[self._fingers] = (-self.config.gripper_force_cap, self.config.gripper_force_cap)
         self.data = mujoco.MjData(self.model)
         self._q0 = int(self.model.jnt_qposadr[self.model.joint("joint1").id])
+        self._arm_dofs = [int(self.model.jnt_dofadr[self.model.joint(f"joint{i}").id]) for i in range(1, ARM_DOF + 1)]
         # A start layout's scene carries the arm's start pose (<custom><numeric name="start_deg">, follower degrees per motor;
         # scripts/sim_builders/tube_peg/build_tube_starts.py). None = every episode starts at the park pose.
         start = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_NUMERIC, "start_deg")
@@ -216,10 +235,12 @@ class RebotB601Sim(Robot):
         return from_qpos(self._qpos_robot()) - self._zero_deg
 
     def _present_torque(self) -> np.ndarray:
-        """Actuator torques in N*m. Arm: with gravcomp on they carry no gravity load, unlike the follower's. Gripper: the
-        finger forces as the motor torque, positive = squeezing (the follower's sign)."""
+        """Motor torques in N*m, as the follower reports them. Arm: the actuator torque plus the gravity load that gravcomp
+        takes off the actuators (qfrc_gravcomp; the twin's gravity torque matches the real one with gain 0.92-1.18 on
+        shoulder_lift / elbow_flex / wrist_flex, scripts/sim_builders/arm_torque). Gripper: the finger forces as the motor
+        torque, positive = squeezing (the follower's sign)."""
         force = self.data.actuator_force
-        return np.concatenate([force[:ARM_DOF], [-force[self._fingers].sum() * GRIPPER_M_PER_RAD / 2]])
+        return np.concatenate([force[:ARM_DOF] + self.data.qfrc_gravcomp[self._arm_dofs], [-force[self._fingers].sum() * GRIPPER_M_PER_RAD / 2]])
 
     def _renderer(self, cam: str) -> mujoco.Renderer:
         renderers = getattr(self._local, "renderers", None)

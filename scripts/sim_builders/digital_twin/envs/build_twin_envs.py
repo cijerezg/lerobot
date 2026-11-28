@@ -299,8 +299,13 @@ def copy_assets():
 
 # ---- a loaded layout model: poses by qpos, footprints, IK -------------------------------------------------------------------------
 class Scene:
-    def __init__(self, xml_path, bodies):
-        self.m = mujoco.MjModel.from_xml_path(str(xml_path))
+    def __init__(self, xml_path, bodies, robot=None):
+        """`robot` = dict(gravcomp, base_flex, base_flex_damping): the model as the sim robot steps it (twin_spec); None = the file as it is."""
+        if robot is None:
+            self.m = mujoco.MjModel.from_xml_path(str(xml_path))
+        else:
+            from lerobot.robots.rebot_b601_sim.rebot_b601_sim import twin_spec
+            self.m = twin_spec(xml_path, **robot).compile()
         self.m.opt.timestep = 1.0 / (FPS * SUBSTEPS)
         self.d = mujoco.MjData(self.m)
         self.q0 = int(self.m.jnt_qposadr[self.m.joint("joint1").id])

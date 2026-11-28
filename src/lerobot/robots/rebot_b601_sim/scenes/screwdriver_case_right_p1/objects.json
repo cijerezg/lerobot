@@ -39,20 +39,20 @@
     "cap": 10.0,
     "miss_mm": 0.0,
     "grasp_miss_mm": 0.0,
-    "lift_mm": 58.6,
+    "lift_mm": 58.7,
     "hold_deg": -15.6,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     1.9,
-     0.9
+     1.3,
+     0.4
     ],
     "rel_mm": [
-     9.5,
-     -22.1,
+     5.9,
+     -21.8,
      4.5
     ],
     "goal_mm": [
-     10.0,
+     6.0,
      -22.0
     ],
     "yaw_in_place_deg": 90.0,
@@ -148,7 +148,7 @@
     "drop": null,
     "off_desk": false,
     "basket_moved_m": 0.0,
-    "displaced_m": 0.2703
+    "displaced_m": 0.2679
    }
   }
  }

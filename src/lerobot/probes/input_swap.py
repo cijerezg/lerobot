@@ -139,6 +139,8 @@ from lerobot.configs.train import TrainRLServerPipelineConfig
 from lerobot.probes.base import ProbablePolicy
 from lerobot.probes.manifest import Metric, Panel, write_index
 from lerobot.probes.utils import (
+    COMMAND_HISTORY_KEY,
+    MOTOR_TORQUE_KEY,
     as_image,
     build_episode_index,
     joint_names_for_dim,
@@ -149,6 +151,7 @@ from lerobot.probes.utils import (
     probe_image_stride,
     register_config_choices,
     sample_episodes_evenly,
+    sample_frames_across_subtasks,
 )
 from lerobot.utils.action_smoothing import apply_butterworth_filter
 from lerobot.utils.constants import OBS_EFFORT, OBS_STATE, OBS_VELOCITY
@@ -162,18 +165,21 @@ from lerobot.utils.utils import init_logging
 # the bit order of the cube.
 FACTOR_LETTERS = {
     "state": "S", "image": "I", "subtask": "T", "state_history": "P", "image_history": "H", "depth": "D",
-    "velocity": "V", "tip_target": "X", "gripper_torque": "G",
+    "velocity": "V", "tip_target": "X", "gripper_torque": "G", "torque": "Q",
 }
 FACTOR_WORDS = {
     "state": "state", "image": "images", "subtask": "subtask text",
     "state_history": "past states", "image_history": "past images", "depth": "depth",
-    "velocity": "velocity", "tip_target": "tip target", "gripper_torque": "gripper torque",
+    "velocity": "velocity", "tip_target": "tip target", "gripper_torque": "gripper torque", "torque": "torque",
 }
 INTERACTION_NAMES = {2: "two_way", 3: "three_way", 4: "four_way", 5: "five_way"}
 # Switches that select observation keys; the subtask switch selects the prompt text.
-OBS_FACTORS = ("state", "image", "state_history", "image_history", "depth", "velocity", "tip_target", "gripper_torque")
-# The prompt columns of probe_frame_inputs and the switch each one belongs to.
-PROMPT_COLUMN_FACTORS = {VELOCITY_KEY: "velocity", TIP_TARGET_KEY: "tip_target", GRIPPER_TORQUE_LEVEL_KEY: "gripper_torque"}
+OBS_FACTORS = ("state", "image", "state_history", "image_history", "depth", "velocity", "tip_target", "gripper_torque", "torque")
+# The prompt columns of probe_frame_inputs and the switch each one belongs to (motor torque: flux3's state tokens).
+PROMPT_COLUMN_FACTORS = {
+    VELOCITY_KEY: "velocity", TIP_TARGET_KEY: "tip_target", GRIPPER_TORQUE_LEVEL_KEY: "gripper_torque",
+    MOTOR_TORQUE_KEY: "torque",
+}
 DEFAULT_FACTORS = "state,image,subtask"
 DONOR_KINDS = ("same_episode", "matched", "random")
 # A same-episode donor sits at least this far from the anchor in time: closer frames
@@ -186,7 +192,7 @@ MATCH_GRIPPER_TOL = 25.0
 # before its state-follow ratio is read; below it the ratio is a division by noise.
 STATE_FOLLOW_MIN_STD = 0.05
 
-FACTOR_COLORS = {"state": "#1f77b4", "image": "#2ca02c", "subtask": "#ff7f0e", "state_history": "#9467bd", "image_history": "#17becf", "depth": "#8c564b", "velocity": "#e377c2", "tip_target": "#bcbd22", "gripper_torque": "#7f7f7f"}
+FACTOR_COLORS = {"state": "#1f77b4", "image": "#2ca02c", "subtask": "#ff7f0e", "state_history": "#9467bd", "image_history": "#17becf", "depth": "#8c564b", "velocity": "#e377c2", "tip_target": "#bcbd22", "gripper_torque": "#7f7f7f", "torque": "#d62728"}
 INTERACTION_COLORS = ["#bbbbbb", "#777777", "#444444", "#222222"]  # two-way, three-way, ... in the shares figure
 REF_COLOR = "#000000"
 ALL_DONOR_COLOR = "#d62728"
@@ -345,6 +351,8 @@ def _factor_keys(obs: dict, cube: Cube) -> tuple[dict[str, list[str]], list[str]
                 claim(factor, key)
             else:
                 fixed.append(key)   # the clause stays the anchor's
+        elif name == f"probe_complementary.{COMMAND_HISTORY_KEY}":
+            claim("state", key)   # flux3: the commands before the frame move with the positions
         elif name in (OBS_VELOCITY, OBS_EFFORT):
             fixed.append(key)   # the raw motor columns: the prompt reads the smoothed columns above, not these
         else:
@@ -407,12 +415,11 @@ def _choose_donors(table: dict, anchor_gidx: int, fps: float, rng: np.random.Ran
     state = table["state"][position]
     same = np.flatnonzero(table["episode"] == episode)
     other = np.flatnonzero(table["episode"] != episode)
-    if other.size == 0:
-        raise ValueError("input_swap needs at least two episodes for matched/random donors")
-
     far = same[np.abs(table["frame"][same] - frame) >= SAME_EPISODE_MIN_GAP_S * fps]
     if far.size == 0:
         far = same[same != position]
+    if other.size == 0:  # a one-episode dataset: matched / random donors come from the far frames of the episode
+        other = far
     same_pos = int(rng.choice(far))
 
     arm = slice(0, state.shape[0] - 1)
@@ -1454,6 +1461,8 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
         anchors = [anchor for anchor, _ in pairs]
     elif explicit:
         anchors = [_snap(grid, idx) for idx in explicit]
+    elif getattr(p, "n_frames_across_subtasks", None):
+        anchors = [g for _, _, g in sample_frames_across_subtasks(dataset, int(p.n_frames_across_subtasks), seed, stride)]
     else:
         n_per_episode = int(getattr(p, "input_swap_n_frames_per_episode", None) or p.n_frames_per_episode)
         anchors = [g for _, _, g in sample_episodes_evenly(dataset, n_per_episode, p.max_episodes, seed, stride)]
@@ -1673,6 +1682,7 @@ def cli(cfg: InputSwapProbeConfig):
 
 
 def main() -> None:
+    import lerobot.rl.flux3.rl_flux3  # noqa: F401 — registers Flux3RLConfig
     import lerobot.rl.molmoact2.rl_molmoact2  # noqa: F401 — registers MolmoAct2RLConfig
     import lerobot.rl.pi05.rl_pi05  # noqa: F401 — registers PI05RLConfig
     from lerobot.robots import rebot_b601_follower, so_follower  # noqa: F401 — registers robot configs

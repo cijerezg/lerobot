@@ -95,6 +95,11 @@ def makedirs(*paths: str) -> None:
 # Active dropout is zero; `metadata_steering` intentionally varies this deployment input.
 DEPLOYMENT_METADATA = {"quality": 5, "mistake": False, "speed": 5}
 
+# Rows a flux3 frame carries next to VELOCITY_KEY (`probe_complementary.*`): the motor torques of
+# the state window and the commands before the frame.
+MOTOR_TORQUE_KEY = "motor_torque"
+COMMAND_HISTORY_KEY = "command_history"
+
 _PACK_DROPOUT_FIELDS = (
     "subtask_dropout",
     "metadata_dropout",
@@ -172,6 +177,9 @@ def load_probe_dataset(cfg) -> LeRobotDataset:
             cfg.dataset.root = sources[0].root
             logging.info(f"[probe] dataset.root unset; using sources[0]: {cfg.dataset.root}")
 
+    if cfg.policy.type == "flux3_rl":
+        # make_dataset would return the policy's 45-frame window per index; the probes read single frames
+        return load_extra_dataset(cfg.dataset.repo_id, cfg.dataset.root)
     dataset = make_dataset(cfg)
     dataset.delta_timestamps = None
     dataset.delta_indices = None
@@ -478,6 +486,7 @@ def register_config_choices() -> None:
     from lerobot.robots import rebot_b601_follower, so_follower  # noqa: F401 — robot configs
     from lerobot.teleoperators import rebot_102_leader, so_leader  # noqa: F401 — teleop configs
 
+    import lerobot.rl.flux3.rl_flux3  # noqa: F401 — registers Flux3RLConfig
     import lerobot.rl.molmoact2.rl_molmoact2  # noqa: F401 — registers MolmoAct2RLConfig
     import lerobot.rl.pi05.rl_pi05  # noqa: F401 — registers PI05RLConfig
 
@@ -715,6 +724,18 @@ def probe_frame_inputs(
     for key, column in prompt_columns(dataset, cfg).items():
         obs[f"probe_complementary.{key}"] = column[global_idx][None]
 
+    if cfg.policy.type == "flux3_rl":
+        # The state tokens: position, velocity and torque at each observation time, and the
+        # commands before the frame (the anchor of the delta actions).
+        from lerobot.probes.adapters.flux3 import frame_windows
+
+        state_window, commands = frame_windows(dataset, cfg.policy, global_idx)
+        n_joints = commands.shape[-1]
+        obs["history.observation.state"] = state_window[None, :-1, :n_joints]
+        obs[f"probe_complementary.{VELOCITY_KEY}"] = state_window[None, :, n_joints : 2 * n_joints]
+        obs[f"probe_complementary.{MOTOR_TORQUE_KEY}"] = state_window[None, :, 2 * n_joints :]
+        obs[f"probe_complementary.{COMMAND_HISTORY_KEY}"] = commands[None]
+
     result = {
         "obs": obs,
         "gt_actions": gt_actions,
@@ -880,6 +901,35 @@ def sample_episodes_evenly(
     return samples
 
 
+def sample_frames_across_subtasks(dataset, n_frames: int, seed: int, stride: int = 1) -> list[tuple[int, int, int]]:
+    """*n_frames* random frames, drawn from each labelled subtask in turn so every subtask is covered.
+
+    Returns list of (episode_idx, frame_idx_in_episode, global_idx), snapped to the stride grid.
+    """
+    ep_to_indices = build_episode_index(dataset)
+    subtasks = _dataset_subtask_indices(dataset)
+    by_subtask: dict[int, list[tuple[int, int]]] = {}
+    for ep_idx, indices in ep_to_indices.items():
+        for pos, global_idx in enumerate(indices):
+            subtask = int(subtasks[global_idx])
+            if subtask >= 0:
+                by_subtask.setdefault(subtask, []).append((ep_idx, pos))
+
+    rng = np.random.RandomState(seed)
+    pools = [[frames[i] for i in rng.permutation(len(frames))] for _, frames in sorted(by_subtask.items())]
+    samples: list[tuple[int, int, int]] = []
+    seen: set[int] = set()
+    while len(samples) < n_frames and any(pools):
+        for pool in pools:
+            if pool and len(samples) < n_frames:
+                ep_idx, pos = pool.pop()
+                _, fr_idx, global_idx = _snap_position(dataset, ep_to_indices[ep_idx], pos, stride)
+                if global_idx not in seen:
+                    seen.add(global_idx)
+                    samples.append((ep_idx, fr_idx, global_idx))
+    return samples
+
+
 def sample_mistake_windows(
     dataset,
     gt_metadata: dict[int, dict],
@@ -962,6 +1012,9 @@ def sample_action_inspector_frames(dataset, probe_cfg, stride: int = 1) -> list[
             _, frame_idx, global_idx = _snap_position(dataset, indices, min(frame, len(indices) - 1), stride)
             samples.append((episode_idx, frame_idx, global_idx))
         return samples
+    n_frames = getattr(probe_cfg, "n_frames_across_subtasks", None)
+    if n_frames:
+        return sorted(sample_frames_across_subtasks(dataset, int(n_frames), int(probe_cfg.random_seed), stride))
     for episode_idx in sorted(ep_to_indices):
         if wanted and episode_idx not in wanted:
             continue

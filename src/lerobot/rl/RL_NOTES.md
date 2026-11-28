@@ -2,10 +2,12 @@
 
 Generic value-based RL training for LeRobot.  
 MolmoAct2 is the active policy; the PI05 trainer is still registered for the online and inference
-entry points but `rl_offline.py` accepts `molmoact2_rl` and `flux3_rl` only. All model-specific logic is isolated
+entry points but `rl_offline.py` accepts `molmoact2_rl`, `flux3_rl` and `tinyflux_rl` only. All model-specific logic is isolated
 behind the `Trainer` ABC. `flux3_rl` (`rl/flux3/`, FLUX 3 Action) is an actor-only finetune: no critic, no
 probes, no runtime yet; its trainer installs its own buffer columns in the `prepare_buffer(buffer, cfg)` hook,
-which `rl_offline.py` calls once per source buffer after loading (no-op for the other trainers). Project-level docs live in `docs/` (see `docs/README.md`).
+which `rl_offline.py` calls once per source buffer after loading (no-op for the other trainers). `tinyflux_rl`
+(`rl/tinyflux/`, SAC on chunk-level transitions, `docs/notes/tinyflux.md`) uses the same hook and returns no
+processors; built 2026-11-28, not run through `rl_offline.py` yet. Project-level docs live in `docs/` (see `docs/README.md`).
 
 ---
 

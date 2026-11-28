@@ -1,0 +1,5 @@
+{
+ "_source": "calib_wrist.py on outputs/analysis/agent_policy_2026-11-27/real_readonly_01 + views_01.json (2026-11-27): 5 hand-held views, table planes, fingertip",
+ "end_to_wrist": [[-0.10019, -0.199799, 0.974701, -0.072192], [-0.994517, -0.009378, -0.10415, 0.015982], [0.029949, -0.979792, -0.197764, 0.054937], [0.0, 0.0, 0.0, 1.0]],
+ "table_z": -0.018
+}

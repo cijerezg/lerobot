@@ -353,6 +353,9 @@ class ProbeConfig:
     mode: str = "all"  # "collect" | "plot" | "all"
     max_episodes: int | None = 5
     n_frames_per_episode: int = 128
+    # When set, input swap, attention budget and action trace take this many random frames in
+    # total, drawn from each subtask in turn, instead of their per-episode samplers.
+    n_frames_across_subtasks: int | None = None
     random_seed: int = 42
     timestep: float = 0.5  # single diffusion timestep used by all probes
     # Every per-probe frame / episode / seed / label knob below defaults to None, meaning
@@ -502,7 +505,7 @@ class ProbeConfig:
     # anchors x 3 forwards of batch 2^k.
     input_swap_n_frames_per_episode: int | None = None
     # The switches, comma-separated in bit order, from state / image / subtask /
-    # state_history / image_history / depth / velocity / tip_target. A history switch needs
+    # state_history / image_history / depth / velocity / tip_target / torque (flux3). A history switch needs
     # memory on; a history with no switch of its own travels with the stream it remembers;
     # depth, velocity and tip target without their own switch stay the anchor's
     # (probes/input_swap.py).

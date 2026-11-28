@@ -27,3 +27,5 @@ training or probe path; the probe suite does not import it.
 | `weight_change/` | which layers' weights moved most between base MolmoAct2 and a checkpoint? relative change per block and per part (attention, MLP, cross attention, modulation) | 2026-11-24 |
 | `flux3_smoke/` | does FLUX 3 Action load and predict inside the fork's environment, and what does one chunk cost (latency, memory)? base trunk + fresh rebot heads, noise inputs | 2026-11-26 |
 | `flux3_layer_change/` | after a short full-model finetune of FLUX 3 Action, in which layers do the representations (and weights) differ from the base? same frames, noise and flow time through both | 2026-11-26 |
+| `time_distributions/` | how do the training time distributions of MolmoAct2 (Beta) and FLUX 3 (shifted logistic for actions, logit-normal for video) compare on one noise-level axis? density + cumulative plot from the config defaults | 2026-11-27 |
+| `agent_policy/` | can an LLM agent do a table task on the rebot by calling pose / gripper / camera commands itself, with no learned policy? session server with the Agent as Policy command set, sim rig | 2026-11-27 |

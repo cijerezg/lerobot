@@ -87,6 +87,7 @@ class Pinch:
 def build(pairs):
     """Check scene: `pairs` = [(object body, generator, (x, y, yaw deg)), (place body, generator, (x, y, yaw deg))] flattened."""
     twin = V1.TwinText()
+    twin.asset_lines += SO.asset_lines()
     poses = {}
     for name, block, (x, y, yaw) in pairs:
         twin.bodies[name] = block
@@ -97,11 +98,37 @@ def build(pairs):
     return folder
 
 
-def run(folder, moves, cap=CAP_N, miss_mm=0.0, grasp_miss_mm=0.0, frames=None, poll=None, video=None):
+def top_pinches(m, d, pinch, mv, miss_mm=0.0, grasp_miss_mm=0.0):
+    """The points of one move in the state `d` (object xy and z, goal xy, the point before it, release height) and the fingers'
+    closing directions at the grasp and at the place, None when the top pinch does not reach every point of the move."""
+    body, place = m.body(mv["body"]).id, m.body(mv["place"]).id
+    kind = KINDS[SO.kind_of(mv["body"])]
+    xy0, z0 = d.xpos[body][:2] + np.array([grasp_miss_mm * 1e-3, 0.0]), float(d.xpos[body][2])
+    Rp = d.xmat[place].reshape(3, 3)
+    goal_xy = (d.xpos[place] + Rp @ np.array([*mv["at"], 0.0]))[:2] + np.array([miss_mm * 1e-3, 0.0])
+    release_z = float(d.xpos[place][2]) + kind["release_z"] + mv.get("up", 0.0)
+    back = xy0 - goal_xy
+    via_xy = goal_xy + back * min(1.0, VIA_M / np.linalg.norm(back)) if kind["carry_z"] > CARRY_Z else goal_xy
+    plan = None
+    for sign in (1.0, -1.0):  # the fingers may close either way round; take the one the wrist can also place with
+        a0 = yaw_of(d, body) + np.pi / 2
+        close0 = sign * np.array([np.cos(a0), np.sin(a0), 0.0]) if kind["across"] else None
+        a1 = yaw_of(d, place) + np.radians(mv["yaw"]) + np.pi / 2 if mv.get("yaw") is not None else None
+        close1 = sign * np.array([np.cos(a1), np.sin(a1), 0.0]) if a1 is not None else None
+        pinch.last = None
+        qs = [pinch(xy0, CARRY_Z, close0), pinch(xy0, kind["grasp_z"], close0), pinch(via_xy, kind["carry_z"], close1), pinch(goal_xy, kind["carry_z"], close1), pinch(goal_xy, release_z, close1)]
+        if all(q is not None for q in qs):
+            plan = (close0, close1)
+            break
+    return xy0, z0, goal_xy, via_xy, release_z, plan
+
+
+def run(folder, moves, cap=CAP_N, miss_mm=0.0, grasp_miss_mm=0.0, frames=None, poll=None, video=None, robot=None, grasp_z_mm=0.0, let_go=False):
     """`moves` = [dict(body, place, at=(x, y) of the object's origin in the place body's frame, yaw=the object's x axis in that
-    frame (deg; None = as it comes), up=extra release height (a nut onto the nut already on the pin))], done in order in one simulation. `miss_mm` / `grasp_miss_mm` = the tip is this far off along x at the place / at the grasp. `poll(model, data)` returns a callable run once per control tick. `video` = mp4 path: the whole run, top camera | wrist camera."""
+    frame (deg; None = as it comes), up=extra release height (a nut onto the nut already on the pin))], done in order in one simulation. `miss_mm` / `grasp_miss_mm` = the tip is this far off along x at the place / at the grasp. `poll(model, data)` returns a callable run once per control tick. `video` = mp4 path: the whole run, top camera | wrist camera. `robot` = V1.Scene's: step the model as the sim robot does.
+    `grasp_z_mm` = the tip is this far off in height at the grasp (negative = pressed into the table). `let_go` = the fingers open halfway along the carry and stay open."""
     bodies = [b for mv in moves for b in (mv["body"], mv["place"])]
-    scene = V1.Scene(folder / "scene.xml", bodies)
+    scene = V1.Scene(folder / "scene.xml", bodies, robot)
     m, d = scene.m, scene.d
     pinch = Pinch(folder, bodies)
     fingers = [m.actuator("joint_left").id, m.actuator("joint_right").id]
@@ -146,47 +173,39 @@ def run(folder, moves, cap=CAP_N, miss_mm=0.0, grasp_miss_mm=0.0, frames=None, p
     for mv in moves:
         body, place = m.body(mv["body"]).id, m.body(mv["place"]).id
         kind = KINDS[SO.kind_of(mv["body"])]
-        xy0, z0 = d.xpos[body][:2] + np.array([grasp_miss_mm * 1e-3, 0.0]), float(d.xpos[body][2])
         place_xy0 = d.xpos[place][:2].copy()
-        Rp = d.xmat[place].reshape(3, 3)
-        goal_xy = (d.xpos[place] + Rp @ np.array([*mv["at"], 0.0]))[:2] + np.array([miss_mm * 1e-3, 0.0])
-        release_z = float(d.xpos[place][2]) + kind["release_z"] + mv.get("up", 0.0)
-        back = xy0 - goal_xy
-        via_xy = goal_xy + back * min(1.0, VIA_M / np.linalg.norm(back)) if kind["carry_z"] > CARRY_Z else goal_xy
-        plan = None
-        for sign in (1.0, -1.0):  # the fingers may close either way round; take the one the wrist can also place with
-            a0 = yaw_of(d, body) + np.pi / 2
-            close0 = sign * np.array([np.cos(a0), np.sin(a0), 0.0]) if kind["across"] else None
-            a1 = yaw_of(d, place) + np.radians(mv["yaw"]) + np.pi / 2 if mv.get("yaw") is not None else None
-            close1 = sign * np.array([np.cos(a1), np.sin(a1), 0.0]) if a1 is not None else None
-            pinch.last = None
-            qs = [pinch(xy0, CARRY_Z, close0), pinch(xy0, kind["grasp_z"], close0), pinch(via_xy, kind["carry_z"], close1), pinch(goal_xy, kind["carry_z"], close1), pinch(goal_xy, release_z, close1)]
-            if all(q is not None for q in qs):
-                plan = (close0, close1)
-                break
+        xy0, z0, goal_xy, via_xy, release_z, plan = top_pinches(m, d, pinch, mv, miss_mm, grasp_miss_mm)
         assert plan is not None, f"no top pinch for {mv}"
         close0, close1 = plan
         pinch.last = None
         bias[:] = 0.0
         reach(xy0, CARRY_Z, close0, VT.OPEN_DEG, 2.0, f"over {mv['body']}")
         fix(xy0, CARRY_Z, close0, VT.OPEN_DEG)
-        reach(xy0, kind["grasp_z"], close0, VT.OPEN_DEG, 1.0)
-        reach(xy0, kind["grasp_z"], close0, CLOSE_DEG, 0.7)
+        grasp_z = kind["grasp_z"] + grasp_z_mm * 1e-3
+        reach(xy0, grasp_z, close0, VT.OPEN_DEG, 1.0)
+        reach(xy0, grasp_z, close0, CLOSE_DEG, 0.7)
         k0 = len(force)
-        reach(xy0, kind["grasp_z"], close0, CLOSE_DEG, 0.5, f"closed on {mv['body']}")
+        reach(xy0, grasp_z, close0, CLOSE_DEG, 0.5, f"closed on {mv['body']}")
         reach(xy0, CARRY_Z, close0, CLOSE_DEG, 1.0)
         lift = float(d.xpos[body][2]) - z0
         hold_force = float(np.median(force[k0:]))
         hold_deg = float(d.qpos[scene.q0 + 6] / VT.SLIDE_OPEN * VT.GRIPPER_DEG_OPEN)
-        reach(via_xy, kind["carry_z"], close1, CLOSE_DEG, 2.0)
-        reach(goal_xy, kind["carry_z"], close1, CLOSE_DEG, 1.5)
-        fix(goal_xy, kind["carry_z"], close1, CLOSE_DEG)
-        off = d.xpos[body][:2] - goal_xy  # where the object sits in the grasp: correct the tip once
+        grip = CLOSE_DEG
+        if let_go:
+            half = (xy0 + via_xy) / 2
+            reach(half, kind["carry_z"], close1, grip, 1.0)
+            grip = VT.OPEN_DEG
+            reach(half, kind["carry_z"], close1, grip, 0.4)
+        reach(via_xy, kind["carry_z"], close1, grip, 1.0 if let_go else 2.0)
+        reach(goal_xy, kind["carry_z"], close1, grip, 1.5)
+        fix(goal_xy, kind["carry_z"], close1, grip)
+        held = float(d.xpos[body][2]) - z0 > 0.01
+        off = d.xpos[body][:2] - goal_xy if held else np.zeros(2)  # where the object sits in the grasp: correct the tip once
         tip_xy = goal_xy - off
-        reach(tip_xy, kind["carry_z"], close1, CLOSE_DEG, 0.7, f"{mv['body']} over {mv['place']}")
+        reach(tip_xy, kind["carry_z"], close1, grip, 0.7, f"{mv['body']} over {mv['place']}")
         for z in np.linspace(kind["carry_z"], release_z, 5)[1:]:
-            reach(tip_xy, z, close1, CLOSE_DEG, 0.4)
-        reach(tip_xy, release_z, close1, CLOSE_DEG, 0.3, f"{mv['body']} lowered")
+            reach(tip_xy, z, close1, grip, 0.4)
+        reach(tip_xy, release_z, close1, grip, 0.3, f"{mv['body']} lowered")
         reach(tip_xy, release_z, close1, VT.OPEN_DEG, 0.7)
         reach(tip_xy, kind["carry_z"], close1, VT.OPEN_DEG, 1.0)
         reach(tip_xy, kind["carry_z"], close1, VT.OPEN_DEG, 1.0, f"{mv['body']} released")
@@ -206,8 +225,8 @@ CHECK = [("die", SO.die_body(), (0.40, 0.20, 20)), ("dice_cup", SO.cup_body(), (
          ("plug_yellow", SO.plug_body("plug_yellow", "yellow"), (0.42, 0.06, 40)), ("plug_box", SO.plug_box_body(), (0.30, 0.10, 0)),
          ("screwdriver", SO.screwdriver_body(), (0.40, -0.08, 70)), ("screwdriver_case", SO.case_body(), (0.36, -0.20, -90)),
          ("nut", SO.nut_body(), (0.30, -0.06, 0)), ("nut_holder", SO.nut_holder_body(), (0.24, -0.14, 0))]
-PLUG_AT = {colour: ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2 - 0.006) for colour, (lo, hi) in SO._box_compartments().items()}  # in front of the plug already there
-DRIVER_AT = (0.010, -0.022)
+PLUG_AT = {colour: ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2 + SO.BOX_PLUG_Y) for colour, (lo, hi) in SO._box_compartments().items()}  # in front of the plugs already there
+DRIVER_AT = (SO.CASE_LANE_X[3], -0.022)  # a free lane with free lanes beside it
 MOVES = [dict(body="die", place="dice_cup", at=(0.0, 0.0)), dict(body="plug_yellow", place="plug_box", at=PLUG_AT["yellow"], yaw=0.0),
          dict(body="screwdriver", place="screwdriver_case", at=DRIVER_AT, yaw=90.0), dict(body="nut", place="nut_holder", at=(0.0, 0.0))]
 

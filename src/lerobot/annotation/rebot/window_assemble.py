@@ -1,6 +1,6 @@
 """The agents' window labels of a pass (annotation_rubric.md) -> one table, per-frame labels and a review page.
 
-    uv run python -m lerobot.annotation.rebot.window_assemble <work>
+    uv run python -m lerobot.annotation.rebot.window_assemble <work> [<table.json of another pass>]
 
 Reads every <work>/<name>/labels.json (+ window.json, signals.csv of `window_prepare`). Writes in <work>:
 
@@ -13,7 +13,8 @@ Reads every <work>/<name>/labels.json (+ window.json, signals.csv of `window_pre
 
 Fixed quality rules on top of the agent's call: a segment a mistake overlaps is not high; a release is high only
 when its move is. Speed level = terciles within the class over the segments of this folder (the frozen cuts of the
-rubric, section 3, are not made yet).
+rubric, section 3, are not made yet), or over the segments of the table given second (a validation pass takes the
+cuts of the training pass).
 """
 
 import json
@@ -56,7 +57,12 @@ for i, r in table.iterrows():
     quality.append("high" if good else None)
 table["quality"] = quality
 # a class with fewer than 30 segments has no cuts and gets no speed label (rubric section 3)
-table["level"] = table.groupby("class").speed.transform(lambda v: pd.qcut(v, 3, labels=["slow", "normal", "fast"]).astype(object) if len(v) >= 30 else None)
+reference = pd.read_json(sys.argv[2]) if len(sys.argv) > 2 else table
+levels = {}
+for name, v in reference.groupby("class").speed:
+    if len(v) >= 30:
+        levels[name] = v.quantile([1 / 3, 2 / 3]).values
+table["level"] = [["slow", "normal", "fast"][int(np.searchsorted(levels[c], v))] if c in levels else None for c, v in zip(table["class"], table.speed)]
 
 # per frame, a label describes the next 1 s (the action chunk): high = that second lies in high segments,
 # mistake = that second reaches into the mistaken motion (so the label starts 1 s before the motion and ends at the event)
@@ -70,7 +76,7 @@ for name, part in table.groupby("window"):
 per_frame = pd.DataFrame(per_frame)
 per_frame.to_csv(WORK / "frames.csv", index=False)
 
-lines = ["# Window labels", "", "Speed level = terciles within the class over the segments of this folder.", ""]
+lines = ["# Window labels", "", f"Speed level = terciles within the class over the segments of {sys.argv[2] if len(sys.argv) > 2 else 'this folder'}.", ""]
 for name, part in table.groupby("window"):
     lines += [f"## {name} (episode {part.episode.iloc[0]})", "",
               "| frames | text | cm/s | speed | quality | direct | back cm | pause s | turns | mistake |", "|---|---|---|---|---|---|---|---|---|---|"]

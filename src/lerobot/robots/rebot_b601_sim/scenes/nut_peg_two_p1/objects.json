@@ -48,24 +48,24 @@
     "cap": 10.0,
     "miss_mm": 0.0,
     "grasp_miss_mm": 0.0,
-    "lift_mm": 58.7,
+    "lift_mm": 59.0,
     "hold_deg": -20.6,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     1.1,
-     0.2
+     1.3,
+     -0.1
     ],
     "rel_mm": [
      0.1,
-     -0.2,
+     0.1,
      5.0
     ],
     "goal_mm": [
      0.0,
      0.0
     ],
-    "yaw_in_place_deg": -209.8,
-    "place_moved_mm": 0.3
+    "yaw_in_place_deg": 150.0,
+    "place_moved_mm": 0.1
    },
    {
     "body": "nut_2",
@@ -73,24 +73,24 @@
     "cap": 10.0,
     "miss_mm": 0.0,
     "grasp_miss_mm": 0.0,
-    "lift_mm": 58.8,
-    "hold_deg": -20.6,
+    "lift_mm": 59.1,
+    "hold_deg": -20.3,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     1.0,
-     -0.2
+     0.4,
+     -0.1
     ],
     "rel_mm": [
-     0.2,
      0.0,
+     -0.2,
      9.0
     ],
     "goal_mm": [
      0.0,
      0.0
     ],
-    "yaw_in_place_deg": -150.3,
-    "place_moved_mm": 0.2
+    "yaw_in_place_deg": 210.0,
+    "place_moved_mm": 0.0
    }
   ],
   "scorer": {
@@ -111,7 +111,7 @@
      "why": "stage approach_1"
     },
     {
-     "t": 4.4,
+     "t": 4.44,
      "cursor": 1,
      "stage": "contact_1",
      "reward": 0.1,
@@ -132,14 +132,14 @@
      "why": "stage lifted_1"
     },
     {
-     "t": 7.9,
+     "t": 7.87,
      "cursor": 2,
      "stage": "at_peg_1",
      "reward": 0.35,
      "why": "reached at_peg_1"
     },
     {
-     "t": 7.9,
+     "t": 7.87,
      "cursor": 3,
      "stage": "at_peg_1",
      "reward": 0.35,
@@ -240,7 +240,7 @@
    "raw": [
     {
      "level": 6,
-     "peg_offset_mm": 0.2,
+     "peg_offset_mm": 0.1,
      "depth_mm": 10.0,
      "lift_mm": 2.5,
      "upright": 1.0,

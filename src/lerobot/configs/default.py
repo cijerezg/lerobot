@@ -39,6 +39,8 @@ class OfflineDatasetSourceConfig:
     # Image stride of this root's replay cache when it differs from policy.image_stride. A corrections root
     # (30-frame episodes that repeat one image) is cached at 30: one image row per episode.
     image_stride: int | None = None
+    # tinyflux_rl: weight per reward term of this root; None = policy.reward_weights.
+    reward_weights: dict[str, float] | None = None
 
     def __post_init__(self) -> None:
         if not self.root:

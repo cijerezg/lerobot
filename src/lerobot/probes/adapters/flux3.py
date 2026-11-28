@@ -1,0 +1,402 @@
+"""
+FLUX 3 Action adapter for :class:`lerobot.probes.base.ProbablePolicy` (policy type ``flux3_rl``).
+
+The probes hand over frames of ``probes.utils.probe_frame_inputs``; the adapter builds the batch of
+``Flux3Trainer.build_inference_batch`` from them and calls the policy's own sampler.
+
+Where each capture reads the model:
+
+* The DiT has ``depth`` own-stream blocks per stream, then the joint blocks (``single_blocks``) over one
+  sequence: the text, then the future video, the image snapshots (oldest first), the action tokens and the
+  state tokens (oldest first). Representation layers count all of them (own-stream 0 .. depth - 1, joint
+  after); attention layers are joint block indices.
+* A capture reads one conditional DiT pass of one sampling step and stops the sampler after it.
+  Representations use the first step (pure noise). Attention maps ``timestep`` in [0, 1] onto the sampling
+  steps: 0 = first, 1 = last.
+* The start noise of a sample is the action noise and the future video noise. ``flow_noise_like`` returns
+  both in one row (action first), drawn as the policy draws them from a seed.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+import torchvision.transforms.functional as F_vision
+from torch import Tensor
+
+from lerobot.datasets.diverse_actor_selection import CAMERA_ROLE_MAP
+from lerobot.policies.flux3 import Flux3Policy, make_flux3_pre_post_processors
+from lerobot.policies.flux3.f3 import packing
+from lerobot.policies.flux3.processor_flux3 import ObservationHistoryNormalizerProcessorStep
+from lerobot.probes.base import AttentionCaptureResult, ProbablePolicy
+from lerobot.probes.utils import COMMAND_HISTORY_KEY, MOTOR_TORQUE_KEY, split_probe_complementary
+from lerobot.rl.flux3 import windows
+from lerobot.rl.flux3.inference import COMMAND_HISTORY
+from lerobot.rl.flux3.rl_flux3 import render_caption
+from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.motor_velocity import VELOCITY_KEY
+
+_WINDOWS: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def frame_windows(dataset, policy_cfg, global_idx: int) -> tuple[Tensor, Tensor]:
+    """One frame's state window [n_obs_steps, 21] and the commands before it [n_obs_steps, 7].
+
+    The columns the trainer installs in the buffer (``Flux3Trainer.prepare_buffer``), read once per root.
+    """
+    root = str(dataset.root)
+    if root not in _WINDOWS:
+        frames = windows.read_frames(dataset.root)
+        commands = np.stack(frames[ACTION]).astype(np.float32)
+        _WINDOWS[root] = (
+            windows.windows(windows.states(frames), frames, policy_cfg.obs_offsets),
+            windows.windows(commands, frames, range(-policy_cfg.n_obs_steps, 0)),
+        )
+    states, commands = _WINDOWS[root]
+    return torch.as_tensor(states[global_idx]), torch.as_tensor(commands[global_idx])
+
+
+class _PassDone(Exception):
+    """Raised after the DiT pass a capture reads: the rest of the sampling is not needed."""
+
+
+class Flux3Adapter(ProbablePolicy):
+    @classmethod
+    def load(cls, cfg, device: torch.device, dataset) -> "Flux3Adapter":
+        policy_cfg = cfg.policy
+        policy_cfg.device = device.type
+        policy_cfg.compile_model = False  # the captures hook the DiT's blocks
+        # the quantiles of the training roots, saved with the checkpoint's config
+        saved = json.loads((Path(policy_cfg.pretrained_path) / "config.json").read_text())
+        policy_cfg.normalization_stats = saved["normalization_stats"]
+        assert policy_cfg.camera_layout == "side_by_side" and policy_cfg.history_snapshots == policy_cfg.n_obs_steps
+        preprocessor, postprocessor = make_flux3_pre_post_processors(policy_cfg)
+        policy = Flux3Policy.from_pretrained(policy_cfg.pretrained_path, config=policy_cfg).to(device).eval()
+        return cls(policy, preprocessor, postprocessor, device, cfg)
+
+    @property
+    def chunk_size(self) -> int:
+        return int(self._cfg.policy.chunk_size)
+
+    @property
+    def action_dim(self) -> int:
+        return int(self._cfg.policy.action_dim)
+
+    # ── Inputs ───────────────────────────────────────────────────────────────
+
+    def _inputs(self, observations: list[dict], task_str: str, subtasks: list) -> dict:
+        """``Flux3Trainer.build_inference_batch`` before the preprocessor, one row per probe frame."""
+        cfg = self._cfg.policy
+        obs = {key: torch.cat([o[key] for o in observations]) for key in observations[0]}
+        obs, extra = split_probe_complementary(obs)
+        positions = torch.cat([obs[f"history.{OBS_STATE}"], obs[OBS_STATE][:, None]], dim=1).float()
+        inputs = {
+            "task": [render_caption(task_str, subtask, False, cfg.eval_speed) for subtask in subtasks],
+            OBS_STATE: torch.cat([positions, extra[VELOCITY_KEY], extra[MOTOR_TORQUE_KEY]], dim=2),
+            COMMAND_HISTORY: extra[COMMAND_HISTORY_KEY],
+        }
+        for camera in cfg.camera_order:
+            video = torch.cat([obs[f"history.{camera}"], obs[camera][:, None]], dim=1).float()
+            resized = F_vision.resize(video.flatten(0, 1), list(cfg.image_storage_size))
+            inputs[camera] = resized.unflatten(0, video.shape[:2])
+        return inputs
+
+    def _noise_shapes(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        cfg = self._cfg.policy
+        n_pred = self._policy.packer.predicted_latent_frames(cfg)
+        return (cfg.action_dim, cfg.chunk_size), (packing.LATENT_CHANNELS, n_pred, *cfg.future_latent_hw)
+
+    def flow_noise_like(self, n: int, seed: int, device: torch.device | None = None) -> Tensor:
+        """The start noise the policy draws from ``seed``, as one row [action, future video], on ``n`` rows."""
+        action_shape, video_shape = self._noise_shapes()
+        rng = torch.Generator().manual_seed(int(seed))
+        video = torch.randn(1, *video_shape, generator=rng)  # the policy's order: video first
+        action = torch.randn(1, *action_shape, generator=rng)
+        return torch.cat([action.flatten(1), video.flatten(1)], dim=1).expand(n, -1).contiguous()
+
+    def _split_noise(self, noise: Tensor | None) -> tuple[Tensor | None, Tensor | None]:
+        if noise is None:
+            return None, None  # the policy draws from its inference_seed
+        action_shape, video_shape = self._noise_shapes()
+        n_action = action_shape[0] * action_shape[1]
+        return noise[:, :n_action].reshape(-1, *action_shape), noise[:, n_action:].reshape(-1, *video_shape)
+
+    # ── Action prediction ────────────────────────────────────────────────────
+
+    def _predict(self, observations: list[dict], task_str: str, subtasks: list, noise: Tensor | None):
+        batch = self._preprocessor(self._inputs(observations, task_str, subtasks))
+        action_noise, video_noise = self._split_noise(noise)
+        with torch.no_grad():
+            norm = self._policy.predict_action_chunk(batch, noise=action_noise, video_noise=video_noise)
+        unnorm = self._postprocessor(norm)
+        return unnorm.float().cpu(), norm.float().cpu()
+
+    def predict_action_chunk(
+        self, obs, task_str, state=None, advantage=1.0, subtask=None, metadata=None, generator=None
+    ):
+        noise = None
+        if generator is not None:
+            action_shape, video_shape = self._noise_shapes()
+            size = int(np.prod(action_shape) + np.prod(video_shape))
+            noise = torch.randn(1, size, generator=generator, device=generator.device)
+        unnorm, norm = self._predict([obs], task_str, [subtask], noise)
+        return unnorm[0], norm[0], None
+
+    def predict_action_chunk_batch(
+        self, obs, task_str, subtasks, *, metadatas=None, noise=None, generator=None, inference_action_mode=None
+    ):
+        """One frame under several subtask texts."""
+        return self._predict([obs] * len(subtasks), task_str, subtasks, noise)
+
+    def predict_action_chunk_stacked(
+        self, observations, task_str, *, subtask=None, metadata=None, noise=None, inference_action_mode=None
+    ):
+        subtasks = subtask if isinstance(subtask, list) else [subtask] * len(observations)
+        return self._predict(observations, task_str, subtasks, noise)
+
+    def normalize_gt_actions(self, gt_actions: Tensor, state: Tensor | None) -> Tensor:
+        """The demonstration's commands as the model's targets. The delta of the first step is taken
+        from the measured position, not from the command before the frame (which the caller does not pass)."""
+        step = next(s for s in self._preprocessor.steps if isinstance(s, ObservationHistoryNormalizerProcessorStep))
+        commands = torch.cat([state[None, : gt_actions.shape[-1]], gt_actions]).float()
+        return step._normalized_commands(commands[None])[0].cpu()
+
+    # ── One DiT pass ─────────────────────────────────────────────────────────
+
+    def _layout(self, kwargs: dict) -> dict[str, tuple[int, int]]:
+        """Token spans of the joint sequence: the text, then each stream in the DiT's order."""
+        start = kwargs["ctx"].shape[1]
+        layout = {"text": (0, start)}
+        lengths = {}
+        for key, stream in self._policy.dit.sequence.items():
+            if key in kwargs:
+                lengths[stream] = lengths.get(stream, 0) + kwargs[key].shape[1]
+        for stream, length in lengths.items():
+            layout[stream] = (start, start + length)
+            start += length
+        return layout
+
+    def _run_pass(self, batch: dict, step: int, noise: Tensor, attach) -> None:
+        """Sample one frame up to the conditional DiT pass of sampling step ``step``.
+
+        ``attach(layout)`` registers the block hooks for that pass and returns them.
+        """
+        cfg = self._cfg.policy
+        dit = self._policy.dit
+        action_guidance = cfg.guidance_scale if cfg.guidance_scale_action is None else cfg.guidance_scale_action
+        # with guidance, a sampling step is an unconditional pass, then the conditional one
+        passes = 1 if cfg.guidance_scale == 1.0 and action_guidance == 1.0 else 2
+        target = step * passes + passes - 1
+        calls = 0
+        hooks = []
+
+        def before(module, args, kwargs):
+            nonlocal calls
+            if calls == target:
+                hooks.extend(attach(self._layout(kwargs)))
+            calls += 1
+
+        def after(module, args, kwargs, output):
+            if calls == target + 1:
+                raise _PassDone
+
+        hooks.append(dit.register_forward_pre_hook(before, with_kwargs=True))
+        hooks.append(dit.register_forward_hook(after, with_kwargs=True))
+        action_noise, video_noise = self._split_noise(noise)
+        try:
+            with torch.no_grad():
+                self._policy.predict_action_chunk(batch, noise=action_noise, video_noise=video_noise)
+        except _PassDone:
+            pass
+        finally:
+            for hook in hooks:
+                hook.remove()
+
+    def _camera_patches(self, snapshot: int, camera: int) -> Tensor:
+        """Tokens of one camera in one snapshot, counted from the start of the snapshot stream.
+
+        A snapshot is the side by side canvas, tokens in row order: the camera owns a band of columns.
+        """
+        cfg = self._cfg.policy
+        h, w = cfg.latent_hw
+        width = w // len(cfg.camera_order)
+        grid = torch.arange(h * w).reshape(h, w)[:, camera * width : (camera + 1) * width]
+        return snapshot * h * w + grid.reshape(-1)
+
+    # ── Representations ──────────────────────────────────────────────────────
+
+    def _groups(self) -> dict[str, tuple[str, Tensor | slice]]:
+        """Token group -> (stream, tokens inside the stream), under the names the representation probes use.
+
+        ``state`` and the two image groups are the current observation; ``subtask`` is the whole caption.
+        """
+        cfg = self._cfg.policy
+        modality = self._policy.modality
+        now = cfg.n_obs_steps - 1
+        groups = {
+            "action": (modality, slice(None)),
+            "state": (f"{modality}_cond", slice(now, now + 1)),
+            "subtask": ("text", slice(None)),
+        }
+        for c, camera in enumerate(cfg.camera_order):
+            role = CAMERA_ROLE_MAP["rebot"][camera.rsplit(".", 1)[-1]]
+            groups[f"img_{role}"] = ("video_cond", self._camera_patches(now, c))
+        return groups
+
+    def capture_layer_representations(
+        self,
+        obs,
+        task_str,
+        subtask=None,
+        metadata=None,
+        extra_complementary=None,
+        noise_seed: int = 0,
+        output_dtype: torch.dtype = torch.float16,
+        capture_native_views: bool = False,
+    ) -> dict:
+        """Mean token of each group at every block's output, first sampling step: [depth + joint blocks, hidden]."""
+        dit = self._policy.dit
+        groups = self._groups()
+        pooled = {group: {} for group in groups}
+        n_tokens = {}
+
+        def attach(layout):
+            def keep(layer, stream, tokens):
+                for group, (group_stream, index) in groups.items():
+                    if group_stream == stream:
+                        picked = tokens[index]
+                        pooled[group][layer] = picked.float().mean(0)
+                        n_tokens[group] = picked.shape[0]
+
+            def own(layer, stream):
+                return lambda module, inputs, output: keep(layer, stream, output[0])
+
+            def joint(layer):
+                def hook(module, inputs, output):
+                    sequence = torch.cat(output, dim=1)[0]  # (text, content)
+                    for stream, (start, end) in layout.items():
+                        keep(layer, stream, sequence[start:end])
+
+                return hook
+
+            hooks = []
+            for stream, blocks in dit.content_mode_blocks.items():
+                hooks += [block.register_forward_hook(own(d, stream)) for d, block in enumerate(blocks)]
+            hooks += [block.register_forward_hook(own(d, "text")) for d, block in enumerate(dit.txt_mode_blocks)]
+            hooks += [
+                block.register_forward_hook(joint(dit.depth + i)) for i, block in enumerate(dit.single_blocks)
+            ]
+            return hooks
+
+        batch = self._preprocessor(self._inputs([obs], task_str, [subtask]))
+        self._run_pass(batch, 0, self.flow_noise_like(1, noise_seed), attach)
+        layers = {
+            group: torch.stack([by_layer[layer] for layer in sorted(by_layer)]).to(output_dtype)
+            for group, by_layer in pooled.items()
+        }
+        return {
+            "encoder": {group: value for group, value in layers.items() if group != "action"},
+            "action_expert": {"action": layers["action"]},
+            "n_tokens": n_tokens,
+        }
+
+    def capture_representations(
+        self, obs, task_str, state=None, timestep=1.0, gt_actions=None, gt_subtask=None, metadata=None
+    ) -> dict[str, Tensor]:
+        """Each group's mean token after the last joint block, first sampling step."""
+        reps = self.capture_layer_representations(obs, task_str, subtask=gt_subtask, output_dtype=torch.float32)
+        return {group: value[-1].cpu() for group, value in {**reps["encoder"], **reps["action_expert"]}.items()}
+
+    # ── Attention ────────────────────────────────────────────────────────────
+
+    def capture_attention(
+        self,
+        obs,
+        task_str,
+        state=None,
+        timestep: float = 0.5,
+        layers=None,
+        requires_grad: bool = False,
+        gt_actions=None,
+        subtask=None,
+        metadata=None,
+    ) -> AttentionCaptureResult:
+        """Attention of the action tokens over the whole joint sequence, per joint block.
+
+        ``cross_attn_by_layer[i]`` is [1, heads, chunk, sequence] and sums to 1 over the sequence (the
+        action tokens' own columns included; ``self_attn_by_layer`` is that part alone).
+        """
+        if requires_grad:
+            raise NotImplementedError("flux3 attention capture runs without gradients")
+        cfg = self._cfg.policy
+        modality = self._policy.modality
+        blocks = self._policy.dit.single_blocks
+        layers = range(len(blocks)) if layers is None else layers
+        step = round(float(timestep) * (cfg.num_inference_steps - 1))
+        attention = {}
+        spans = {}
+
+        def attach(layout):
+            spans.update(layout)
+            first, last = layout[modality]
+
+            def read(layer):
+                def hook(module, args):
+                    q, k = args[0].float(), args[1].float()  # [1, heads, sequence, head dim], after the rotation
+                    assert k.shape[2] == max(end for _, end in layout.values())
+                    scores = q[:, :, first:last] @ k.transpose(-1, -2) / q.shape[-1] ** 0.5
+                    attention[layer] = scores.softmax(-1).cpu()
+
+                return hook
+
+            return [blocks[layer].attention.register_forward_pre_hook(read(layer)) for layer in layers]
+
+        inputs = self._inputs([obs], task_str, [subtask])
+        images = {camera: inputs[camera][0] for camera in cfg.camera_order}  # [n_obs_steps, 3, H, W] in [0, 1]
+        self._run_pass(self._preprocessor(inputs), step, self.flow_noise_like(1, cfg.inference_seed), attach)
+
+        fps = float(self._cfg.env.fps)
+        ages = [f"{offset / fps:+g}s" for offset in cfg.obs_offsets]
+        first, last = spans[modality]
+        columns = {
+            "text": list(range(*spans["text"])),
+            "future_video": list(range(*spans["video"])),
+            "action": list(range(first, last)),
+        }
+        patch_indices, image_tensors = {}, {}
+        for s, age in enumerate(ages):
+            columns[f"state_{age}"] = [spans[f"{modality}_cond"][0] + s]
+            for c, camera in enumerate(cfg.camera_order):
+                name = f"img_{camera.rsplit('.', 1)[-1]}_{age}"
+                patch_indices[name] = (spans["video_cond"][0] + self._camera_patches(s, c)).tolist()
+                image_tensors[name] = images[camera][s][None] * 2 - 1
+        names = {"video": "future_video", "video_cond": "snapshots", f"{modality}_cond": "state"}
+        return AttentionCaptureResult(
+            cross_attn_by_layer=attention,
+            self_attn_by_layer={layer: value[..., first:last] for layer, value in attention.items()},
+            encoder_segments=[(names.get(stream, stream), start, end) for stream, (start, end) in spans.items()],
+            encoder_pad_masks=None,
+            image_tensors=[],
+            patches_per_cam=len(next(iter(patch_indices.values()))),
+            task_tokens=None,
+            subtask_tokens=None,
+            tokenizer=None,
+            extras={
+                "image_overlay_segments": list(patch_indices),
+                "image_patch_indices_by_segment": patch_indices,
+                "image_tensors_by_segment": image_tensors,
+                "column_segments": columns,
+                "sampling_step": step,
+            },
+        )
+
+    # ── No critic ────────────────────────────────────────────────────────────
+
+    def predict_value(self, *args, **kwargs):
+        raise NotImplementedError("flux3_rl has no critic")
+
+    def predict_value_and_probs(self, *args, **kwargs):
+        raise NotImplementedError("flux3_rl has no critic")

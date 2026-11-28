@@ -26,7 +26,7 @@ import verify_small_objects as V  # noqa: E402
 from lerobot.robots.rebot_b601_sim.tasks import task_for  # noqa: E402
 
 V1 = V.V1
-DRIVER_AT = (V.DRIVER_AT, (0.024, -0.022))  # first and second screwdriver in the case, beside the two already there
+DRIVER_AT = (V.DRIVER_AT, (SO.CASE_LANE_X[5], -0.022))  # first and second screwdriver in the case: lanes 3 and 5 (0 and 1 are filled)
 LAYOUTS = {
     "die_cup_left_p1": dict(note="die near left, cup toward the middle, carried inward", die=(0.36, 0.24, 25), dice_cup=(0.38, 0.09, 0)),
     "die_cup_right_p1": dict(note="die far, right of the middle, cup near right, long carry toward the robot", die=(0.44, -0.08, 60), dice_cup=(0.29, -0.27, 0)),
@@ -45,7 +45,7 @@ LAYOUTS = {
     "nut_peg_across_p1": dict(note="nut right, holder left of the middle, turned a quarter", nut=(0.37, -0.20, 0), nut_holder=(0.32, 0.12, 90)),
     "nut_peg_two_p1": dict(note="holder near the middle, nuts left and right, the second goes on top of the first", nut=(0.38, 0.22, 0), nut_2=(0.42, -0.16, 0), nut_holder=(0.30, 0.0, 180)),
 }
-COMPARTMENT = {colour: ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2 - 0.006) for colour, (lo, hi) in SO._box_compartments().items()}  # in front of the plug already there
+COMPARTMENT = V.PLUG_AT
 
 
 def body_xml(name):
@@ -82,6 +82,7 @@ def scorer_poll(name):
 def main():
     names = sys.argv[1:] or list(LAYOUTS)
     twin = V1.TwinText()
+    twin.asset_lines += SO.asset_lines()
     tiles, ok_all = [], True
     out = HERE / "renders"; (out / "solutions").mkdir(parents=True, exist_ok=True)
     for name in names:
@@ -94,7 +95,8 @@ def main():
         (folder / "scene.xml").write_text(twin.scene_xml(f"scene_{name}", bodies, poses))
         settle = V1.settle(folder, bodies)
         poll, made = scorer_poll(name)
-        rows = V.run(folder, moves(bodies), poll=poll, video=out / "solutions" / f"{name}.mp4")
+        rows = V.run(folder, moves(bodies), poll=poll, video=out / "solutions" / f"{name}.mp4",
+                     robot=dict(base_flex=dict(task_for(name).robot)["base_flex"]))
         scorer = made["scorer"]
         ok = settle["max_moved_mm"] < 1.0 and scorer.reward == 1.0
         ok_all &= ok

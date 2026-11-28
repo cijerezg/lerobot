@@ -40,22 +40,22 @@
     "miss_mm": 0.0,
     "grasp_miss_mm": 0.0,
     "lift_mm": 58.5,
-    "hold_deg": -14.1,
+    "hold_deg": -14.2,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     -2.1,
-     -0.2
+     -2.7,
+     0.1
     ],
     "rel_mm": [
-     -2.0,
-     -23.5,
+     37.1,
+     -27.8,
      4.5
     ],
     "goal_mm": [
-     0.0,
-     -23.6
+     39.0,
+     -27.6
     ],
-    "yaw_in_place_deg": -0.1,
+    "yaw_in_place_deg": 0.0,
     "place_moved_mm": 0.0
    }
   ],
@@ -98,21 +98,21 @@
      "why": "stage lifted"
     },
     {
-     "t": 7.3,
+     "t": 7.34,
      "cursor": 2,
      "stage": "transport",
      "reward": 0.7,
      "why": "reached transport"
     },
     {
-     "t": 7.9,
+     "t": 7.94,
      "cursor": 2,
      "stage": "over",
      "reward": 0.85,
      "why": "reached over"
     },
     {
-     "t": 7.9,
+     "t": 7.94,
      "cursor": 3,
      "stage": "over",
      "reward": 0.85,
@@ -133,22 +133,22 @@
      "why": "stage inside"
     }
    ],
-   "carried_time_s": 6.93,
+   "carried_time_s": 6.9,
    "drop": null,
    "drops": 0,
    "raw": {
-    "d_finger_surface_m": 0.0944,
+    "d_finger_surface_m": 0.0945,
     "contact": false,
     "lift_m": 0.001,
     "d_basket_m": 0.0,
     "in_footprint": true,
     "above_rim": 0.0,
-    "carried_time_s": 6.93,
+    "carried_time_s": 6.9,
     "drops": 0,
     "drop": null,
     "off_desk": false,
     "basket_moved_m": 0.0,
-    "displaced_m": 0.2774
+    "displaced_m": 0.2728
    }
   }
  }

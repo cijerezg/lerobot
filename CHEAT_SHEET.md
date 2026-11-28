@@ -158,6 +158,51 @@ Browser UI over a run's probes (http://127.0.0.1:7870), rescans on refresh. Take
 
 uv run python -m lerobot.scripts.view_probes outputs olmoact2_offline_rebot_all-v6
 
+## Probes on a FLUX 3 checkpoint
+
+By hand, from `config_rl.yaml` (settings under `probe_parameters`; what each probe reads: `lerobot/docs/notes/flux3_probes.md`). Local or Spark, one model load per command. All on the validation episode (`val_dataset_path`); the picked frames and why are in the note.
+
+```bash
+CKPT=outputs/runs/rebot-flux3-tidy-20261126/checkpoints/000800/pretrained_model
+OUT=outputs/runs/rebot-flux3-tidy-20261126/probes/000800
+VAL=outputs/data/rebot_val_2026-11-27-small-objects-v1-annotated-v1
+FRAMES=30,270,510,690,1200,1800,2009,2133,4500,5214,5330,6524,7331,7400,7654,7783,7980,8226,8461,8790
+# attention overlays (episode video); timestep 0 = first sampling step, 1 = last
+uv run python -m lerobot.probes.attention --config config_rl.yaml --policy.pretrained_path $CKPT --dataset.root $VAL \
+    --probe_parameters.output_dir $OUT/sampling_last --probe_parameters.timestep 1
+# input swap: state / image / velocity / torque, on the picked frames (reads val_dataset_path)
+uv run python -m lerobot.probes.input_swap --config config_rl.yaml --policy.pretrained_path $CKPT --probe_parameters.output_dir $OUT \
+    --frame_indices=$FRAMES
+# action trace (3D page) on the same frames, then the sim rendering
+uv run python -m lerobot.probes.action_trace_probe --config config_rl.yaml --policy.pretrained_path $CKPT --dataset.root $VAL \
+    --probe_parameters.output_dir $OUT --probe_parameters.trace_frames "0:${FRAMES//,/,0:}"
+uv run python -m lerobot.probes.action_trace_sim --records $OUT/action_trace/action_trace_records.npz --time-scale 2
+# representations: the val episode (152 frames) + up to 6 training episodes, 700 frames at most
+uv run python -m lerobot.probes.representations --config config_rl.yaml --policy.pretrained_path $CKPT --probe_parameters.output_dir $OUT
+# future video (1.4 s) just before an outcome, recorded on top and one row per seed: 5 nut releases over the peg
+# (lands / misses) + 6 lifts (object comes up / stays / slips)
+uv run python lerobot/adhocs/flux3_smoke/video_checkpoint.py --checkpoint $CKPT --data $VAL --out $OUT/future_video --seeds 0 1 2 \
+    --frames 2426 3233 3785 4881 8666 2835 8320 2190 3010 8505 5240
+# the same with "Mistakes are made." in the caption
+uv run python lerobot/adhocs/flux3_smoke/video_checkpoint.py --checkpoint $CKPT --data $VAL --out $OUT/future_video --seeds 0 1 2 \
+    --mistake --tag _mistake --frames 2426 3233 3785 4881 8666 2835 8320 2190 3010 8505 5240
+```
+
+To see them in `compare_probes`, link each checkpoint's outputs into the run's `validation/step_*` (links only, safe to repeat), then compare the steps:
+
+```bash
+RUN=$PWD/outputs/runs/rebot-flux3-tidy-20261126
+for STEP in 000200 000400 000600 000800; do
+  P=$RUN/probes/$STEP; V=$RUN/validation/step_00$STEP; mkdir -p $V
+  for d in $P/sampling_last/attention $P/action_trace $P/action_trace/action_trace_sim \
+           $P/future_video $P/validation/step_00$STEP/input_swap $P/validation/step_00$STEP/representations; do
+    [ -d $d ] && ln -sfn $d $V/
+  done
+done
+uv run python -m lerobot.scripts.compare_probes $RUN/validation/step_00000200 $RUN/validation/step_00000400 \
+    $RUN/validation/step_00000600 $RUN/validation/step_00000800 --label=200 --label=400 --label=600 --label=800
+```
+
 ## Action trace in sim
 
 The Action Inspector's flow samples played on the MuJoCo reBot, one mp4 per anchor (demo arm + one panel per flow sample, camera frames, joint curves) shown in the probe viewer. In the suite it is its own probe, `enable_action_trace_sim` (needs `enable_action_trace`, which it runs after), flags from `probe_parameters.trace_sim_args` (`"--time-scale 2"` = half speed, `--execute` = physics); output `validation/step_*/action_trace_sim/anchor*.mp4` + `summary.json`. Rendering is offscreen EGL (`MUJOCO_GL=egl` is set by the script). By hand, on a checkpoint and chosen anchors:

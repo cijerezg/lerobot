@@ -39,24 +39,24 @@
     "cap": 10.0,
     "miss_mm": 0.0,
     "grasp_miss_mm": 0.0,
-    "lift_mm": 58.6,
-    "hold_deg": -20.3,
+    "lift_mm": 59.1,
+    "hold_deg": -20.6,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     -0.7,
-     -1.3
+     -0.3,
+     -0.6
     ],
     "rel_mm": [
-     0.4,
-     0.2,
+     -0.0,
+     0.1,
      5.0
     ],
     "goal_mm": [
      0.0,
      0.0
     ],
-    "yaw_in_place_deg": 28.5,
-    "place_moved_mm": 1.5
+    "yaw_in_place_deg": 29.7,
+    "place_moved_mm": 0.3
    }
   ],
   "scorer": {
@@ -136,7 +136,7 @@
    "raw": [
     {
      "level": 6,
-     "peg_offset_mm": 0.5,
+     "peg_offset_mm": 0.1,
      "depth_mm": 10.0,
      "lift_mm": 2.5,
      "upright": 1.0,

@@ -338,8 +338,12 @@ def _save_thumbs(obs: dict, cache_dir: str, sample_index: int) -> None:
     show which frames the matrix was built from without a dataset or a second decode."""
     from PIL import Image
 
+    from lerobot.datasets.diverse_actor_selection import CAMERA_ROLE_MAP
+
+    # a policy on the dataset's own camera names (flux3) carries top / wrist
+    own_names = {role: name for name, role in CAMERA_ROLE_MAP["rebot"].items()}
     for camera in THUMB_CAMERAS:
-        tensor = obs.get(f"observation.images.{camera}")
+        tensor = obs.get(f"observation.images.{camera}", obs.get(f"observation.images.{own_names[camera]}"))
         if tensor is None:
             continue
         # as_image only scales a [0,1] tensor; a [0,255] float comes back float.

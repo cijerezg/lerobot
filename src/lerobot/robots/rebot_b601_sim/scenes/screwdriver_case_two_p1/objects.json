@@ -52,16 +52,16 @@
     "hold_deg": -15.6,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     1.0,
-     -0.1
+     0.9,
+     -0.2
     ],
     "rel_mm": [
-     10.1,
+     6.0,
      -21.9,
      4.5
     ],
     "goal_mm": [
-     10.0,
+     6.0,
      -22.0
     ],
     "yaw_in_place_deg": 90.0,
@@ -73,20 +73,20 @@
     "cap": 10.0,
     "miss_mm": 0.0,
     "grasp_miss_mm": 0.0,
-    "lift_mm": 58.6,
+    "lift_mm": 58.7,
     "hold_deg": -15.6,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     1.0,
-     -0.2
+     0.6,
+     -0.1
     ],
     "rel_mm": [
-     23.9,
+     30.0,
      -21.9,
      4.5
     ],
     "goal_mm": [
-     24.0,
+     30.0,
      -22.0
     ],
     "yaw_in_place_deg": 90.0,
@@ -111,7 +111,7 @@
      "why": "stage screwdriver_approach"
     },
     {
-     "t": 4.47,
+     "t": 4.5,
      "cursor": 1,
      "stage": "screwdriver_contact",
      "reward": 0.1,
@@ -139,14 +139,14 @@
      "why": "reached screwdriver_transport"
     },
     {
-     "t": 7.5,
+     "t": 7.54,
      "cursor": 2,
      "stage": "screwdriver_over",
      "reward": 0.425,
      "why": "reached screwdriver_over"
     },
     {
-     "t": 7.5,
+     "t": 7.54,
      "cursor": 3,
      "stage": "screwdriver_over",
      "reward": 0.425,
@@ -209,14 +209,14 @@
      "why": "reached screwdriver_2_transport"
     },
     {
-     "t": 23.04,
+     "t": 23.1,
      "cursor": 6,
      "stage": "screwdriver_2_over",
      "reward": 0.925,
      "why": "reached screwdriver_2_over"
     },
     {
-     "t": 23.04,
+     "t": 23.1,
      "cursor": 7,
      "stage": "screwdriver_2_over",
      "reward": 0.925,
@@ -237,7 +237,7 @@
      "why": "stage screwdriver_2_inside"
     }
    ],
-   "carried_time_s": 12.8,
+   "carried_time_s": 12.77,
    "objects": {
     "screwdriver": {
      "carried_time_s": 6.4,
@@ -245,7 +245,7 @@
      "drops": 0,
      "placed": true,
      "raw": {
-      "d_finger_surface_m": 0.0957,
+      "d_finger_surface_m": 0.0974,
       "contact": false,
       "lift_m": 0.0015,
       "d_basket_m": 0.0,
@@ -256,11 +256,11 @@
       "drop": null,
       "off_desk": false,
       "basket_moved_m": 0.0,
-      "displaced_m": 0.2261
+      "displaced_m": 0.2226
      }
     },
     "screwdriver_2": {
-     "carried_time_s": 6.4,
+     "carried_time_s": 6.37,
      "drop": null,
      "drops": 0,
      "placed": true,
@@ -271,12 +271,12 @@
       "d_basket_m": 0.0,
       "in_footprint": true,
       "above_rim": 0.0,
-      "carried_time_s": 6.4,
+      "carried_time_s": 6.37,
       "drops": 0,
       "drop": null,
       "off_desk": false,
       "basket_moved_m": 0.0,
-      "displaced_m": 0.1867
+      "displaced_m": 0.1821
      }
     }
    },

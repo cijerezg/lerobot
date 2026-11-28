@@ -62,6 +62,12 @@ class RebotB601SimRobotConfig(RobotConfig):
     # Force limit of each finger actuator in N; None = the MJCF's (1904 N, never reached). The rigid tube of the tube
     # layouts stays in the pads up to about 10 N per finger (scripts/sim_builders/tube_peg/verify_tube_peg.py).
     gripper_force_cap: float | None = None
+    # The real arm gives way when the fingers press on the table (about 2 N per mm of command, the joints still reach the
+    # commanded angles); the MJCF arm is rigid and its servos answer the same commands with 3-4 times the torque. A value
+    # here lets the whole arm tip about two horizontal hinges under it (N*m/rad each, with base_flex_damping N*m*s/rad);
+    # gravity does not load them (gravcomp). None = rigid. scripts/sim_builders/arm_torque/replay_arm_torque.py.
+    base_flex: float | None = None
+    base_flex_damping: float = 15.0
     # Episodes to run before the robot stops the process (SIGINT, the operator's Ctrl-C); None = unbounded.
     episodes: int | None = None
     # Subtask cursor and staged reward from the MuJoCo state (tasks.py scorer of the scene) instead of the operator console.

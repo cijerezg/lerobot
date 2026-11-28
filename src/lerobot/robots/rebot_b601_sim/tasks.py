@@ -245,6 +245,9 @@ TUBE_LAYOUTS = ("tube_peg_left", "tube_peg_right", "tube_peg_two", "tube_peg_thr
 
 # Small objects set: family -> (object noun, the move step's place, the place's marker box in the scene, None = the pin of nut_holder).
 # Objects of a scene: ``die``, ``die_2``, ... / ``screwdriver``, ... / ``nut``, ... / ``plug_<colour>``.
+# Robot fields: the tube ones + the arm giving way on the table as the real one does (500 N*m/rad: the spread of the lift / elbow /
+# wrist_flex torques with the fingers on the table matches the recordings, scripts/sim_builders/arm_torque/replay_arm_torque.py).
+_SMALL_ROBOT = _TUBE_ROBOT + (("base_flex", 500.0),)
 _SMALL = {
     "die": ("die", "to cup", "dice_cup_region"),
     "screwdriver": ("screwdriver", "to case", "screwdriver_case_region"),
@@ -270,7 +273,7 @@ def _small_task(*objects: str, tier: str = "small") -> Task:
         scorer = sequence_scorer(bodies, cursors, any_order=len(set(objects)) == 1, regions=regions)
     return Task(tier=tier, task="tidy up the table", sheet_id=None, eval_subtasks=steps, eval_subtask_precisions=(3, 3, 3, 3) * n + (1,),
                 eval_subtask_contacts=("na", "top-pinch", "na", "insert" if objects[0] == "nut" else "drop") * n + ("na",), scorer=scorer,
-                time_s=(45.0 if objects[0] == "nut" else 30.0) * n, robot=_TUBE_ROBOT)
+                time_s=(45.0 if objects[0] == "nut" else 30.0) * n, robot=_SMALL_ROBOT)
 
 
 _SMALL_LAYOUTS = {

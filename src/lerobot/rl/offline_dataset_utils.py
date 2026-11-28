@@ -44,6 +44,8 @@ class OfflineDatasetSource:
     embodiment: str | None = None
     # Image stride of this root's replay cache; None = policy.image_stride.
     image_stride: int | None = None
+    # tinyflux_rl: weight per reward term of this root; None = policy.reward_weights.
+    reward_weights: dict[str, float] | None = None
 
 
 def _source_field(source, name: str, default=None):
@@ -90,6 +92,7 @@ def get_offline_dataset_sources(cfg) -> list[OfflineDatasetSource]:
                     episode_groups=_source_field(source, "episode_groups", None) or {},
                     embodiment=_source_field(source, "embodiment", None),
                     image_stride=_source_field(source, "image_stride", None),
+                    reward_weights=_source_field(source, "reward_weights", None),
                 )
             )
         return resolved

@@ -39,20 +39,20 @@
     "cap": 10.0,
     "miss_mm": 0.0,
     "grasp_miss_mm": 0.0,
-    "lift_mm": 58.6,
+    "lift_mm": 58.7,
     "hold_deg": -15.6,
     "hold_force_N": 10.0,
     "in_grasp_mm": [
-     -0.0,
-     0.1
+     0.3,
+     -0.0
     ],
     "rel_mm": [
-     10.1,
-     -22.0,
+     6.0,
+     -21.9,
      4.5
     ],
     "goal_mm": [
-     10.0,
+     6.0,
      -22.0
     ],
     "yaw_in_place_deg": 90.0,
@@ -77,7 +77,7 @@
      "why": "stage approach"
     },
     {
-     "t": 4.44,
+     "t": 4.5,
      "cursor": 1,
      "stage": "contact",
      "reward": 0.2,
@@ -98,21 +98,21 @@
      "why": "stage lifted"
     },
     {
-     "t": 6.64,
+     "t": 6.67,
      "cursor": 2,
      "stage": "transport",
      "reward": 0.7,
      "why": "reached transport"
     },
     {
-     "t": 7.5,
+     "t": 7.54,
      "cursor": 2,
      "stage": "over",
      "reward": 0.85,
      "why": "reached over"
     },
     {
-     "t": 7.5,
+     "t": 7.54,
      "cursor": 3,
      "stage": "over",
      "reward": 0.85,
@@ -148,7 +148,7 @@
     "drop": null,
     "off_desk": false,
     "basket_moved_m": 0.0,
-    "displaced_m": 0.2022
+    "displaced_m": 0.1985
    }
   }
  }
