@@ -1,9 +1,46 @@
-# tinyFLUX: actor and critic for the SAC rounds (2026-11-27)
+# tinyFLUX: actor and critic for the SAC rounds (2026-11-27, updated 2026-11-29)
 
-> **Status:** model built and smoke-tested on noise inputs (`adhocs/tinyflux_smoke`). SAC update and trainer
-> seam `tinyflux_rl` built 2026-11-28 and checked on the CPU with a tiny model (`adhocs/tinyflux_smoke/sac_check.py`);
-> no update at full size and no run through `rl_offline.py` yet, and `config_rl.yaml` does not name it. Block
-> choice and every SAC default below are provisional.
+> **Status:** built, off (**parked 2026-11-29** while revising base training). Full numerical/RL audit, hybrid in-process online MuJoCo (`OnlineSimRunner` + `OnlineTransitionBuffer`) + offline real/sim-seed trainer, twin critic, `tanh`-squashed knot distribution, BC warmup/anchor, and reward/quantile fixes landed and verified end-to-end on GPU + live MuJoCo (`18/18` unit tests + `sac_check.py --full --batch 32` + 16-step `rl_offline.py` smoke run). Ready to resume via `config_rl_tinyflux.yaml` once base training revisions settle.
+
+## Handoff — Picking This Back Up (2026-11-29)
+
+RL pretraining (`tinyflux_rl`) is temporarily **postponed** while fixing issues in the upstream/original base training. Everything needed to resume is already implemented and tested in place.
+
+### 1. What Was Audited & Fixed (2026-11-29)
+1. **Squashed Knot Policy & Exact `mean`-Dependent `log_prob`** (`policies/tinyflux/{configuration_tinyflux.py,modeling_tinyflux.py}`):
+   - Replaced unsquashed `.clamp(-6, 6)` Gaussian (`~165 deg/s`) and `mean`-independent `log_prob` with smooth `tanh` squashing $a = B \tanh(u / B)$ (`action_clip = 2.0`), smooth `tanh`-bounded `log_std` in `[-4.5, -1.8]` (`log_std_init = -2.5`), $1/\sqrt{D}$ $\mu$P readout scaling on `Actor.spread_out`, and exact knot Jacobian $-\sum_{k,d} \log(1 - \tanh^2(u_{k,d}/B))$.
+2. **Twin Critic, Action-Magnitude Preservation, Symmetric Value Support & Caption Masking** (`policies/tinyflux/modeling_tinyflux.py`, `policies/flux3/f3/transformer.py`):
+   - Added twin critic heads (`critic`, `critic2` + `target_critic`, `target_critic2`) sharing `trunk` with clipped double-Q $\min(Q_1, Q_2)$.
+   - Replaced scale-erasing single-linear `Critic.action_in` with a biased 2-layer `Linear -> SiLU -> Linear` MLP + pooled action+value readout (`0.5 * (h[:, :-1].mean(1) + h[:, -1])`), moved `value_token` RoPE ID to `[0, 0, 0, -2]` (avoiding collision with caption token 1), set `num_value_bins = 281` over symmetric `[-3.5, 3.5]` (`0.025` spacing, initial uniform `Q = 0.0`), and implemented stochastic-rounded `bf16` Polyak EMA (`target_tau = 0.005`).
+   - Added `attn_mask` support in `flux3/f3/transformer.py` (`Attention`, `ModeBlock`, `SingleStreamBlock`) so zero-padded variable-length captions are masked cleanly.
+3. **Critic-Guided Actor + Gentle BC Anchor, Clean Bellman Targets & LR Warmup** (`rl/tinyflux/{sac.py,rl_tinyflux.py}`, `rl/utils.py`):
+   - Set `backup_entropy = False` by default (eliminating the `-0.0225`/chunk target penalty that drowned out `+0.012`/chunk progress rewards).
+   - Actor runs pure BC warmup (`bc_only` for `step < rl_warmup_steps` [300]) so live sim starts from a working policy, then optimizes $-\min(Q_1, Q_2)(s, \mu(s))$ (`use_mean_for_q = True`) + `bc_weight = 0.1` expert-gated BC anchor (`expert = unit_succeeded()`).
+   - Added linear LR warmup + `critic_head_lr_multiplier = 2.0` + `"alpha"` optimizer group registration.
+4. **Reward Units, Real-Data Weight Calibration & Zero-Centered Delta Quantiles** (`rl/tinyflux/transitions.py`, `rl/flux3/windows.py`, `/config_rl_tinyflux.yaml`):
+   - Disabled the 30s sim unit-timeout `-1.0` failure penalty on real human teleop demos (`apply_timeout=is_sim`) and fixed `t == 0` boundary handling.
+   - Centered joint delta quantiles symmetrically (`symmetric_deltas=True`, `first_step_from_state=True`) so `0.0` velocity maps to `0.0` normalized action (`q01 = -q99` on arm joints).
+   - Calibrated real-source `reward_weights` (`torque: 0.01, table: 0.01` on `tidy`, `small1`, `small2`; `0.1` on sim) so all 4 roots have positive median `return_to_go` and `0.0000` outside `[-3.5, 3.5]`.
+5. **Hybrid In-Process Online MuJoCo + Offline Replay** (`rl/tinyflux/{online_sim.py,rl_tinyflux_trainer.py}`, `scripts/rl_offline.py`):
+   - `OnlineSimRunner` steps `RebotB601Sim` live inside `rl_offline.py` (`online_sim_chunks_per_trigger = 5` every `online_sim_every = 2` steps after warmup, ~`0.15s`/chunk under `MUJOCO_GL=egl`), clamps command anti-windup within `±10°` of measured `pos`, commits seam-safe chunk transitions into `OnlineTransitionBuffer`, backfills `to_go`/`expert` at unit end, and mixes **50% online sim + 50% stratified offline (`sim_round0` + `tidy` + `small1` + `small2`)** per batch.
+
+### 2. Checklist Before Resuming (After Base Training Revisions)
+- [ ] **Base checkpoint path:** Check `policy.model.base_weights` in `/config_rl_tinyflux.yaml` if the FLUX 3 / base model checkpoint moves or is retrained (`outputs/runs/flux3_small1_v2/...` currently).
+- [ ] **Dataset roots & reward annotations:** If real or sim-seed datasets in `dataset.sources` are regenerated or re-annotated while revising base training, re-verify return ranges with:
+  ```bash
+  PYTHONPATH=lerobot/src ./.venv/bin/python -m lerobot.rl.tinyflux.transitions <root1> <root2> ...
+  ```
+- [ ] **Shared `flux3` modules:** Remember `policies/flux3/f3/transformer.py` (`attn_mask`) and `rl/flux3/windows.py` (`symmetric_deltas`, `first_step_from_state` — opt-in flags, default `False` for `flux3_rl`) are shared with FLUX 3; keep those keyword arguments intact when editing FLUX 3 base training.
+- [ ] **Re-run unit & smoke checks before a full run:**
+  ```bash
+  PYTHONPATH=lerobot/src ./.venv/bin/pytest lerobot/tests/rl/test_tinyflux_rl.py lerobot/tests/rl/test_flux3_seam.py lerobot/tests/rl/test_trainer.py -v
+  PYTHONPATH=lerobot/src ./.venv/bin/python lerobot/adhocs/tinyflux_smoke/sac_check.py --full --batch 32
+  ```
+- [ ] **Launch hybrid online-sim + offline-real RL pretraining:**
+  ```bash
+  MUJOCO_GL=egl PYTHONPATH=lerobot/src ./.venv/bin/python -m lerobot.scripts.rl_offline \
+    --config_path=config_rl_tinyflux.yaml
+  ```
 
 ## What it is
 

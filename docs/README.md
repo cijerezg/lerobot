@@ -68,6 +68,9 @@ Each note opens with `> **Status:** ...`. Vocabulary: **idea** Â· **building** Â
 | Note                                                                             | Status                        | About                                                                               |
 | -------------------------------------------------------------------------------- | ----------------------------- | ----------------------------------------------------------------------------------- |
 | [`singular_subset.md`](notes/singular_subset.md)                                 | built, on 2026-11-25          | Train a random 20% of the singular values of each matrix in the selected blocks     |
+| [`tinyflux.md`](notes/tinyflux.md)                                               | built, off (parked 2026-11-29) | Hybrid online-MuJoCo + offline-real twin-Q SAC + BC anchor on FLUX 3 blocks (`tinyflux_rl`); handoff & resume checklist |
+| [`flux3_action.md`](notes/flux3_action.md)                                       | built 2026-11-26              | FLUX 3 Action policy wrapper and trainer seam (`flux3_rl`)                          |
+| [`flux3_probes.md`](notes/flux3_probes.md)                                       | built 2026-11-27              | Validation probes for FLUX 3 runs                                                   |
 | [`representation_penalty.md`](notes/representation_penalty.md)                     | built, off 2026-11-23         | Flow loss + per-layer distance to base MolmoAct2 while fine-tuning                  |
 | [`action_trajectory_losses.md`](notes/action_trajectory_losses.md)               | reference, 2026-09-02         | What the flow/FAST trajectory terms are, what is broken, option catalogue           |
 | [`principled_action_losses.md`](notes/principled_action_losses.md)               | decided                       | Which objective change is defensible and what it assumes                            |
