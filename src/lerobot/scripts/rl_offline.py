@@ -1155,6 +1155,8 @@ def run_offline_training(
                     gradient_accumulation_steps=gradient_accumulation_steps,
                     clip_grad_norm_value=clip_grad_norm_value,
                     cast_to_bf16_fn=cast_to_bf16_fn,
+                    optimization_step=optimization_step,
+                    training_runtime=runtime,
                 )
                 step_named_schedulers(schedulers, "critic")
                 trainer.update_target_networks(policy)
@@ -1195,6 +1197,8 @@ def run_offline_training(
                 gradient_accumulation_steps=gradient_accumulation_steps,
                 clip_grad_norm_value=clip_grad_norm_value,
                 cast_to_bf16_fn=cast_to_bf16_fn,
+                optimization_step=optimization_step,
+                training_runtime=runtime,
             )
             step_named_schedulers(schedulers, "critic")
             trainer.update_target_networks(policy)

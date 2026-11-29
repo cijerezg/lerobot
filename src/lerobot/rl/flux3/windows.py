@@ -65,14 +65,39 @@ def quantiles(values: np.ndarray) -> dict[str, list[float]]:
     return {"q01": np.quantile(values, 0.01, axis=0).tolist(), "q99": np.quantile(values, 0.99, axis=0).tolist()}
 
 
-def normalization_stats(roots, absolute_dims) -> dict[str, dict[str, list[float]]]:
+def normalization_stats(
+    roots,
+    absolute_dims,
+    *,
+    symmetric_deltas: bool = False,
+    first_step_from_state: bool = False,
+) -> dict[str, dict[str, list[float]]]:
     """Pooled 1% / 99% quantiles of the 21-wide state and of the command targets."""
     tables = [read_frames(root) for root in roots]
+    all_states = [states(t) for t in tables]
+    all_actions = []
+    for t, st in zip(tables, all_states, strict=True):
+        commands = np.stack(t[ACTION]).astype(np.float32)
+        acts = command_targets(commands, t, absolute_dims)
+        if first_step_from_state:
+            starts = np.unique(episode_bounds(t)[0])
+            action_dim = acts.shape[1]
+            abs_set = {d % action_dim for d in absolute_dims}
+            delta_dims = [d for d in range(action_dim) if d not in abs_set]
+            acts[starts[:, None], delta_dims] = commands[starts[:, None], delta_dims] - st[starts[:, None], delta_dims]
+        all_actions.append(acts)
+    act_q = quantiles(np.concatenate(all_actions))
+    if symmetric_deltas:
+        action_dim = len(act_q["q01"])
+        abs_set = {d % action_dim for d in absolute_dims}
+        for d in range(action_dim):
+            if d not in abs_set:
+                bound = max(abs(act_q["q01"][d]), abs(act_q["q99"][d]))
+                act_q["q01"][d] = -bound
+                act_q["q99"][d] = bound
     return {
-        "state": quantiles(np.concatenate([states(t) for t in tables])),
-        "action": quantiles(
-            np.concatenate([command_targets(np.stack(t[ACTION]), t, absolute_dims) for t in tables])
-        ),
+        "state": quantiles(np.concatenate(all_states)),
+        "action": act_q,
     }
 
 

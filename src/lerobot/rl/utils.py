@@ -24,7 +24,7 @@ from lerobot.types import TransitionKey
 
 # Optimizer group names the RL trainers can produce. Used to tell a config typo
 # in policy.scheduler_groups apart from a group that is inactive this run.
-KNOWN_OPTIMIZER_GROUPS = ("policy", "critic", "depth")
+KNOWN_OPTIMIZER_GROUPS = ("policy", "critic", "depth", "alpha")
 
 
 def build_named_adamw_optimizers(

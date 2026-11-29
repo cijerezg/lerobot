@@ -11,17 +11,17 @@ One model, `policies/tinyflux`, made of FLUX 3 Action blocks at their original w
 
 | part | blocks | starts from | reads |
 |---|---|---|---|
-| trunk, text | 2 | `txt_mode_blocks` 0, 1 | caption |
+| trunk, text | 2 | `txt_mode_blocks` 0, 1 | caption (zero-padding masked) |
 | trunk, snapshots | 2 | `content_mode_blocks.video_cond` 0, 1 | 3 snapshots (1,176 tokens) |
 | trunk, joint | 6 | `single_blocks` 0, 5, 10, 15, 20, 25 | text + snapshots + 3 state tokens |
 | actor head | 2 | `single_blocks` 26, 27 | trunk output + 30 learned queries |
-| critic head | 2 | `single_blocks` 26, 27 (own copy) | trunk output + action chunk + value token |
+| twin critic heads (`critic`, `critic2`) | 2 each | `single_blocks` 26, 27 (own copies) | trunk output + 2-layer action MLP + value token |
 
-- The trunk never sees an action. In a head block only the head's tokens are updated.
-- Actor: one pass gives the 30 x 7 chunk and a log std at 3 knots per joint; exploration noise is drawn at
-  the knots, interpolated along the chunk and added.
-- Critic: Q(s, chunk) as logits over `num_value_bins` (HL-Gauss target, as in `rl/molmoact2/hybrid_critic.py`).
-- Target critic: a copy of trunk + critic head.
+- The trunk never sees an action. In a head block only the head's tokens are updated; variable-length captions mask out padded zero vectors across trunk and heads.
+- Actor: one pass gives unconstrained pre-squash `raw_mean` (`30 x 7`) and smooth `tanh`-bounded `log_std` at 3 knots per joint; exploration noise is drawn at the knots, interpolated along the chunk, added to `raw_mean`, and smoothly squashed via $B \tanh(u / B)$ (`action_clip` = $B = 2.0$) with exact knot Jacobian `log_prob` that depends on `raw_mean`.
+- Twin Critics: $Q_1(s, \text{chunk}), Q_2(s, \text{chunk})$ as logits over `num_value_bins` [281] on `[-3.5, 3.5]` (HL-Gauss target, clipped double-Q $\min(Q_1, Q_2)$).
+- Target critics: copies of trunk + both critic heads, updated each step via stochastic-rounded `bf16` Polyak EMA (`target_tau` = 0.005).
+- Hybrid Online-Sim + Offline-Real Loop (`rl/tinyflux/online_sim.py`): after `rl_warmup_steps` [300] of Critic TD + Actor BC warmup, `OnlineSimRunner` steps an in-process MuJoCo small-objects environment chunk-by-chunk (`online_sim_every` gradient steps) into `OnlineTransitionBuffer`, mixing live online sim transitions (`online_sim_batch_fraction` = 0.5) with stratified offline sim-seed + real teleop transitions in every update.
 - Gradients: the critic loss trains the trunk; the actor head reads the trunk output detached
   (`actor_trains_trunk = False`, one switch for the other rule).
 - No denoising, so FLUX's timestep modulation is a constant per stream. Each is a learned (shift, scale,

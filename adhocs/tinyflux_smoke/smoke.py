@@ -28,8 +28,9 @@ model.to(device)
 words = MolmoWords(args.molmo).to(device)
 print(f"build + load {time.perf_counter() - t0:.1f} s")
 
-for name in ("trunk", "actor", "critic", "target_trunk", "target_critic"):
-    print(f"{name:14s}{sum(p.numel() for p in getattr(model, name).parameters()) / 1e6:9.1f} M")
+for name in ("trunk", "actor", "critic", "critic2", "target_trunk", "target_critic", "target_critic2"):
+    if getattr(model, name, None) is not None:
+        print(f"{name:14s}{sum(p.numel() for p in getattr(model, name).parameters()) / 1e6:9.1f} M")
 print(f"{'trained':14s}{sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e9:9.3f} B")
 print(f"{'word table':14s}{words.table.numel() / 1e6:9.1f} M (frozen lookup)")
 

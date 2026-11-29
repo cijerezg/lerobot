@@ -95,7 +95,12 @@ def apply_rope(xq: Tensor, xk: Tensor, freqs_cis: Tensor) -> tuple[Tensor, Tenso
 
 
 class Attention(nn.Module):
-    def forward(self, q: Tensor, k: Tensor, v: Tensor, attn_mode: str = "cudnn") -> Tensor:
+    def forward(
+        self, q: Tensor, k: Tensor, v: Tensor, attn_mode: str = "cudnn", attn_mask: Tensor | None = None
+    ) -> Tensor:
+        if attn_mask is not None:
+            x = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+            return rearrange(x, "b h n d -> b n (h d)")
         if attn_mode == "flash":
             if flash_attn_func is None:
                 raise RuntimeError("flash_attn_func is unavailable")
@@ -281,7 +286,7 @@ class ModeBlock(nn.Module):
         self.attention = Attention()
         self.attn_mode = "torch"
 
-    def forward(self, x: Tensor, pe: Tensor, mod: tuple[Tensor, ...]) -> Tensor:
+    def forward(self, x: Tensor, pe: Tensor, mod: tuple[Tensor, ...], attn_mask: Tensor | None = None) -> Tensor:
         mod_shift, mod_scale, mod_gate = mod
         x_mod = (1 + mod_scale) * self.pre_norm(x) + mod_shift
 
@@ -304,7 +309,7 @@ class ModeBlock(nn.Module):
 
         q, k = self.norm(q, k, v)
         q, k = apply_rope(q, k, pe)
-        attn = self.attention(q, k, v, self.attn_mode)
+        attn = self.attention(q, k, v, self.attn_mode, attn_mask=attn_mask)
 
         output = self.attn_out(_bf16_if_required(self.attn_out, attn)) + self.mlp_out(
             _bf16_if_required(self.mlp_out, self.mlp_act(mlp))
@@ -354,6 +359,7 @@ class SingleStreamBlock(nn.Module):
         mod_x: tuple[Tensor, ...],
         mod_ctx: tuple[Tensor, ...],
         pag_strength: float = 0.0,
+        attn_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         mod_shift_x, mod_scale_x, mod_gate_x = mod_x
         mod_shift_ctx, mod_scale_ctx, mod_gate_ctx = mod_ctx
@@ -381,7 +387,7 @@ class SingleStreamBlock(nn.Module):
 
         q, k = self.norm(q, k, v)
         q, k = apply_rope(q, k, pe)
-        attn = self.attention(q, k, v, self.attn_mode)
+        attn = self.attention(q, k, v, self.attn_mode, attn_mask=attn_mask)
         attn = apply_pag(attn, v, pag_strength)
 
         output = self.attn_out(_bf16_if_required(self.attn_out, attn)) + self.mlp_out(

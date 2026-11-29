@@ -1,4 +1,4 @@
-"""Chunk-level transitions of the SAC rounds, per dataset frame, from the parquet files of one root.
+"""Chunk-level transitions of the SAC loop, per dataset frame, from the parquet files of one root.
 
 Frame t holds the observation before command t and what that command earned (``reward.<term>``, ``reward.placed``,
 ``reward.released``). A root without these columns (a real one) gets them from the store of
@@ -9,7 +9,8 @@ The critic's unit is one object (approach, grasp, move, release), not the record
     done_t      = reward.placed_t or reward.released_t     a place that counts, or a release / drop that does not
                   or failed_t                              sim: the run stopped with an object not placed (end of the
                                                            plan, IK failure: ``next.truncated`` of the root)
-                  or t is frame number unit_frames of its unit (the time limit); the next frame starts a new unit
+                  or (apply_timeout and t is frame number unit_frames of its unit; sim only — real human demos that
+                     take > unit_max_s on careful insertions are not failed mid-manipulation)
     failure_t   = -1 on a done without a place, else 0     the term ``failure`` of the weights
     truncated_t = last frame of an episode without a done  (a real recording that stops, the frames after the last place)
 
@@ -24,8 +25,10 @@ With H = chunk size, the transition of frame t is (s_t, a_{t:t+H}, R_t, s_{t+H},
 
 Run on dataset roots to print the range the value bins have to cover:
 
-    uv run python -m lerobot.rl.tinyflux.transitions outputs/sim_rl/round0/dataset
+    uv run python -m lerobot.rl.tinyflux.transitions outputs/sim_rl/round0/dataset_units
 """
+
+from __future__ import annotations
 
 import argparse
 from pathlib import Path
@@ -41,19 +44,50 @@ REWARD_TERMS = ("progress", "time", "torque", "table", "drop", "failure")  # rob
 EVENTS = ("reward.placed", "reward.released", TRUNCATED, "episode_index")
 
 
-def units(placed: np.ndarray, released: np.ndarray, failed: np.ndarray, episode: np.ndarray, unit_frames: int) -> tuple:
+def units(
+    placed: np.ndarray,
+    released: np.ndarray,
+    failed: np.ndarray,
+    episode: np.ndarray,
+    unit_frames: int,
+    *,
+    apply_timeout: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """[frames] done, failure and truncated of the module docstring."""
-    done, failure = np.zeros(len(placed), dtype=bool), np.zeros(len(placed))
+    n = len(placed)
+    if n == 0:
+        return np.zeros(0, dtype=bool), np.zeros(0, dtype=np.float64), np.zeros(0, dtype=bool)
+    done, failure = np.zeros(n, dtype=bool), np.zeros(n, dtype=np.float64)
     start = 0
-    for t in range(len(placed)):
-        if episode[t] != episode[t - 1]:
+    for t in range(n):
+        if t > 0 and episode[t] != episode[t - 1]:
             start = t
-        if placed[t] or released[t] or failed[t] or t - start + 1 == unit_frames:
+        timed_out = apply_timeout and unit_frames > 0 and (t - start + 1 == unit_frames)
+        if placed[t] or released[t] or failed[t] or timed_out:
             done[t] = True
             failure[t] = 0.0 if placed[t] else -1.0
             start = t + 1
     last = np.append(episode[1:] != episode[:-1], True)
     return done, failure, last & ~done
+
+
+def unit_succeeded(
+    done: np.ndarray, failed_done: np.ndarray, frames: pd.DataFrame, *, truncated_ok: bool = True
+) -> np.ndarray:
+    """[frames] bool: True when frame t's unit ends in a placement (or an unfailed recording tail when ``truncated_ok``)."""
+    n = len(done)
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    _, last = windows.episode_bounds(frames)
+    ok = np.zeros(n, dtype=bool)
+    for t in reversed(range(n)):
+        if done[t]:
+            ok[t] = not bool(failed_done[t])
+        elif t < last[t]:
+            ok[t] = ok[t + 1]
+        else:
+            ok[t] = truncated_ok
+    return ok
 
 
 def has_reward_columns(root) -> bool:
@@ -64,11 +98,13 @@ def has_reward_columns(root) -> bool:
 def read_rewards(root, weights: dict[str, float], unit_frames: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """[frames, terms] weight * reward term (order of ``REWARD_TERMS``), [frames] done and truncated, in frame order.
 
-    The step reward r_t is the sum over the terms.
+    The step reward r_t is the sum over the terms. Sim roots enforce ``unit_frames`` timeouts; real teleop roots only
+    terminate units on annotated placement / release events so careful slow insertions are not marked as failures.
     """
     files = sorted(Path(root).glob("data/*/*.parquet"))
     columns = [*EVENTS, *(f"reward.{term}" for term in REWARD_TERMS if term != "failure")]
-    if has_reward_columns(root):
+    is_sim = has_reward_columns(root)
+    if is_sim:
         table = pd.concat(pd.read_parquet(f, columns=["index", *columns]) for f in files).sort_values("index")
         table = {key: np.stack(table[key]).reshape(-1) for key in columns}
     else:
@@ -76,7 +112,9 @@ def read_rewards(root, weights: dict[str, float], unit_frames: int) -> tuple[np.
 
         table = reward_columns(root)
         table[TRUNCATED] = np.zeros(len(table[TRUNCATED]), dtype=bool)  # a recording that stops is not the end of a unit
-    done, table["reward.failure"], truncated = units(*(table[key] for key in EVENTS), unit_frames)
+    done, table["reward.failure"], truncated = units(
+        *(table[key] for key in EVENTS), unit_frames, apply_timeout=is_sim
+    )
     terms = np.stack([weights[term] * table[f"reward.{term}"].astype(np.float64) for term in REWARD_TERMS], axis=1)
     return terms, done, truncated
 
@@ -121,7 +159,7 @@ if __name__ == "__main__":
     parser.add_argument("--chunk", type=int, default=30)
     parser.add_argument("--unit-frames", type=int, default=900)
     args = parser.parse_args()
-    weights = dict.fromkeys(REWARD_TERMS, 1.0)
+    weights = dict.fromkeys(REWARD_TERMS, 0.1)
     print(f"discount {args.discount:.6f} per step, {args.discount**args.chunk:.4f} per chunk of {args.chunk}; weights {weights}")
     for root in args.roots:
         frames = windows.read_frames(root)

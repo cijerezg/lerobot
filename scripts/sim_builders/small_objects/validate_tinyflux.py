@@ -57,10 +57,18 @@ BATCH = 8
 DEVICE = C.DEVICE
 
 
-def value(policy, logits):
-    """Q and the probability on the two outer bins, per sample."""
-    p = logits.float().softmax(-1)
-    return sac.expected_value(logits, sac.bin_centers(policy.config, logits.device)), p[:, 0] + p[:, -1]
+def value(policy, logits1, logits2=None):
+    """Conservative Q (min over twin heads) and probability on the two outer bins, per sample."""
+    centers = sac.bin_centers(policy.config, logits1.device)
+    q1 = sac.expected_value(logits1, centers)
+    p1 = logits1.float().softmax(-1)
+    edge = p1[:, 0] + p1[:, -1]
+    if logits2 is not None:
+        q2 = sac.expected_value(logits2, centers)
+        p2 = logits2.float().softmax(-1)
+        edge = 0.5 * (edge + p2[:, 0] + p2[:, -1])
+        return torch.minimum(q1, q2), edge
+    return q1, edge
 
 
 def compare(q, edge, to_go, config):
@@ -107,7 +115,7 @@ def dataset_frames(policy, root, weights, n, rng):
         latents = [policy.encode(cameras[:, i]) for i in range(len(offsets))]
         captions = [render_caption(tasks[task_index[t]]) for t in batch]
         observation = policy.model.observe(*policy.inputs(captions, latents, torch.as_tensor(state_windows[batch]).to(DEVICE)))
-        q_batch, edge_batch = value(policy, policy.model.q(observation, policy.scale(torch.as_tensor(chunks[batch]).to(DEVICE), "action")))
+        q_batch, edge_batch = value(policy, *policy.model.q_twin(observation, policy.scale(torch.as_tensor(chunks[batch]).to(DEVICE), "action")))
         q += q_batch.tolist()
         edge += edge_batch.tolist()
     return q, edge, to_go[picked]
@@ -119,9 +127,9 @@ class Policy(C.Policy):
 
     def act(self, observation):
         model = self.policy.model
-        mean, log_std = model.act(observation)
-        action = model.actor.sample(mean, log_std)[0] if self.noise else mean
-        q, edge = value(self.policy, model.q(observation, action))
+        raw_mean, log_std = model.act(observation)
+        action = model.actor.sample(raw_mean, log_std)[0] if self.noise else model.actor.mean(raw_mean)
+        q, edge = value(self.policy, *model.q_twin(observation, action))
         self.q.append(q.item())
         self.edge.append(edge.item())
         return action

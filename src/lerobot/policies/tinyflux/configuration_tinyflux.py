@@ -34,13 +34,14 @@ class TinyFluxConfig:
     chunk_size: int = 30
     fps: float = 30.0
     spread_knots: int = 3
-    log_std_init: float = -2.0
-    log_std_min: float = -5.0
-    log_std_max: float = 0.0
-    action_clip: float = 6.0  # the mean chunk and the sampled chunk are clamped to +-this, as the stored actions are
+    log_std_init: float = -2.5
+    log_std_min: float = -4.5
+    log_std_max: float = -1.8
+    action_clip: float = 2.0  # smooth tanh bound B: actions live in (-B, B) with exact Jacobian log_prob
 
-    # Critic: Q(s, chunk) as logits over value bins.
-    num_value_bins: int = 101
+    # Critic: twin Q(s, chunk) heads as logits over value bins.
+    num_value_bins: int = 281
+    twin_critic: bool = True
 
     # False: the actor head reads the trunk features without sending its loss into the trunk.
     actor_trains_trunk: bool = False

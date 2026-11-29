@@ -46,6 +46,7 @@ import make_rl_episodes as M  # noqa: E402
 import run_plan as R  # noqa: E402
 
 from lerobot.rl.flux3.inference import state_window  # noqa: E402
+from lerobot.rl.tinyflux.online_sim import anti_windup_anchor  # noqa: E402
 from lerobot.rl.tinyflux.rl_tinyflux import TinyFluxPolicy, render_caption  # noqa: E402
 
 FPS = R.FPS
@@ -84,7 +85,8 @@ class Policy:
         state = state_window(positions[np.clip(len(positions) - 1 + np.array(self.offsets), 0, None)], velocities, torques, self.offsets)
         observation = self.policy.model.observe(*self.policy.inputs(self.captions, list(self.snapshots), torch.as_tensor(state)[None].to(DEVICE)))
         action = self.policy.scale(self.act(observation)[0].double(), "action", inverse=True).cpu().numpy()
-        commands = np.concatenate([last_command[:6] + action[:, :6].cumsum(0), action[:, 6:]], axis=1)
+        anchor = anti_windup_anchor(last_command, positions[-1])
+        commands = np.concatenate([anchor[:6] + action[:, :6].cumsum(0), action[:, 6:]], axis=1)
         torch.cuda.synchronize()
         return commands, time.perf_counter() - t0
 
