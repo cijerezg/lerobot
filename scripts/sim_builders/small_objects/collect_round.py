@@ -67,6 +67,11 @@ class Policy:
                                for key in self.config.camera_keys])
         return self.policy.encode(cameras[None].to(DEVICE).float() / 255)
 
+    def act(self, observation):
+        """The scaled chunk of one decision: the actor's mean plus its noise."""
+        model = self.policy.model
+        return model.actor.sample(*model.act(observation))[0]
+
     @torch.no_grad()
     def chunk(self, obs, positions, velocities, torques, last_command):
         """The next CHUNK commands (follower deg) from the present observation and the episode's readings so far (the last = now),
@@ -77,10 +82,8 @@ class Policy:
         for _ in range(1 if self.snapshots else len(self.offsets)):
             self.snapshots.append(latent)
         state = state_window(positions[np.clip(len(positions) - 1 + np.array(self.offsets), 0, None)], velocities, torques, self.offsets)
-        model = self.policy.model
-        observation = model.observe(*self.policy.inputs(self.captions, list(self.snapshots), torch.as_tensor(state)[None].to(DEVICE)))
-        action, _ = model.actor.sample(*model.act(observation))
-        action = self.policy.scale(action[0].double(), "action", inverse=True).cpu().numpy()
+        observation = self.policy.model.observe(*self.policy.inputs(self.captions, list(self.snapshots), torch.as_tensor(state)[None].to(DEVICE)))
+        action = self.policy.scale(self.act(observation)[0].double(), "action", inverse=True).cpu().numpy()
         commands = np.concatenate([last_command[:6] + action[:, :6].cumsum(0), action[:, 6:]], axis=1)
         torch.cuda.synchronize()
         return commands, time.perf_counter() - t0

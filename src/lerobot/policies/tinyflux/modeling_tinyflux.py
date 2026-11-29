@@ -158,21 +158,23 @@ class Actor(Head):
         ids = chunk_ids(b, c.chunk_size, c.fps, obs.tokens.device)
         x = self.read(self.queries.expand(b, -1, -1), ids, obs)
         log_std = self.spread_out(x.mean(dim=1)).view(b, c.spread_knots, c.action_dim)
-        return self.chunk_out(x).float(), log_std.float().clamp(c.log_std_min, c.log_std_max)
+        return self.chunk_out(x).float().clamp(-c.action_clip, c.action_clip), log_std.float().clamp(c.log_std_min, c.log_std_max)
 
     def sample(self, mean: Tensor, log_std: Tensor) -> tuple[Tensor, Tensor]:
-        """Gaussian noise at the knots, interpolated along the chunk and added; log prob of the knot noise."""
+        """Gaussian noise at the knots, interpolated along the chunk and added, clamped; log prob of the knot noise."""
         noise = torch.randn_like(log_std) * log_std.exp()
         log_prob = torch.distributions.Normal(0.0, log_std.exp()).log_prob(noise).sum(dim=(1, 2))
         along = F.interpolate(noise.transpose(1, 2), size=mean.shape[1], mode="linear", align_corners=True)
-        return mean + along.transpose(1, 2), log_prob
+        return (mean + along.transpose(1, 2)).clamp(-self.config.action_clip, self.config.action_clip), log_prob
 
 
 class Critic(Head):
     def __init__(self, config: TinyFluxConfig):
         super().__init__(config, config.critic_blocks)
         self.config = config
-        self.action_in = nn.Linear(config.action_dim, config.hidden_size, bias=False)
+        # the bias keeps the size of an action through the first norm of the blocks: without it Q(s, a) = Q(s, k a)
+        self.action_in = nn.Linear(config.action_dim, config.hidden_size)
+        nn.init.normal_(self.action_in.bias, std=0.02)
         self.value_token = nn.Parameter(torch.randn(1, config.hidden_size) * 0.02)
         self.value_out = nn.Linear(config.hidden_size, config.num_value_bins, bias=False)
         nn.init.zeros_(self.value_out.weight)

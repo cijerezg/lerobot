@@ -7,9 +7,11 @@ scripts/sim_builders/small_objects/make_real_rewards.py (``rewards.reward_column
 The critic's unit is one object (approach, grasp, move, release), not the recorded episode (``units``):
 
     done_t      = reward.placed_t or reward.released_t     a place that counts, or a release / drop that does not
+                  or failed_t                              sim: the run stopped with an object not placed (end of the
+                                                           plan, IK failure: ``next.truncated`` of the root)
                   or t is frame number unit_frames of its unit (the time limit); the next frame starts a new unit
     failure_t   = -1 on a done without a place, else 0     the term ``failure`` of the weights
-    truncated_t = last frame of an episode without a done
+    truncated_t = last frame of an episode without a done  (a real recording that stops, the frames after the last place)
 
 With H = chunk size, the transition of frame t is (s_t, a_{t:t+H}, R_t, s_{t+H}, bootstrap_t):
 
@@ -33,20 +35,20 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from lerobot.rl.flux3 import windows
-from lerobot.utils.constants import DONE
+from lerobot.utils.constants import DONE, TRUNCATED
 
 REWARD_TERMS = ("progress", "time", "torque", "table", "drop", "failure")  # robots/rebot_b601_sim/rewards.py; failure: units()
-EVENTS = ("reward.placed", "reward.released", "episode_index")
+EVENTS = ("reward.placed", "reward.released", TRUNCATED, "episode_index")
 
 
-def units(placed: np.ndarray, released: np.ndarray, episode: np.ndarray, unit_frames: int) -> tuple:
+def units(placed: np.ndarray, released: np.ndarray, failed: np.ndarray, episode: np.ndarray, unit_frames: int) -> tuple:
     """[frames] done, failure and truncated of the module docstring."""
     done, failure = np.zeros(len(placed), dtype=bool), np.zeros(len(placed))
     start = 0
     for t in range(len(placed)):
         if episode[t] != episode[t - 1]:
             start = t
-        if placed[t] or released[t] or t - start + 1 == unit_frames:
+        if placed[t] or released[t] or failed[t] or t - start + 1 == unit_frames:
             done[t] = True
             failure[t] = 0.0 if placed[t] else -1.0
             start = t + 1
@@ -54,37 +56,50 @@ def units(placed: np.ndarray, released: np.ndarray, episode: np.ndarray, unit_fr
     return done, failure, last & ~done
 
 
+def has_reward_columns(root) -> bool:
+    """True for a root whose parquet files hold the reward columns (a sim root)."""
+    return DONE in pq.read_schema(sorted(Path(root).glob("data/*/*.parquet"))[0]).names
+
+
 def read_rewards(root, weights: dict[str, float], unit_frames: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """[frames] reward, done and truncated, in frame order."""
+    """[frames, terms] weight * reward term (order of ``REWARD_TERMS``), [frames] done and truncated, in frame order.
+
+    The step reward r_t is the sum over the terms.
+    """
     files = sorted(Path(root).glob("data/*/*.parquet"))
-    columns = [*EVENTS, *(f"reward.{term}" for term in weights if term != "failure")]
-    if DONE in pq.read_schema(files[0]).names:
+    columns = [*EVENTS, *(f"reward.{term}" for term in REWARD_TERMS if term != "failure")]
+    if has_reward_columns(root):
         table = pd.concat(pd.read_parquet(f, columns=["index", *columns]) for f in files).sort_values("index")
         table = {key: np.stack(table[key]).reshape(-1) for key in columns}
     else:
         from lerobot.robots.rebot_b601_sim.rewards import reward_columns  # imports mujoco
 
         table = reward_columns(root)
+        table[TRUNCATED] = np.zeros(len(table[TRUNCATED]), dtype=bool)  # a recording that stops is not the end of a unit
     done, table["reward.failure"], truncated = units(*(table[key] for key in EVENTS), unit_frames)
-    reward = sum(w * table[f"reward.{term}"].astype(np.float64) for term, w in weights.items())
-    return reward, done, truncated
+    terms = np.stack([weights[term] * table[f"reward.{term}"].astype(np.float64) for term in REWARD_TERMS], axis=1)
+    return terms, done, truncated
 
 
-def chunk_transitions(reward: np.ndarray, done: np.ndarray, frames: pd.DataFrame, chunk: int, discount: float) -> dict:
-    """[frames] ``return``, ``bootstrap`` and ``valid`` of the module docstring."""
+def chunk_transitions(terms: np.ndarray, done: np.ndarray, frames: pd.DataFrame, chunk: int, discount: float) -> dict:
+    """[frames] ``return``, ``bootstrap`` and ``valid`` of the module docstring, from ``terms`` [frames, terms].
+
+    ``terms`` [frames, terms]: R_t of each reward term alone; ``return`` is their sum.
+    """
     _, last = windows.episode_bounds(frames)
-    t = np.arange(len(reward))
-    ret = np.zeros(len(reward))
-    alive = np.ones(len(reward), dtype=bool)
-    terminal = np.zeros(len(reward), dtype=bool)
+    t = np.arange(len(terms))
+    ret = np.zeros(terms.shape)
+    alive = np.ones(len(terms), dtype=bool)
+    terminal = np.zeros(len(terms), dtype=bool)
     for k in range(chunk):
         j = np.minimum(t + k, last)
         alive &= t + k <= last
-        ret += alive * discount**k * reward[j]
+        ret += (alive * discount**k)[:, None] * terms[j]
         terminal |= alive & done[j]
         alive &= ~done[j]
     return {
-        "return": ret.astype(np.float32),
+        "return": ret.sum(axis=1).astype(np.float32),
+        "terms": ret.astype(np.float32),
         "bootstrap": np.where(terminal, 0.0, discount**chunk).astype(np.float32),
         "valid": terminal | (t + chunk <= last),
     }
@@ -110,8 +125,9 @@ if __name__ == "__main__":
     print(f"discount {args.discount:.6f} per step, {args.discount**args.chunk:.4f} per chunk of {args.chunk}; weights {weights}")
     for root in args.roots:
         frames = windows.read_frames(root)
-        reward, done, truncated = read_rewards(root, weights, args.unit_frames)
-        columns = chunk_transitions(reward, done, frames, args.chunk, args.discount)
+        terms, done, truncated = read_rewards(root, weights, args.unit_frames)
+        reward = terms.sum(axis=1)
+        columns = chunk_transitions(terms, done, frames, args.chunk, args.discount)
         to_go = returns_to_go(reward, done, frames, args.discount)
         print(f"{root}: {len(frames)} frames, {frames.episode_index.nunique()} episodes, {int(done.sum())} done, {int(truncated.sum())} truncated")
         print(f"  chunks with a done {(columns['bootstrap'] == 0).mean():.4f}, without s' {1 - columns['valid'].mean():.4f}")

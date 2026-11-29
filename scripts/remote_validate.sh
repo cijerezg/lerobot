@@ -11,6 +11,7 @@
 #   lerobot/scripts/remote_validate.sh lerobot-tinypi outputs/runs/.../checkpoints/000400
 #   lerobot/scripts/remote_validate.sh --sim outputs/runs/.../checkpoints/000400   # MuJoCo nail-clipper eval instead of the probes
 #   lerobot/scripts/remote_validate.sh --with-sim outputs/runs/.../checkpoints/000400   # probes, then the sim eval, one pass (chase: -- --with-sim)
+#   lerobot/scripts/remote_validate.sh outputs/runs/<tinyflux run>/checkpoints/001000    # a tinyflux_rl checkpoint: validate_tinyflux.py instead of the probes
 #
 # The remote run is launched detached (setsid + nohup), so a dropped ssh does not kill
 # a two-hour probe suite — the tail reconnects, and `--attach` picks a run back up from
@@ -108,6 +109,14 @@ else die "no .venv found under $CODE or $WS"; fi
 CKPT="$(cd "$CKPT" && pwd)"
 if [[ -d "$CKPT/pretrained_model" ]]; then MODEL="$CKPT/pretrained_model"; else MODEL="$CKPT"; fi
 [[ -f "$MODEL/config.json" ]] || die "no config.json in $MODEL — is that a checkpoint?"
+# A tinyflux_rl checkpoint (the type in its config.json) runs scripts/sim_builders/small_objects/validate_tinyflux.py: no probe
+# config, no buffer cache. TINYFLUX_VAL_ARGS = the script's extra flags (--scenes 2 --frames 64 ...).
+TINYFLUX=0
+[[ "$("$VENV/bin/python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["type"])' "$MODEL/config.json")" == tinyflux_rl ]] && TINYFLUX=1
+(( TINYFLUX && (SIM || WITH_SIM) )) && die "--sim / --with-sim are not for a tinyflux_rl checkpoint"
+if (( TINYFLUX )); then CONFIG="$MODEL/train_config.json"; LAUNCHER=sim_builders/small_objects/validate_tinyflux.py; fi
+SMALL="$WS/lerobot/scripts/sim_builders"
+SIM_RL="$WS/outputs/sim_rl"
 
 # Slug: <run>-<step> for .../<run>/checkpoints/<step>[/pretrained_model], else basename.
 step_dir="$MODEL"; [[ "$(basename "$MODEL")" == "pretrained_model" ]] && step_dir="$(dirname "$MODEL")"
@@ -169,6 +178,13 @@ else
     grep -hoE "(^|[[:space:]])($asset_keys):[[:space:]]*[^[:space:]#]+" "$CONFIG" \
       | sed -E 's/.*:[[:space:]]*//; s/^"//; s/"$//' | grep -v '^null$' | sort -u
   )
+  # tinyflux_rl: the dataset roots of the run, the held-out root of validate_tinyflux.py (HELD_OUT), the VAE and the word table.
+  if (( TINYFLUX )); then
+    mapfile -t ASSETS < <("$VENV/bin/python" -c 'import json, sys
+policy, train = (json.load(open(sys.argv[1] + "/" + name)) for name in ("config.json", "train_config.json"))
+print("\n".join([policy["video_vae_id"], policy["molmo_dir"], *(source["root"] for source in train["dataset"]["sources"])]))' "$MODEL"
+      echo outputs/data/rebot_val_2026-11-27-small-objects-v1-annotated-v1)
+  fi
   # diverse.enabled: false: the corpus root is not read (2026-11-15: it is on neither machine).
   if grep -A1 '^diverse:' "$CONFIG" | grep -qE '^[[:space:]]+enabled:[[:space:]]*false'; then
     diverse_root="$(sed -n '/^diverse:/,/^[^[:space:]#]/{s/^[[:space:]]+root:[[:space:]]*([^[:space:]#]+).*/\1/p}' -E "$CONFIG" | head -1)"
@@ -205,6 +221,17 @@ else
     run sshx "mkdir -p '$WS/lerobot/annotation_data'" && run rsync -a -e "ssh ${SSH_OPTS[*]}" "$WS/lerobot/annotation_data/tip_offset" "$HOST:$WS/lerobot/annotation_data/" || die "tip target rsync failed"
   fi
 
+  # tinyflux_rl: the sim scripts (verify_tube_peg.py is imported by the small objects ones), the round 0 scenes of the rollouts
+  # and the reward columns of the real roots. The dataset roots are static assets (preflight above).
+  if (( TINYFLUX )); then
+    run sshx "mkdir -p '$SMALL/small_objects' '$SMALL/tube_peg' '$SIM_RL/round0/rebot_b601_sim/scenes' '$SIM_RL/real_rewards'" || die "cannot prepare the sim folders"
+    run rsync -a --exclude='__pycache__/' --exclude='renders/' -e "ssh ${SSH_OPTS[*]}" "$SMALL/small_objects/" "$HOST:$SMALL/small_objects/" || die "small objects scripts rsync failed"
+    run rsync -a --exclude='__pycache__/' --exclude='renders/' -e "ssh ${SSH_OPTS[*]}" "$SMALL/tube_peg/" "$HOST:$SMALL/tube_peg/" || die "tube peg scripts rsync failed"
+    run rsync -a -e "ssh ${SSH_OPTS[*]}" "$SIM_RL/round0/rebot_b601_sim/scenes/" "$HOST:$SIM_RL/round0/rebot_b601_sim/scenes/" || die "scenes rsync failed"
+    run rsync -a -e "ssh ${SSH_OPTS[*]}" "$SIM_RL/round0/rebot_b601_follower" "$HOST:$SIM_RL/round0/" || die "follower link rsync failed"
+    run rsync -a --include='*.parquet' --exclude='*' -e "ssh ${SSH_OPTS[*]}" "$SIM_RL/real_rewards/" "$HOST:$SIM_RL/real_rewards/" || die "real rewards rsync failed"
+  fi
+
   # ── Sync checkpoint ───────────────────────────────────────────────────────────
   info "sync checkpoint ($(du -sh "$MODEL" | cut -f1))"
   # rsync creates only the last component of the destination path, so a checkpoint from
@@ -236,7 +263,11 @@ export LAYOUTS='${SIM_LAYOUTS:-}'
 export SIM_EVAL_ARGS='${SIM_EVAL_ARGS:-}'
 cd '$WS' || exit 97
 echo \$\$ > '$STATE/pid'
-bash lerobot/scripts/$LAUNCHER '$MODEL' '$PROBE_RUN' '$REMOTE_CONFIG'
+if (( $TINYFLUX )); then
+  MUJOCO_GL=egl PYTHONSAFEPATH=1 '$VENV/bin/python' lerobot/scripts/$LAUNCHER '$MODEL' --out '$PROBE_RUN/validation/step_00000000' ${TINYFLUX_VAL_ARGS:-}
+else
+  bash lerobot/scripts/$LAUNCHER '$MODEL' '$PROBE_RUN' '$REMOTE_CONFIG'
+fi
 rc=\$?
 if (( $WITH_SIM )); then
   # Same run dir: run_sim_eval.sh adds validation/step_00000000/sim next to the probes.
@@ -331,7 +362,8 @@ if (( EXIT == 0 )); then
   info "done. results: $RESULT_DIR/"
   view_root="$RESULT_DIR"; [[ -n "$RUN_NAME" ]] && view_root="$RUN_ROOT"
   if (( SIM || WITH_SIM )); then info "sim: $RESULT_DIR/sim/summary.md; videos: $RESULT_DIR/sim/<layout>/videos/ep<N>_{top,wrist,wrist_depth}.mp4 (compare_probes shows them side by side: uv run python -m lerobot.scripts.compare_probes '$view_root' ...)"; fi
-  if (( ! SIM )); then info "view: uv run --no-project --python .venv/bin/python python -m lerobot.scripts.view_probes '$view_root'"; fi
+  if (( TINYFLUX )); then info "numbers: $RESULT_DIR/summary.json; clips: $RESULT_DIR/clips/"
+  elif (( ! SIM )); then info "view: uv run --no-project --python .venv/bin/python python -m lerobot.scripts.view_probes '$view_root'"; fi
 else
   info "log: $LLOG"
 fi

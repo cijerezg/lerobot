@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +31,14 @@ CHUNK = "tinyflux_chunk"  # [chunk_size, 7] actions t .. t + chunk_size - 1, the
 RETURN = "tinyflux_return"
 BOOTSTRAP = "tinyflux_bootstrap"
 VALID = "tinyflux_valid"
+TO_GO = "tinyflux_return_to_go"  # the discounted return to the end of the unit, for the log
+TERMS = "tinyflux_return_terms"  # [6] the return of each reward term alone (transitions.REWARD_TERMS), for the log
+SIM = "tinyflux_sim"  # the root holds the reward columns, for the log
 
 
 class TinyFluxTrainer(Trainer):
     dataset = None  # the first buffer's dataset: the task strings
+    sources = None  # the buffers' source_index -> source name, for the log
 
     def make_policy(self, cfg) -> nn.Module:
         policy_cfg = cfg.policy
@@ -74,18 +79,20 @@ class TinyFluxTrainer(Trainer):
         chunk = policy_cfg.model.chunk_size
         if self.dataset is None:
             self.dataset = buffer.dataset
+            self.sources = {}
+        self.sources[int(buffer.complementary_info["source_index"][0])] = buffer.offline_source.name
         root = buffer.dataset.root
         frames = windows.read_frames(root)
         states = windows.states(frames)
         weights = buffer.offline_source.reward_weights
         if weights is None:
             weights = policy_cfg.reward_weights
-        reward, done, truncated = transitions.read_rewards(root, weights, round(policy_cfg.unit_max_s * buffer.dataset.fps))
+        terms, done, truncated = transitions.read_rewards(root, weights, round(policy_cfg.unit_max_s * buffer.dataset.fps))
         # done is the end of a unit (one object) and lives in the chunk columns only. The buffer keeps the recorded
         # episodes for the lookback and the frames of s': every last frame of one is a boundary.
         last = windows.episode_bounds(frames)[1]
         buffer.truncateds[: len(last)] = torch.as_tensor(last == np.arange(len(last)))
-        columns = transitions.chunk_transitions(reward, done, frames, chunk, policy_cfg.discount)
+        columns = transitions.chunk_transitions(terms, done, frames, chunk, policy_cfg.discount)
         offsets = np.asarray(policy_cfg.obs_offsets)
         commands = np.stack(frames[ACTION]).astype(np.float32)
         actions = windows.command_targets(commands, frames, policy_cfg.delta_absolute_dims)
@@ -102,6 +109,11 @@ class TinyFluxTrainer(Trainer):
         _install_buffer_column(buffer, RETURN, torch.as_tensor(columns["return"]), fill_value=0)
         _install_buffer_column(buffer, BOOTSTRAP, torch.as_tensor(columns["bootstrap"]), fill_value=0)
         _install_buffer_column(buffer, VALID, torch.as_tensor(columns["valid"]), fill_value=False)
+        _install_buffer_column(buffer, TERMS, torch.as_tensor(columns["terms"]), fill_value=0)
+        to_go = transitions.returns_to_go(terms.sum(axis=1), done, frames, policy_cfg.discount).astype(np.float32)
+        _install_buffer_column(buffer, TO_GO, torch.as_tensor(to_go), fill_value=0)
+        sim = torch.full((len(frames),), transitions.has_reward_columns(root))
+        _install_buffer_column(buffer, SIM, sim, fill_value=False)
         buffer.use_drq = False
         # the frames of s_{t + chunk} that are not already frames of s_t
         buffer.configure_future_images(self.future_offsets(policy_cfg), policy_cfg.camera_keys)
@@ -150,25 +162,45 @@ class TinyFluxTrainer(Trainer):
             sac.reset(model, optimizers, policy_cfg.reset_parts)
             logging.info(f"[TINYFLUX] reset of {policy_cfg.reset_parts} at critic update {updates}")
         steps = int(policy_cfg.gradient_accumulation_steps)
+        start = time.perf_counter()
         optimizer = optimizers["critic"]
         optimizer.zero_grad()
         alpha = policy.log_alpha.exp().detach()
         totals: dict[str, float] = {}
+        q, sim, source, to_go = [], [], [], []
         for _ in range(steps):
             raw = move_transition_to_device(next(online_iter), device)
             info = raw["complementary_info"]
             s, s_next = self.transition(policy, raw, cfg, with_next=True)
             action = policy.scale(info[CHUNK].float(), "action")
-            loss, metrics = sac.critic_loss(
+            loss, q_data, metrics = sac.critic_loss(
                 model, s, action, info[RETURN], info[BOOTSTRAP], info[VALID], s_next, alpha, policy_cfg
             )
             (loss / steps).backward()
+            for i, term in enumerate(transitions.REWARD_TERMS):
+                metrics[f"batch/return_{term}"] = sac.masked_mean(info[TERMS][:, i], info[VALID])
             for key, value in metrics.items():
                 totals[key] = totals.get(key, 0.0) + value / steps
+            q.append(q_data)
+            sim.append(info[SIM])
+            to_go.append(info[TO_GO])
+            source.append(info["source_index"])
         params = [*model.trunk.parameters(), *model.critic.parameters()]
-        totals["critic_grad_norm"] = nn.utils.clip_grad_norm_(params, policy_cfg.optimizer_grad_clip_norm).item()
+        totals["critic/grad_norm"] = nn.utils.clip_grad_norm_(params, policy_cfg.optimizer_grad_clip_norm).item()
         optimizer.step()
         policy.critic_updates += 1
+        # over the samples of all the step's batches
+        q, sim, source, to_go = torch.cat(q), torch.cat(sim), torch.cat(source), torch.cat(to_go)
+        totals["critic/q_data_minus_return_to_go"] = (q - to_go).mean().item()
+        dq, dg = q - q.mean(), to_go - to_go.mean()
+        totals["critic/q_data_return_to_go_corr"] = ((dq * dg).sum() / (dq.norm() * dg.norm()).clamp(min=1e-8)).item()
+        for name, rows in (("sim", sim), ("real", ~sim)):
+            if rows.any():
+                totals[f"critic/q_data_{name}"] = q[rows].mean().item()
+        for index, name in self.sources.items():
+            totals[f"batch/samples_{name}"] = (source == index).sum().item()
+        totals["lr/critic"] = optimizer.param_groups[0]["lr"]
+        totals["run/critic_seconds"] = time.perf_counter() - start
         return totals
 
     def update_target_networks(self, policy: nn.Module) -> None:
@@ -183,6 +215,7 @@ class TinyFluxTrainer(Trainer):
         policy = getattr(policy, "module", policy)
         model = policy.model
         steps = int(policy_cfg.gradient_accumulation_steps)
+        start = time.perf_counter()
         optimizers["policy"].zero_grad()
         optimizers["alpha"].zero_grad()
         alpha = policy.log_alpha.exp().detach()
@@ -191,23 +224,39 @@ class TinyFluxTrainer(Trainer):
         for _ in range(steps):
             raw = move_transition_to_device(next(online_iter), device)
             s, _ = self.transition(policy, raw, cfg, with_next=False)
-            loss, log_prob, metrics = sac.actor_loss(model, s, alpha, policy_cfg)
+            action = policy.scale(raw["complementary_info"][CHUNK].float(), "action")
+            loss, log_prob, metrics = sac.actor_loss(model, s, action, alpha, policy_cfg)
             (loss / steps).backward()
             temperature_loss = sac.alpha_loss(policy.log_alpha, log_prob, policy_cfg.target_entropy)
             (temperature_loss / steps).backward()
-            metrics["loss_alpha"] = temperature_loss.item()
+            metrics["actor/alpha_loss"] = temperature_loss.item()
             for key, value in metrics.items():
                 totals[key] = totals.get(key, 0.0) + value / steps
         model.critic.requires_grad_(True)
-        totals["actor_grad_norm"] = nn.utils.clip_grad_norm_(
+        totals["actor/grad_norm"] = nn.utils.clip_grad_norm_(
             model.actor.parameters(), policy_cfg.optimizer_grad_clip_norm
         ).item()
         optimizers["policy"].step()
         optimizers["alpha"].step()
-        totals["alpha"] = policy.log_alpha.exp().item()
-        if kwargs["optimization_step"] % cfg.log_freq == 0:
-            logging.info("[TINYFLUX] " + "  ".join(f"{key} {value:.4f}" for key, value in totals.items()))
+        totals["actor/alpha"] = policy.log_alpha.exp().item()
+        totals["lr/policy"] = optimizers["policy"].param_groups[0]["lr"]
+        totals["lr/alpha"] = optimizers["alpha"].param_groups[0]["lr"]
+        totals["run/actor_seconds"] = time.perf_counter() - start
         return totals
+
+    def log_metrics(self, training_infos: dict, step: int, aim_logger, _policy: nn.Module) -> None:
+        """One console line per group of names (critic / actor / batch / lr / run), then Aim (not at step 0)."""
+        seconds = training_infos["run/critic_seconds"] + training_infos.get("run/actor_seconds", 0.0)
+        training_infos["run/seconds_per_step"] = seconds
+        training_infos["run/gpu_peak_gib"] = torch.cuda.max_memory_allocated() / 2**30
+        lines: dict[str, list[str]] = {}
+        for key, value in training_infos.items():
+            group, _, name = key.partition("/")
+            if name:
+                lines.setdefault(group, []).append(f"{name} {value:.4g}")
+        for group, parts in lines.items():
+            logging.info(f"[TINYFLUX] step {step} {group}: " + "  ".join(parts))
+        super().log_metrics(training_infos, step, aim_logger, _policy)
 
     # -- the loop's other hooks -------------------------------------------------------------------------
     def build_training_batch(self, *_, **__):

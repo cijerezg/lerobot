@@ -49,10 +49,11 @@ keys are fields of `TinyFluxRLConfig`; defaults in brackets.
 $w$ = `reward_weights` [1 for each of progress / time / torque / table / drop / failure],
 $T$ = last frame of the recorded episode. The critic's unit is one object (approach, grasp, move, release), not
 the episode. With $p_t$ = `reward.placed` (a place that counts), $q_t$ = `reward.released` (a release or drop
-without a place, an object off the desk), $u_t$ = first frame of the unit of frame $t$ (the episode's first
+without a place, an object off the desk), $f_t$ = sim only: last frame of a run that stopped with an object not
+placed (`next.truncated`: end of the plan, IK failure; 0 in a real root), $u_t$ = first frame of the unit of frame $t$ (the episode's first
 frame, or the frame after the last done) and $L$ = `unit_max_s` [30] in frames:
 
-$$d_t = p_t \lor q_t \lor (t - u_t + 1 = L), \qquad \texttt{reward.failure}_t = -\,[\,d_t \land \lnot p_t\,]$$
+$$d_t = p_t \lor q_t \lor f_t \lor (t - u_t + 1 = L), \qquad \texttt{reward.failure}_t = -\,[\,d_t \land \lnot p_t\,]$$
 
 The lookback and the frames of $s_{t+H}$ still follow the recorded episode.
 
@@ -131,6 +132,88 @@ $u$ = number of critic steps so far (saved in the checkpoint):
 99% / max of $r_t$, $R_t$ and the return to go $\sum_{k \ge 0} \gamma^k r_{t+k}$. Round 0 from the raw
 `rewards.json` (484 episodes, 255,331 frames): return to go 1% -2.4, median 2.5, 99% 6.4, min -15.8, max 7.9.
 
+## Logged
+
+Every `log_freq` steps `TinyFluxTrainer.log_metrics` prints one console line per group (`[TINYFLUX] step N <group>: ...`)
+and sends the same names to Aim as `train/<group>/<name>` (Aim gets nothing at step 0). A step = `gradient_accumulation_steps`
+batches; unless a line says otherwise a value is computed per batch and averaged over them. $B$ = batch size,
+$m$ = valid, $\langle x \rangle_m = \sum_t m_t x_t / \max(1, \sum_t m_t)$, $\tilde y$ = the target before the clamp.
+The `critic` and `batch` lines describe the critic's batches, the `actor` line the actor's (other draws); no
+`actor` line during `critic_warmup_steps`.
+
+- `critic/loss` = $L_Q$
+- `critic/q_data` = $\frac{1}{B} \sum_t Q(s_t, a_t)$, $a_t$ the stored chunk
+- `critic/q_data_sim`, `critic/q_data_real` = mean of $Q(s_t, a_t)$ over the step's samples from sim roots / real roots (sim = the root's parquet files hold the reward columns); absent when the step has no such sample
+- `critic/q_data_std` = standard deviation of $Q(s_t, a_t)$ over the batch (how far Q moves across states)
+- `critic/q_other_minus_q_data` = $\frac{1}{B} \sum_t \big( Q(s_t, a_{t'}) - Q(s_t, a_t) \big)$, $a_{t'}$ the stored chunk of the batch's next sample (one more pass of the critic head, no gradient); `critic/q_other_abs_change` = the mean of its absolute value (how far Q moves across actions); `critic/q_data_above_other` = share of samples with $Q(s_t, a_t) > Q(s_t, a_{t'})$. A critic that ignores the action: abs change far under `q_data_std`, share 0.5
+- `critic/q_data_minus_return_to_go` = mean over the step's samples of $Q(s_t, a_t) - G_t$, $G_t = \sum_{k \ge 0} \gamma^k r_{t+k}$ to the end of the unit (the first done, or the episode end); `critic/q_data_return_to_go_corr` = their correlation over the step's samples
+- `critic/target` = $\langle y \rangle_m$
+- `critic/td_error` = $\langle |y - Q(s_t, a_t)| \rangle_m$
+- `critic/target_below_min` = $\langle [\tilde y < v_{\min}] \rangle_m$, `critic/target_above_max` = $\langle [\tilde y > v_{\max}] \rangle_m$
+- `critic/next_log_prob` = $\langle \log \pi(a' \mid s_{t+H}) \rangle_m$
+- `critic/valid` = $\frac{1}{B} \sum_t m_t$
+- `critic/done` = $\frac{1}{B} \sum_t m_t [b_t = 0]$
+- `critic/grad_norm` = norm of the gradient of $L_Q$ over $\theta, \psi$ before clipping, once per step
+- `actor/loss` = $L_\pi$
+- `actor/q` = $\frac{1}{B} \sum_t Q(s_t, a)$, $a$ the actor's sample
+- `actor/q_minus_q_data` = $\frac{1}{B} \sum_t \big( Q(s_t, a) - Q(s_t, a_t) \big)$, one more pass of the critic head without a gradient
+- `actor/q_above_q_data` = share of samples with $Q(s_t, a) > Q(s_t, a_t)$
+- `actor/mean_abs`, `actor/data_abs` = mean of $|\mu_\phi(s_t)|$ / $|a_t|$ over $B \times 30 \times 7$; `actor/mean_beyond_2`, `actor/data_beyond_2` = share of those values beyond $\pm 2$
+- `actor/mean_std_states`, `actor/data_std_states` = the chunk averaged over its 30 steps, its standard deviation over the batch, averaged over the 7 joints, for $\mu_\phi$ / the stored chunk (near 0 = one output for every state)
+- `actor/log_prob` = $\frac{1}{B} \sum_t \log \pi(a \mid s_t)$
+- `actor/alpha` = $e^{\log\alpha}$ after the step, `actor/alpha_loss` = $L_\alpha$
+- `actor/log_std_mean`, `actor/log_std_min`, `actor/log_std_max` = mean / min / max of $\log\sigma$ over the batch's $B \times 3 \times 7$ knot values
+- `actor/log_std_at_min` = share of knot values with $\log\sigma \le$ `log_std_min`, `actor/log_std_at_max` = share with $\log\sigma \ge$ `log_std_max`
+- `actor/mean_to_data` = mean over $B \times 30 \times 7$ of $|\mu_\phi(s_t) - a_t|$, scaled action units
+- `actor/grad_norm` = norm of the gradient of $L_\pi$ over $\phi$ before clipping, once per step
+- `batch/return_<term>` = $\langle \sum_{k < n_t} \gamma^k w_{\text{term}}\, \texttt{reward.term}_{t+k} \rangle_m$ for progress / time / torque / table / drop / failure: the term's part of $R_t$ (weighted, discounted, summed over the chunk); the six add up to $\langle R_t \rangle_m$
+- `batch/samples_<source name>` = number of samples from that source in the step's batches (a sum, not a mean)
+- `lr/critic`, `lr/policy`, `lr/alpha` = the optimizers' learning rates
+- `run/critic_seconds`, `run/actor_seconds` = wall time of the critic step / the actor step; `run/seconds_per_step` = their sum
+- `run/gpu_peak_gib` = `torch.cuda.max_memory_allocated()` in GiB, since the process started
+
+The loop itself adds `offline_buffer_size` and, every step, `Optimization frequency loop [Hz]`.
+
+## Validation (2026-11-28)
+
+`scripts/sim_builders/small_objects/validate_tinyflux.py <run>/checkpoints/<step>/pretrained_model` writes
+`<run>/validation/step_<8 digits>/`: `summary.json`, `rollouts/<scene>/<mode>/`, `clips/<scene>_<mode>.mp4`. On the
+DGX: `remote_validate.sh` / `chase_validate.sh` (the policy type is read from the checkpoint's `config.json`).
+Weights $w$, unit limit $L$, discount $\gamma$ and the value range are the checkpoint's. Everything is in value units.
+
+**Return to go.** With $e_t$ = the first done frame at or after $t$ (the end of the unit of frame $t$):
+
+$$G_t = \sum_{k=0}^{e_t - t} \gamma^k r_{t+k}$$
+
+**Critic numbers of a set of frames $F$.** $Q_t = Q_{\theta,\psi}(s_t, a_t)$, $p_t$ = the critic's bin probabilities:
+
+| name | formula |
+|---|---|
+| `correlation` | Pearson correlation of $Q_t$ and $G_t$ over $F$ |
+| `mean_abs_error` | $\frac{1}{\lvert F \rvert} \sum_t \lvert Q_t - G_t \rvert$ |
+| `mean_q`, `mean_return` | means of $Q_t$, $G_t$ |
+| `edge_bins` | mean of $p_{t,0} + p_{t,\text{last}}$ (probability on the two outer bins) |
+| `return_outside` | share of frames with $G_t \notin [v_{\min}, v_{\max}]$ |
+
+**Dataset frames.** Per root, `--frames` [300] random frames whose unit has its done inside the recorded episode;
+$a_t$ = the stored chunk; $s_t$ built as in the trainer, the frames decoded from the root's videos (no buffer cache).
+
+| frames | held out |
+|---|---|
+| `--held-out` roots [`rebot_val_2026-11-27-small-objects-v1-annotated-v1`, 1 episode, 18 units] | yes: in no source |
+| each source of the checkpoint's `train_config.json` | no: training frames, named so in the table |
+| the decisions of the rollouts below | yes for sim: the checkpoint's own rollouts |
+
+**Sim rollouts.** The first `--scenes` [16] of `SCENES` (round 0 scenes, fixed list: one object of each kind, two of
+a kind, mixed kinds, more objects), once per mode, seed 0: `sampled` = mean chunk + knot noise (as
+`collect_round.py`), `mean` = the mean chunk. A rollout ends as in the collector (all placed, an object off the desk,
+or a unit at $L$). Per rollout: objects placed; units placed / failed / at the limit ($d_t \land p_t$,
+$d_t \land q_t$, the rest); `return_per_unit` = mean of $G_u$ over the first ticks $u$ of the units; each term per
+second $\frac{1}{\text{seconds}} \sum_t w_k \,\texttt{reward.}k_t$; seconds. At every decision tick $t$:
+$Q(s_t, \text{executed chunk})$ next to $G_t$ of the rollout, summed up in the critic table as `sim rollouts, <mode>`.
+
+Not logged to Aim: the validation path of `remote_validate.sh` has no Aim step.
+
 ## Open
 
 1. Which base blocks to keep. The indices above are evenly spaced placeholders, not measured.
@@ -138,6 +221,8 @@ $u$ = number of critic steps so far (saved in the checkpoint):
 3. Smoked 2026-11-28 only: 20 updates through `rl_offline.py` at batch 8 (critic step 0.83 s, actor step 0.35 s,
    29 GiB), sim only and sim 0.8 + one real root 0.2. No real run. The VAE encodes 4 frames per sample in the
    critic step and 3 in the actor step, inside the loop.
+   2026-11-28, with the log above: 12 steps, all four sources, batch 8 x 2 batches per step, critic step 1.6 s, actor
+   step 0.71 s, 31.8 GiB; the actor's pass on the stored chunk takes 8 ms per batch of 8.
 4. Not measured, set by hand: `target_update_period`, `target_entropy_per_dim`, `alpha_init`, the three learning
    rates, `hl_gauss_sigma_ratio` (0.75 as Farebrother et al. 2024; the MolmoAct2 critic ran larger), the value range.
 5. The sim collector (`scripts/sim_builders/small_objects/collect_round.py`) loads a trainer checkpoint with

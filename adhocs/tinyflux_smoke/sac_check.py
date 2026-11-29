@@ -6,6 +6,7 @@ on the GPU, one update at ``--batch``, with time and peak memory.
 
 import argparse
 import itertools
+import logging
 import tempfile
 import time
 from types import SimpleNamespace
@@ -26,7 +27,10 @@ from lerobot.rl.tinyflux.rl_tinyflux_trainer import (
     CHUNK,
     NEXT_STATE,
     RETURN,
+    SIM,
     STATE,
+    TERMS,
+    TO_GO,
     VALID,
     TinyFluxTrainer,
 )
@@ -37,6 +41,7 @@ parser.add_argument("--full", action="store_true")
 parser.add_argument("--batch", type=int, default=8)
 args = parser.parse_args()
 
+logging.basicConfig(level=logging.INFO, format="%(message)s", force=True)  # the trainer's console lines
 torch.manual_seed(0)
 B, SIDE = (args.batch, 448) if args.full else (4, 64)
 CAMERAS = ["observation.images.top", "observation.images.wrist"]
@@ -89,6 +94,7 @@ cfg = SimpleNamespace(policy=config, log_freq=1)
 policy = TinyFluxPolicy(config, frozen=frozen).to(device)
 model = policy.model
 trainer = TinyFluxTrainer()
+trainer.sources = {0: "noise"}
 optimizers = build_named_adamw_optimizers(trainer.get_optimizer_groups(policy, cfg), config, seed=0)
 print("observation offsets", config.obs_offsets, " future frames", trainer.future_offsets(config))
 print("trained parameters %d, all bf16: %s" % (
@@ -109,6 +115,10 @@ def batches():
             RETURN: torch.randn(B),
             BOOTSTRAP: torch.tensor([0.97, 0.97, 0.0, 0.97] * (B // 4)),
             VALID: torch.tensor([True, True, True, False] * (B // 4)),
+            TERMS: torch.randn(B, 6),
+            TO_GO: torch.randn(B),
+            SIM: torch.tensor([True, True, False, False] * (B // 4)),
+            "source_index": torch.zeros(B, dtype=torch.long),
         }
         yield {
             "state": state, "next_state": {}, "action": torch.zeros(B, 7), "reward": torch.zeros(B),
@@ -148,6 +158,9 @@ line = torch.where(
     torch.lerp(knots[:, 1:2], knots[:, 2:], position[None, :, None] - 1),
 )
 assert torch.allclose(chunk, line, atol=1e-5)
+# the critic's first norm keeps the size of the action (it did not before action_in had a bias)
+normed = lambda a: model.critic.blocks[0].pre_norm(model.critic.action_in(a.to(model.critic.action_in.weight))).float()  # noqa: E731
+assert not torch.allclose(normed(chunk), normed(3 * chunk), atol=1e-2)
 print("1. knot noise: log prob (B,) over 3 x 7 knot values; chunk = straight lines through knots at steps 0 / 14.5 / 29")
 
 # -- 2. binned target -----------------------------------------------------------------------------------
@@ -163,18 +176,25 @@ frames = pd.DataFrame({"episode_index": [0] * 50 + [1] * 40})
 done = np.zeros(90, dtype=bool)
 done[49] = True
 g = 0.9
-t = transitions.chunk_transitions(np.ones(90), done, frames, 30, g)
+t = transitions.chunk_transitions(np.ones((90, 2)) / 2, done, frames, 30, g)
 series = lambda n: (1 - g**n) / (1 - g)  # noqa: E731
 assert np.allclose(t["return"][[0, 20, 30, 49, 50, 80]], [series(30), series(30), series(20), 1, series(30), series(10)])
 assert np.allclose(t["bootstrap"][[0, 19, 20, 30, 49, 50, 80]], [g**30, g**30, 0, 0, 0, g**30, g**30])
+assert np.allclose(t["terms"].sum(axis=1), t["return"]) and np.allclose(t["terms"][:, 0], t["return"] / 2)
 assert t["valid"][:50].all() and t["valid"][50:60].all() and not t["valid"][60:].any()
 assert np.allclose(transitions.returns_to_go(np.ones(90), done, frames, g)[[0, 49, 50]], [series(50), 1, series(40)])
 # units: a place at frame 9, a release without one at 19, the limit of 25 frames at 44, the episode end; then episode 1
-placed, released = np.zeros(90, dtype=bool), np.zeros(90, dtype=bool)
+placed, released, failed = np.zeros(90, dtype=bool), np.zeros(90, dtype=bool), np.zeros(90, dtype=bool)
 placed[[9, 49]], released[19] = True, True
-unit_done, failure, truncated = transitions.units(placed, released, frames.episode_index.to_numpy(), 25)
+unit_done, failure, truncated = transitions.units(placed, released, failed, frames.episode_index.to_numpy(), 25)
 assert np.flatnonzero(unit_done).tolist() == [9, 19, 44, 49, 74] and np.flatnonzero(failure).tolist() == [19, 44, 74]
 assert np.flatnonzero(truncated).tolist() == [89]
+# a sim run that stops with its object not placed: a failure at its last frame, and its last chunks are kept
+failed[89] = True
+unit_done, failure, truncated = transitions.units(placed, released, failed, frames.episode_index.to_numpy(), 25)
+assert np.flatnonzero(unit_done).tolist() == [9, 19, 44, 49, 74, 89] and failure[89] == -1 and not truncated.any()
+t = transitions.chunk_transitions(failure[:, None], unit_done, frames, 30, g)
+assert t["valid"][75:].all() and (t["bootstrap"][75:] == 0).all() and np.allclose(t["return"][[75, 89]], [-(g**14), -1])
 print("3. chunk transitions: return / bootstrap / valid as rl/tinyflux/transitions.py states")
 
 # -- 4. updates through the trainer (the first one moves the readouts only: they start at zero) -------------
@@ -201,13 +221,12 @@ for update in range(1, 2 if args.full else 4):
     moved_by_actor |= moved
     assert all(p.requires_grad for p in model.critic.parameters())
     # alpha falls while the entropy is above its target (log prob + target < 0), and rises below it
-    assert (policy.log_alpha.item() < alpha_before) == (info["log_prob_mean"] + config.target_entropy < 0)
+    assert (policy.log_alpha.item() < alpha_before) == (info["actor/log_prob"] + config.target_entropy < 0)
     assert all(np.isfinite(v) for v in info.values())
-    print(
-        f"   update {update}: loss_critic {info['loss_critic']:.4f}  loss_actor {info['loss_actor']:.4f}  "
-        f"log_prob {info['log_prob_mean']:.2f}  alpha {info['alpha']:.5f}  valid {info['critic_valid_fraction']:.2f}  "
-        f"target copied {copied}"
-    )
+    assert info["critic/valid"] == 0.75 and info["critic/done"] == 0.25 and info["batch/samples_noise"] == B
+    info["Optimization step"] = update
+    trainer.log_metrics(info, update, None, policy)  # the console lines
+    print(f"   update {update}: {len(info)} metrics finite, target copied {copied}")
 if args.full:
     print(f"batch {B}: critic + actor update {seconds:.2f} s, peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
     print("critic update moved", sorted(moved_by_critic), "; actor update moved", sorted(moved_by_actor))

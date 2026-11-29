@@ -294,6 +294,28 @@ Probe a checkpoint by hand while the chase is up:
 
 flock outputs/remote_val/.dgx.lock lerobot/scripts/remote_validate.sh <ckpt>
 
+## tinyFLUX validation (tinyflux_rl checkpoints)
+
+Critic against the return that followed (dataset frames + sim rollouts), 16 fixed scenes with the sampled and the mean chunk, clips. Writes `<run>/validation/step_<step>/` (`summary.json`, `clips/`, `rollouts/`); see `docs/notes/tinyflux.md`, "Validation".
+
+MUJOCO_GL=egl PYTHONSAFEPATH=1 uv run python lerobot/scripts/sim_builders/small_objects/validate_tinyflux.py outputs/runs/<run>/checkpoints/<step>/pretrained_model
+
+Flags: `--frames 300` (per root), `--scenes 16`, `--modes sampled mean`, `--held-out <root> ...`, `--out DIR`.
+
+On the DGX (the policy type is read from the checkpoint; the dataset roots without `depth/` must already be there, the buffer cache is not used). `TINYFLUX_VAL_ARGS` = the script's flags:
+
+lerobot/scripts/remote_validate.sh outputs/runs/<run>/checkpoints/<step>
+
+TINYFLUX_VAL_ARGS="--scenes 2 --frames 64" lerobot/scripts/remote_validate.sh outputs/runs/<run>/checkpoints/<step>
+
+Every new checkpoint of a run:
+
+setsid nohup lerobot/scripts/chase_validate.sh outputs/runs/<run> > /dev/null 2>&1 &
+
+A new real root (training or held out) needs its reward columns first (writes `outputs/sim_rl/real_rewards/<root name>.parquet` and rewrites `summary.json` there for the roots given):
+
+PYTHONSAFEPATH=1 uv run python lerobot/scripts/sim_builders/small_objects/make_real_rewards.py <root> ...
+
 ## Hardware checks
 
 Probe follower motors:

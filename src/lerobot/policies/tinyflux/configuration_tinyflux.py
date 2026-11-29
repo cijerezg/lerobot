@@ -37,6 +37,7 @@ class TinyFluxConfig:
     log_std_init: float = -2.0
     log_std_min: float = -5.0
     log_std_max: float = 0.0
+    action_clip: float = 6.0  # the mean chunk and the sampled chunk are clamped to +-this, as the stored actions are
 
     # Critic: Q(s, chunk) as logits over value bins.
     num_value_bins: int = 101
