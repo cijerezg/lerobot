@@ -20,10 +20,15 @@ from scipy.signal import butter, filtfilt
 _BUTTER_B, _BUTTER_A = butter(N=2, Wn=0.2, btype="low")
 
 
-def apply_butterworth_filter(actions: torch.Tensor | np.ndarray) -> torch.Tensor | np.ndarray:
+def apply_butterworth_filter(
+    actions: torch.Tensor | np.ndarray,
+    *,
+    exclude_dims: tuple[int, ...] | list[int] = (),
+) -> torch.Tensor | np.ndarray:
     """Zero-phase low-pass Butterworth filter along the time axis of an [T, D]
     action chunk, returning the same type it was given. Returns input unchanged
     when T is too short for filtfilt's default padlen (3 * max(len(a), len(b)) = 9).
+    Channels in ``exclude_dims`` (e.g. a step-actuated gripper ``[-1]``) stay unfiltered.
 
     The runtimes hold the chunk as a tensor and the probes reduce it in float64
     numpy; the filter is the same either way, and a caller having to convert around
@@ -31,11 +36,20 @@ def apply_butterworth_filter(actions: torch.Tensor | np.ndarray) -> torch.Tensor
     """
     if actions.shape[0] <= 9:
         return actions
+    d = actions.shape[-1]
+    excluded = {idx % d for idx in exclude_dims}
     if isinstance(actions, torch.Tensor):
         arr = actions.detach().to(torch.float32).cpu().numpy()
         smoothed = filtfilt(_BUTTER_B, _BUTTER_A, arr, axis=0)
+        if excluded:
+            for idx in excluded:
+                smoothed[..., idx] = arr[..., idx]
         return torch.as_tensor(smoothed.copy(), dtype=actions.dtype, device=actions.device)
-    return np.ascontiguousarray(filtfilt(_BUTTER_B, _BUTTER_A, actions, axis=0))
+    smoothed = np.ascontiguousarray(filtfilt(_BUTTER_B, _BUTTER_A, actions, axis=0))
+    if excluded:
+        for idx in excluded:
+            smoothed[..., idx] = actions[..., idx]
+    return smoothed
 
 
 def bound_action_chunk(

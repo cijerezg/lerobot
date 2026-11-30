@@ -34,8 +34,28 @@ class Flux3RLConfig(Flux3Config):
     # The trunk weights are bf16: a plain AdamW write rounds most updates away.
     optimizer_stochastic_rounding: bool = True
     # -- run time (rl/rtc_actor_runtime.py) --
-    # The chunk queue's settings; the sampler itself takes no correction from the last chunk yet.
     rtc_config: RTCConfig = field(default_factory=RTCConfig)
+    # ReBot B601 7-DOF safety envelope (measured across tidy + small1 + small2 with headroom, plus follower joint_limits).
+    action_lag_limits: list[float] | None = field(
+        default_factory=lambda: [20.0, 25.0, 25.0, 20.0, 15.0, 35.0, 120.0]
+    )
+    action_delta_limits: list[float] | None = field(
+        default_factory=lambda: [65.0, 75.0, 85.0, 65.0, 40.0, 100.0, 270.0]
+    )
+    action_clamp_limits: list[list[float]] | None = field(
+        default_factory=lambda: [
+            [-145.0, 145.0],
+            [-170.0, 1.0],
+            [-200.0, 1.0],
+            [-80.0, 90.0],
+            [-90.0, 90.0],
+            [-90.0, 90.0],
+            [-270.0, 0.0],
+        ]
+    )
+    action_step_limits: list[float] | None = field(
+        default_factory=lambda: [5.0, 6.0, 8.0, 5.0, 4.0, 9.0, 50.0]
+    )
     # The caption's speed clause, one of SPEED_LEVELS.
     eval_speed: str = "normal"
     # The rollout's steps in order, as the subtask console and the sim scorer walk them. The caption

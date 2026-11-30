@@ -96,7 +96,7 @@ for index in args.frames:
             predicted.append(vae.decode(latent.to("cuda", torch.bfloat16))[0].float())  # (3, T, H, W) in [-1, 1]
         recorded = packing.materialize_video(
             torch.stack([views[key][config.n_obs_steps :: config.future_video_stride] for key in cameras]),
-            None, "cuda", layout=config.camera_layout, canvas_hw=config.future_canvas_hw,
+            None, "cuda", layout=config.camera_layout, canvas_hw=config.future_canvas_hw or config.canvas_hw,
         )
     n = min(predicted[0].shape[1], recorded.shape[1])
     both = torch.cat([recorded[:, :n]] + [video[:, :n] for video in predicted], dim=2)  # recorded on top

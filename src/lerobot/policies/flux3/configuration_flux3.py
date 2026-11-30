@@ -73,9 +73,10 @@ class Flux3Config(PreTrainedConfig):
             by ``conditioning``. Overrides are responsible for handling the configured inputs.
         condition_on_past_actions: Concatenate processed past commands with state history. Requires
             history conditioning and doubles the conditioning head width.
-        action_representation: ``absolute`` commands or consecutive command ``delta`` values. Command
-            deltas require the paired history processors; they differ from state-relative actions.
-        delta_absolute_dims: Channels left absolute in command-delta mode (e.g. ``[-1]`` for a gripper).
+        action_representation: ``absolute`` commands, consecutive command ``delta`` values, or state-anchored
+            ``anchor`` deltas (``c_{t+k} - s_t``, per-timestep normalized). Command/anchor deltas require the paired
+            history processors.
+        delta_absolute_dims: Channels left absolute in ``delta`` or ``anchor`` mode (e.g. ``[-1]`` for a gripper).
         n_obs_steps: Observation timesteps used at inference. The PEFT default uses the current images
             and measured state only, encoded as one snapshot with no past-action conditioning.
         chunk_size: Actions predicted per call (the model's action chunk; 32 for the reference recipe).
@@ -130,7 +131,8 @@ class Flux3Config(PreTrainedConfig):
     # History only (fork): frames between the n_obs_steps observations (snapshot + state token each).
     obs_stride: int = 1
     # Optional bootstrap statistics for exporting processors; never read by the model.
-    normalization_stats: dict[str, dict[str, list[float]]] | None = None
+    # Action quantiles may be per-channel [D] or per-timestep [chunk_size, D] (anchor deltas).
+    normalization_stats: dict[str, dict[str, list[float] | list[list[float]]]] | None = None
     normalization_clip: float = 6.0
     separate_timesteps: bool = True
     video_logit_mean: float = 1.08
@@ -232,16 +234,16 @@ class Flux3Config(PreTrainedConfig):
         if self.conditioning not in ("frame", "history"):
             raise ValueError("conditioning must be frame or history")
         packing.build_packer(self)  # Fail unknown layouts before building the model.
-        if self.action_representation not in ("absolute", "delta"):
-            raise ValueError("action_representation must be absolute or delta")
+        if self.action_representation not in ("absolute", "delta", "anchor"):
+            raise ValueError("action_representation must be absolute, delta, or anchor")
         if self.conditioning != "history" and (
-            self.condition_on_past_actions or self.action_representation == "delta"
+            self.condition_on_past_actions or self.action_representation in ("delta", "anchor")
         ):
             raise ValueError(
-                "Past-action conditioning and command deltas currently require history conditioning"
+                "Past-action conditioning and delta/anchor actions currently require history conditioning"
             )
-        if self.action_representation != "delta" and self.delta_absolute_dims:
-            raise ValueError("delta_absolute_dims requires action_representation=delta")
+        if self.action_representation not in ("delta", "anchor") and self.delta_absolute_dims:
+            raise ValueError("delta_absolute_dims requires action_representation=delta or anchor")
         if self.loss_reduction not in ("joint_tokens", "modalities"):
             raise ValueError("loss_reduction must be joint_tokens or modalities")
         if not 0 <= self.conditioning_noise_max <= 1:
@@ -382,12 +384,31 @@ class Flux3Config(PreTrainedConfig):
         if self.normalization_stats is not None:
             for stream in ("action", "state"):
                 stats = self.normalization_stats.get(stream, {})
+                dim = state_dim if stream == "state" else self.action_dim
                 for q in ("q01", "q99"):
                     values = stats.get(q, [])
-                    dim = state_dim if stream == "state" else self.action_dim
-                    if len(values) != dim or any(not math.isfinite(v) for v in values):
+                    if stream == "action" and values and isinstance(values[0], list | tuple):
+                        if len(values) != self.chunk_size or any(
+                            len(row) != dim or any(not math.isfinite(v) for v in row) for row in values
+                        ):
+                            raise ValueError(
+                                f"normalization_stats.action.{q} needs ({self.chunk_size}, {dim}) finite values"
+                            )
+                    elif len(values) != dim or any(not math.isfinite(v) for v in values):
                         raise ValueError(f"normalization_stats.{stream}.{q} needs {dim} finite values")
-                if any(hi < lo for lo, hi in zip(stats["q01"], stats["q99"], strict=True)):
+                q01, q99 = stats["q01"], stats["q99"]
+                if isinstance(q01[0], list | tuple) != isinstance(q99[0], list | tuple):
+                    raise ValueError(f"normalization_stats.{stream} q01/q99 shapes disagree")
+                pairs = (
+                    (
+                        (lo, hi)
+                        for row_lo, row_hi in zip(q01, q99, strict=True)
+                        for lo, hi in zip(row_lo, row_hi, strict=True)
+                    )
+                    if isinstance(q01[0], list | tuple)
+                    else zip(q01, q99, strict=True)
+                )
+                if any(hi < lo for lo, hi in pairs):
                     raise ValueError(f"normalization_stats.{stream} has inverted quantiles")
         if any(not -self.action_dim <= d < self.action_dim for d in self.delta_absolute_dims):
             raise ValueError("delta_absolute_dims entries must be within the action dimension")

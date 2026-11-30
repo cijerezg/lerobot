@@ -747,6 +747,8 @@ def probe_frame_inputs(
         "frame_idx": frame_idx,
         "global_idx": global_idx,
     }
+    if cfg.policy.type == "flux3_rl" and getattr(dataset, "root", None) is not None:
+        result["dataset_root"] = str(dataset.root)
     depth_event_config = getattr(cfg.policy, "depth_gripper_event_loss", None)
     if with_gripper_event_targets and getattr(depth_event_config, "enabled", False):
         # An RGB-only prepared source carries no event labels: zero targets, as in training,

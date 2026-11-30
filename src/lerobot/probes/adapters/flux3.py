@@ -28,13 +28,13 @@ import torchvision.transforms.functional as F_vision
 from torch import Tensor
 
 from lerobot.datasets.diverse_actor_selection import CAMERA_ROLE_MAP
-from lerobot.policies.flux3 import Flux3Policy, make_flux3_pre_post_processors
-from lerobot.policies.flux3.f3 import packing
+from lerobot.policies.flux3 import make_flux3_pre_post_processors
+from lerobot.policies.flux3.f3 import VEC_DIM, packing
 from lerobot.policies.flux3.processor_flux3 import ObservationHistoryNormalizerProcessorStep
 from lerobot.probes.base import AttentionCaptureResult, ProbablePolicy
 from lerobot.probes.utils import COMMAND_HISTORY_KEY, MOTOR_TORQUE_KEY, split_probe_complementary
 from lerobot.rl.flux3 import windows
-from lerobot.rl.flux3.inference import COMMAND_HISTORY
+from lerobot.rl.flux3.inference import COMMAND_HISTORY, Flux3RuntimePolicy
 from lerobot.rl.flux3.rl_flux3 import render_caption
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.motor_velocity import VELOCITY_KEY
@@ -64,17 +64,34 @@ class _PassDone(Exception):
 
 
 class Flux3Adapter(ProbablePolicy):
+    def __init__(self, policy, preprocessor, postprocessor, device: torch.device, cfg):
+        super().__init__(policy, preprocessor, postprocessor, device, cfg)
+        self._future_datasets: dict[str, object] = {}
+
     @classmethod
     def load(cls, cfg, device: torch.device, dataset) -> "Flux3Adapter":
         policy_cfg = cfg.policy
         policy_cfg.device = device.type
         policy_cfg.compile_model = False  # the captures hook the DiT's blocks
-        # the quantiles of the training roots, saved with the checkpoint's config
-        saved = json.loads((Path(policy_cfg.pretrained_path) / "config.json").read_text())
-        policy_cfg.normalization_stats = saved["normalization_stats"]
         assert policy_cfg.camera_layout == "side_by_side" and policy_cfg.history_snapshots == policy_cfg.n_obs_steps
-        preprocessor, postprocessor = make_flux3_pre_post_processors(policy_cfg)
-        policy = Flux3Policy.from_pretrained(policy_cfg.pretrained_path, config=policy_cfg).to(device).eval()
+        if policy_cfg.pretrained_path:
+            # the quantiles of the training roots, saved with the checkpoint's config
+            saved = json.loads((Path(policy_cfg.pretrained_path) / "config.json").read_text())
+            policy_cfg.normalization_stats = saved["normalization_stats"]
+            preprocessor, postprocessor = make_flux3_pre_post_processors(policy_cfg)
+            policy = Flux3RuntimePolicy.from_pretrained(policy_cfg.pretrained_path, config=policy_cfg).to(device).eval()
+        else:
+            from lerobot.rl.offline_dataset_utils import get_offline_dataset_sources
+
+            roots = [source.root for source in get_offline_dataset_sources(cfg)]
+            policy_cfg.normalization_stats = windows.normalization_stats(
+                roots,
+                policy_cfg.delta_absolute_dims,
+                action_representation=policy_cfg.action_representation,
+                chunk_size=policy_cfg.chunk_size,
+            )
+            preprocessor, postprocessor = make_flux3_pre_post_processors(policy_cfg)
+            policy = Flux3RuntimePolicy(policy_cfg).to(device).eval()
         return cls(policy, preprocessor, postprocessor, device, cfg)
 
     @property
@@ -127,6 +144,8 @@ class Flux3Adapter(ProbablePolicy):
     # ── Action prediction ────────────────────────────────────────────────────
 
     def _predict(self, observations: list[dict], task_str: str, subtasks: list, noise: Tensor | None):
+        if noise is None:
+            noise = self.flow_noise_like(len(observations), self._cfg.policy.inference_seed)
         batch = self._preprocessor(self._inputs(observations, task_str, subtasks))
         action_noise, video_noise = self._split_noise(noise)
         with torch.no_grad():
@@ -158,11 +177,163 @@ class Flux3Adapter(ProbablePolicy):
         return self._predict(observations, task_str, subtasks, noise)
 
     def normalize_gt_actions(self, gt_actions: Tensor, state: Tensor | None) -> Tensor:
-        """The demonstration's commands as the model's targets. The delta of the first step is taken
-        from the measured position, not from the command before the frame (which the caller does not pass)."""
+        """The demonstration's commands as the model's targets."""
         step = next(s for s in self._preprocessor.steps if isinstance(s, ObservationHistoryNormalizerProcessorStep))
+        if step.action_representation == "anchor":
+            targets = gt_actions.float() - state[None, : gt_actions.shape[-1]].float().to(gt_actions.device)
+            if step.absolute_dims:
+                targets[..., step.absolute_dims] = gt_actions.float()[..., step.absolute_dims]
+            return step.scale(targets[None], "action")[0].cpu()
         commands = torch.cat([state[None, : gt_actions.shape[-1]], gt_actions]).float()
         return step._normalized_commands(commands[None])[0].cpu()
+
+    # ── Training objective ───────────────────────────────────────────────────
+
+    def _future_frames(self, root: str, global_idx: int) -> dict[str, Tensor]:
+        cfg = self._cfg.policy
+        if root not in self._future_datasets:
+            from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+            fps = float(self._cfg.env.fps)
+            times = [(1 + k) / fps for k in range(0, cfg.chunk_size, cfg.future_video_stride)]
+            self._future_datasets[root] = LeRobotDataset(
+                Path(root).name,
+                root=root,
+                delta_timestamps={cam: times for cam in cfg.camera_order},
+                video_backend=self._cfg.dataset.video_backend,
+            )
+        item = self._future_datasets[root][int(global_idx)]
+        return {
+            cam: F_vision.resize(item[cam].float(), list(cfg.image_storage_size))[None]
+            for cam in cfg.camera_order
+        }
+
+    @torch.no_grad()
+    def training_losses(
+        self,
+        frame: dict,
+        *,
+        flow_timesteps: Tensor | None = None,
+        flow_noise_seed: int | None = None,
+        dropout: bool = False,
+    ) -> dict:
+        """Evaluate FLUX 3's joint action + future-video flow-matching objective across ``flow_timesteps``."""
+        cfg = self._cfg.policy
+        modality = self._policy.modality
+        ak = f"x_{modality}"
+
+        inputs = self._inputs([frame["obs"]], frame["task"], [frame["subtask"]])
+        if dropout and cfg.caption_dropout > 0:
+            rng_drop = (
+                None if flow_noise_seed is None else torch.Generator().manual_seed(int(flow_noise_seed) + 17)
+            )
+            if bool((torch.rand(1, generator=rng_drop) < cfg.caption_dropout).item()):
+                inputs["task"] = [""]
+
+        gt_actions = torch.as_tensor(frame["gt_actions"]).float()
+        if gt_actions.ndim == 3:
+            gt_actions = gt_actions[0]
+        gt_actions = gt_actions[: self.chunk_size, : self.action_dim]
+        inputs[ACTION] = torch.cat([inputs[COMMAND_HISTORY].float(), gt_actions[None]], dim=1)
+
+        n_future = len(range(0, cfg.chunk_size, cfg.future_video_stride))
+        root = frame.get("dataset_root")
+        future_cams = self._future_frames(root, int(frame["global_idx"])) if root else None
+        for camera in cfg.camera_order:
+            fut = (
+                future_cams[camera]
+                if future_cams is not None
+                else inputs[camera][:, -1:].expand(-1, n_future, -1, -1, -1)
+            )
+            inputs[camera] = torch.cat([inputs[camera], fut], dim=1)
+
+        batch = self._preprocessor(inputs)
+        cams = self._policy._cameras(batch)
+        canvas = packing.materialize_video(
+            cams[0], None, self._device, layout=cfg.camera_layout, canvas_hw=cfg.canvas_hw
+        )
+        video_1 = self._policy.packer.pack_video(cfg, self._policy.frozen.video_vae, canvas[None], targets=True)
+        state, past_actions = self._policy._conditioning_inputs(batch)
+        actions_1 = self._policy._flip(batch[ACTION].float()).to(self._device)
+        action_1 = self._policy.packer.pack_actions(
+            cfg,
+            state.to(self._device),
+            past_actions.to(self._device) if past_actions is not None else None,
+            actions_1,
+        )
+        caption = self._policy._captions(batch, 1, training=False)[0]
+        ctx_1 = self._policy._context(caption, self._device)[0]
+
+        rng = None if flow_noise_seed is None else torch.Generator().manual_seed(int(flow_noise_seed))
+        if flow_timesteps is not None:
+            action_t = flow_timesteps.detach().float().cpu().reshape(-1)
+        else:
+            action_t = packing.sample_timesteps(
+                1, rng, width=cfg.train_timestep_width, shift=cfg.train_timestep_shift
+            )
+        k = int(action_t.numel())
+
+        if cfg.separate_timesteps:
+            if flow_timesteps is not None and k > 1:
+                from scipy.stats import norm as norm_dist
+
+                q = (np.arange(k) + 0.5) / k
+                video_q = torch.sigmoid(
+                    torch.from_numpy(norm_dist.ppf(q)).float() * cfg.video_logit_std + cfg.video_logit_mean
+                )
+                perm = torch.arange(k) if rng is None else torch.randperm(k, generator=rng)
+                video_t = video_q[perm]
+            else:
+                video_t = torch.sigmoid(torch.randn(k, generator=rng) * cfg.video_logit_std + cfg.video_logit_mean)
+        else:
+            video_t = action_t
+
+        video_k = {key: val.expand(k, *val.shape[1:]).contiguous() for key, val in video_1.items()}
+        action_k = {key: val.expand(k, *val.shape[1:]).contiguous() for key, val in action_1.items()}
+        text_k = packing.pack_text(ctx_1.expand(k, *ctx_1.shape[1:]).contiguous(), VEC_DIM)
+
+        kwargs, targets = packing.build_forward_kwargs(
+            video_k,
+            action_k,
+            text_k,
+            video_t,
+            modality,
+            rng,
+            action_timesteps=action_t,
+            conditioning_noise_max=cfg.conditioning_noise_max if dropout else 0.0,
+        )
+        pred = self._policy.dit(**self._policy._cast_inputs(kwargs))
+
+        sq_err = (pred[ak].float() - targets[ak].float()).square()  # [K, chunk_size, action_dim]
+        losses = packing.flow_loss(
+            pred,
+            targets,
+            modality,
+            cfg.action_loss_weight,
+            cfg.video_loss_weight,
+            reduction=cfg.loss_reduction,
+            channel_weights=cfg.action_channel_weights,
+        )
+        loss_total = float(losses["loss"].item())
+        action_mse = float(sq_err.mean().item())
+        video_mse = float(losses["video_mse"].item())
+
+        return {
+            "loss_total": loss_total,
+            "loss_flow": loss_total,
+            "loss_flow_joint": action_mse,
+            "loss_video_flow": video_mse,
+            "loss_hand_joint": None,
+            "loss_hand_pose": None,
+            "loss_hand_fk": None,
+            "loss_discrete_ce": None,
+            "loss_discrete_z": None,
+            "loss_flow_by_timestep": sq_err.mean(dim=(1, 2)).cpu().numpy(),
+            "loss_flow_by_action_step": sq_err.mean(dim=(0, 2)).cpu().numpy(),
+            "loss_flow_by_dim": sq_err.mean(dim=(0, 1)).cpu().numpy(),
+            "flow_timesteps": action_t.numpy(),
+            "valid_dims": [True] * self.action_dim,
+        }
 
     # ── One DiT pass ─────────────────────────────────────────────────────────
 

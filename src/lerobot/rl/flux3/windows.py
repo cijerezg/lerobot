@@ -65,21 +65,62 @@ def quantiles(values: np.ndarray) -> dict[str, list[float]]:
     return {"q01": np.quantile(values, 0.01, axis=0).tolist(), "q99": np.quantile(values, 0.99, axis=0).tolist()}
 
 
+def anchor_chunks(
+    commands: np.ndarray,
+    states: np.ndarray,
+    frames: pd.DataFrame,
+    chunk_size: int,
+    absolute_dims,
+) -> np.ndarray:
+    """[valid_windows, chunk_size, 7]: c_{t+k} - s_t at each step k=0..chunk_size-1; absolute_dims stay c_{t+k}."""
+    first, last = episode_bounds(frames)
+    n = len(commands)
+    starts = np.flatnonzero((np.arange(n) + chunk_size - 1 <= last) & (first == first[np.minimum(np.arange(n) + chunk_size - 1, n - 1)]))
+    idx = starts[:, None] + np.arange(chunk_size)[None, :]
+    cmd_win = commands[idx]
+    chunks = cmd_win - states[starts, None, : commands.shape[1]]
+    if absolute_dims:
+        chunks[:, :, absolute_dims] = cmd_win[:, :, absolute_dims]
+    return chunks
+
+
 def normalization_stats(
     roots,
     absolute_dims,
     *,
+    action_representation: str = "delta",
+    chunk_size: int | None = None,
     symmetric_deltas: bool = False,
     first_step_from_state: bool = False,
 ) -> dict[str, dict[str, list[float]]]:
-    """Pooled 1% / 99% quantiles of the 21-wide state and of the command targets."""
+    """Pooled 1% / 99% quantiles of the 21-wide state and of the action targets."""
     tables = [read_frames(root) for root in roots]
     all_states = [states(t) for t in tables]
+    if action_representation == "anchor":
+        if chunk_size is None or chunk_size < 1:
+            raise ValueError("anchor normalization_stats requires chunk_size >= 1")
+        all_chunks = [
+            anchor_chunks(np.stack(t[ACTION]).astype(np.float32), st, t, chunk_size, absolute_dims)
+            for t, st in zip(tables, all_states, strict=True)
+        ]
+        pooled = np.concatenate(all_chunks, axis=0)
+        act_q = {
+            "q01": np.quantile(pooled, 0.01, axis=0).tolist(),
+            "q99": np.quantile(pooled, 0.99, axis=0).tolist(),
+        }
+        return {
+            "state": quantiles(np.concatenate(all_states)),
+            "action": act_q,
+        }
     all_actions = []
     for t, st in zip(tables, all_states, strict=True):
         commands = np.stack(t[ACTION]).astype(np.float32)
-        acts = command_targets(commands, t, absolute_dims)
-        if first_step_from_state:
+        acts = (
+            commands
+            if action_representation == "absolute"
+            else command_targets(commands, t, absolute_dims)
+        )
+        if first_step_from_state and action_representation == "delta":
             starts = np.unique(episode_bounds(t)[0])
             action_dim = acts.shape[1]
             abs_set = {d % action_dim for d in absolute_dims}

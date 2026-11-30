@@ -411,7 +411,11 @@ def _load_val_dataset(cfg: TrainRLServerPipelineConfig, fallback_dataset):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
     logging.info(f"[VAL] Loading validation dataset from {val_path}")
-    ds = LeRobotDataset(repo_id=cfg.dataset.repo_id, root=val_path)
+    ds = LeRobotDataset(
+        repo_id=cfg.dataset.repo_id,
+        root=val_path,
+        video_backend=cfg.dataset.video_backend,
+    )
     ds.delta_timestamps = None
     ds.delta_indices = None
     return ds
@@ -821,6 +825,34 @@ def run_offline_training(
     elif runtime.num_processes > 1:
         set_seed(runtime.process_index)
 
+    # ── Zero-step validation fast-path (flux3_rl on Spark without replay memmap cache) ──
+    if offline_steps == 0 and cfg.policy.type == "flux3_rl":
+        val_dataset = (
+            _load_val_dataset(cfg, fallback_dataset=offline_dataset)
+            if runtime.is_main_process
+            else offline_dataset
+        )
+        runtime.wait_for_everyone()
+        if bool(getattr(cfg, "val_on_start", False)):
+            if runtime.is_main_process:
+                _run_validation_probes(
+                    policy=raw_policy,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    val_dataset=val_dataset,
+                    reference_dataset=offline_dataset,
+                    device=device,
+                    cfg=cfg,
+                    step=cfg.val_step_on_start,
+                    aim_logger=aim_logger,
+                )
+                for parameter in raw_policy.parameters():
+                    parameter.grad = None
+            runtime.wait_for_everyone()
+        if runtime.is_main_process:
+            logging.info("[RL_OFFLINE] Validation-only pass complete (offline_steps=0).")
+        return
+
     # ── Replay buffer ─────────────────────────────────────────────────────────
     memory_cfg = getattr(cfg.policy, "memory", None)
     history_offsets = memory_cfg.history_offsets(fps) if memory_cfg is not None else None
@@ -1097,13 +1129,21 @@ def run_offline_training(
     val_freq = int(getattr(cfg, "val_freq", 0) or 0)
     val_on_start = bool(getattr(cfg, "val_on_start", False))
 
-    # Held-out flow + FAST CE at log_freq. Only rank 0 owns its packed CPU cache.
+    # Held-out validation loss at log_freq. Only rank 0 owns its packed CPU cache.
     val_loss_frames = int(getattr(cfg, "val_loss_frames", 0) or 0)
     val_loss = None
     if runtime.is_main_process and val_loss_frames > 0:
-        from lerobot.rl.molmoact2.val_loss import ValLoss
+        if cfg.policy.type == "molmoact2_rl":
+            from lerobot.rl.molmoact2.val_loss import ValLoss
 
-        val_loss = ValLoss(val_dataset, preprocessor, cfg, device, n_frames=val_loss_frames, batch_size=8)
+            val_loss = ValLoss(val_dataset, preprocessor, cfg, device, n_frames=val_loss_frames, batch_size=8)
+        elif cfg.policy.type == "flux3_rl":
+            from lerobot.rl.flux3.val_loss import ValLoss as Flux3ValLoss
+
+            val_loss = Flux3ValLoss(
+                val_dataset, raw_policy, preprocessor, cfg, device, n_frames=val_loss_frames
+            )
+    runtime.wait_for_everyone()
 
     if val_on_start:
         runtime.wait_for_everyone()

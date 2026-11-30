@@ -496,8 +496,14 @@ class ProbeConfig:
     # val SEM decides whether a generalisation gap is readable, so it is the last to cut.
     # objective_max_episodes is split across the training sources, so it is the total
     # train-side episode budget, not per source; on the val side it is the episode cap.
+    # objective_n_frames (when set) targets at least this many total frames per split,
+    # dividing evenly across the split's selected episodes (overrides objective_n_frames_per_episode).
+    objective_n_frames: int | None = None
     objective_n_frames_per_episode: int | None = None
     objective_max_episodes: int | None = None
+    # Multi-step diffusion sampling per frame (offset/shape/collapse); off by default because
+    # 8-sample rollouts dominate runtime and action_trace already measures sampled trajectories.
+    objective_sample_fit: bool = False
 
     # Input swap. Anchors are n_frames_per_episode evenly spaced per episode unless
     # overridden; every anchor gets three donors (same_episode / matched / random) and
@@ -510,6 +516,9 @@ class ProbeConfig:
     # depth, velocity and tip target without their own switch stay the anchor's
     # (probes/input_swap.py).
     input_swap_factors: str = "state,image,subtask"
+    # Optional curated anchor:donor pairs (comma-separated "anchor:donor" or "group=anchor:donor").
+    # Grouped pairs ("torque=8561:8363,velocity=...") run the full population figures stratified by group.
+    input_swap_pairs: str | None = None
     # Deterministic generated-vs-GT 3-D action traces at each of p5 / p50 / p95.
     objective_exemplars_per_band: int = 3
 

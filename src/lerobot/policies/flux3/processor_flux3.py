@@ -236,14 +236,14 @@ class _HistoryQuantiles(ProcessorStep):
         self._quantiles = {}
         if action_dim < 1:
             raise ValueError("action_dim must be positive")
-        if action_representation not in ("absolute", "delta"):
-            raise ValueError("action_representation must be absolute or delta")
+        if action_representation not in ("absolute", "delta", "anchor"):
+            raise ValueError("action_representation must be absolute, delta, or anchor")
         if any(not -action_dim <= d < action_dim for d in self.absolute_dims):
             raise ValueError("absolute_dims must be within the action dimension")
         if len({d % action_dim for d in self.absolute_dims}) != len(self.absolute_dims):
             raise ValueError("absolute_dims must identify distinct channels")
-        if action_representation != "delta" and self.absolute_dims:
-            raise ValueError("absolute_dims requires delta actions")
+        if action_representation not in ("delta", "anchor") and self.absolute_dims:
+            raise ValueError("absolute_dims requires delta or anchor actions")
         if not math.isfinite(normalization_clip) or normalization_clip <= 0:
             raise ValueError("normalization_clip must be finite and positive")
 
@@ -266,9 +266,19 @@ class _HistoryQuantiles(ProcessorStep):
         quantiles = {key: value.detach().cpu().float().clone() for key, value in state.items()}
         for key, value in quantiles.items():
             dim = self.state_dim if key.startswith("state.") else self.action_dim
-            if value.shape != (dim,) or not torch.isfinite(value).all():
-                raise ValueError(f"{key} must contain {dim} finite quantiles")
+            valid_1d = value.shape == (dim,)
+            expected_t = getattr(self, "chunk_size", None)
+            valid_2d = (
+                key.startswith("action.")
+                and value.ndim == 2
+                and value.shape[1] == dim
+                and (expected_t is None and value.shape[0] >= 1 or value.shape[0] == expected_t)
+            )
+            if not (valid_1d or valid_2d) or not torch.isfinite(value).all():
+                raise ValueError(f"{key} must contain ({dim},) or (T, {dim}) finite quantiles, got {tuple(value.shape)}")
         for stream in self.streams:
+            if quantiles[f"{stream}.q01"].shape != quantiles[f"{stream}.q99"].shape:
+                raise ValueError(f"{stream} q01 and q99 shapes disagree")
             if (quantiles[f"{stream}.q99"] < quantiles[f"{stream}.q01"]).any():
                 raise ValueError(f"{stream} quantiles are inverted")
         self._quantiles = quantiles
@@ -281,10 +291,21 @@ class _HistoryQuantiles(ProcessorStep):
         self.validate_statistics()
         lo = self._quantiles[f"{stream}.q01"].to(value)
         hi = self._quantiles[f"{stream}.q99"].to(value)
+        if lo.ndim == 2:
+            if value.ndim == 2:
+                lo, hi = lo[0], hi[0]
+            elif value.ndim == 3 and value.shape[1] != lo.shape[0]:
+                if value.shape[1] < lo.shape[0]:
+                    lo, hi = lo[: value.shape[1]], hi[: value.shape[1]]
+                else:
+                    raise ValueError(f"{stream} length {value.shape[1]} exceeds quantile horizon {lo.shape[0]}")
         span = torch.where(hi - lo > 1e-6, hi - lo, torch.ones_like(lo))
         if inverse:
             return (value + 1) * span / 2 + lo
         return (2 * (value - lo) / span - 1).clamp(-self.normalization_clip, self.normalization_clip)
+
+    def _normalize_action(self, value, *, inverse=False):
+        return self.scale(value, "action", inverse=inverse)
 
     def _normalized_commands(self, commands):
         values = commands[:, 1:]
@@ -345,6 +366,7 @@ class ObservationHistoryNormalizerProcessorStep(_HistoryQuantiles, ObservationPr
         self.commands = deque(maxlen=self.n_obs_steps)
         self.last_command = None
         self.output_anchor = None
+        self.state_anchor = None
 
     def get_config(self):
         return {
@@ -357,9 +379,16 @@ class ObservationHistoryNormalizerProcessorStep(_HistoryQuantiles, ObservationPr
             "obs_stride": self.obs_stride,
         }
 
-    def _past(self, commands):
+    def _past(self, commands, state_anchor=None):
         if commands.ndim != 3 or commands.shape[1:] != (self.n_obs_steps, self.action_dim):
             raise ValueError(f"Expected (B, {self.n_obs_steps}, {self.action_dim}) absolute command history")
+        if self.action_representation == "anchor":
+            if state_anchor is None:
+                raise ValueError("Anchor past-action conditioning requires state_anchor")
+            values = commands - state_anchor[:, None, :].to(commands)
+            if self.absolute_dims:
+                values[..., self.absolute_dims] = commands[..., self.absolute_dims]
+            return self.scale(values, "action")
         return torch.cat([torch.zeros_like(commands[:, :1]), self._normalized_commands(commands)], 1)
 
     def observation(self, obs):
@@ -372,7 +401,10 @@ class ObservationHistoryNormalizerProcessorStep(_HistoryQuantiles, ObservationPr
         past = None
         if actions is not None:
             self._validate_command_window(actions)
-            past = self._past(actions.float()[:, : self.n_obs_steps])
+            if state.ndim != 3 or state.shape[1:] != (self.n_obs_steps, self.state_dim):
+                raise ValueError("History conditioning requires a complete state history")
+            self.state_anchor = state[:, -1, : self.action_dim].clone()
+            past = self._past(actions.float()[:, : self.n_obs_steps], self.state_anchor)
         else:
             if commands is None and (state.ndim == 2 or (state.ndim == 3 and state.shape[1] == 1)):
                 state = state[:, -1] if state.ndim == 3 else state
@@ -398,15 +430,16 @@ class ObservationHistoryNormalizerProcessorStep(_HistoryQuantiles, ObservationPr
                     obs[key] = torch.stack([item[key] for item in kept], 1)
                 state = obs[OBS_STATE]
                 commands = torch.stack(list(self.commands), 1)
+            if state.ndim != 3 or state.shape[1:] != (self.n_obs_steps, self.state_dim):
+                raise ValueError("History conditioning requires a complete state history")
+            self.state_anchor = state[:, -1, : self.action_dim].clone()
             if commands is None:
                 if self.condition_on_past_actions or self.action_representation == "delta":
                     raise ValueError("Offline prediction requires observation.command_history")
             else:
                 commands = commands.float()
-                past = self._past(commands)
+                past = self._past(commands, self.state_anchor)
                 self.output_anchor = commands[:, -1].clone()
-        if state.ndim != 3 or state.shape[1:] != (self.n_obs_steps, self.state_dim):
-            raise ValueError("History conditioning requires a complete state history")
         obs[OBS_STATE] = self.scale(state, "state")
         if self.condition_on_past_actions:
             obs[PAST_ACTIONS] = past
@@ -432,6 +465,7 @@ class ActionTargetNormalizerProcessorStep(_HistoryQuantiles, ActionProcessorStep
         super().__init__(action_dim, action_representation, absolute_dims, normalization_clip)
         self.n_obs_steps = n_obs_steps
         self.chunk_size = chunk_size
+        self.history = None
         if n_obs_steps < 1 or chunk_size < 1:
             raise ValueError("Invalid history/chunk length")
 
@@ -446,12 +480,21 @@ class ActionTargetNormalizerProcessorStep(_HistoryQuantiles, ActionProcessorStep
 
     def action(self, action):
         self._validate_command_window(action)
-        return self._normalized_commands(action.float())[:, self.n_obs_steps - 1 :]
+        commands = action.float()
+        if self.action_representation == "anchor":
+            if self.history is None or self.history.state_anchor is None:
+                raise ValueError("Anchor target normalization requires the paired observation processor")
+            anchor = self.history.state_anchor.to(commands)
+            targets = commands[:, self.n_obs_steps :] - anchor[:, None, :]
+            if self.absolute_dims:
+                targets[..., self.absolute_dims] = commands[:, self.n_obs_steps :, self.absolute_dims]
+            return self.scale(targets, "action")
+        return self._normalized_commands(commands)[:, self.n_obs_steps - 1 :]
 
 
 @ProcessorStepRegistry.register("flux3_action_history_unnormalizer")
 class ActionHistoryUnnormalizerProcessorStep(_HistoryQuantiles, ActionProcessorStep):
-    """Undo normalization and, when configured, integrate consecutive command deltas."""
+    """Undo normalization and reconstruct absolute commands from delta or anchor targets."""
 
     streams = ("action",)
 
@@ -473,16 +516,25 @@ class ActionHistoryUnnormalizerProcessorStep(_HistoryQuantiles, ActionProcessorS
             raise ValueError(f"Predictions must be (B, {self.action_dim}) or (B, T, {self.action_dim})")
         values = self.scale(action.float(), "action", inverse=True)
         commands = values.clone()
-        if self.action_representation == "delta":
-            if self.history.output_anchor is None:
-                raise ValueError("Delta postprocessing requires the preprocessor's command history")
-            anchor = self.history.output_anchor.to(values)
+        if self.action_representation in ("delta", "anchor"):
             absolute = {d % self.action_dim for d in self.absolute_dims}
             dims = [d for d in range(self.action_dim) if d not in absolute]
-            if values.ndim == 3:
-                commands[..., dims] = values[..., dims].cumsum(1) + anchor[:, None, dims]
+            if self.action_representation == "anchor":
+                if self.history.state_anchor is None:
+                    raise ValueError("Anchor postprocessing requires the preprocessor's state anchor")
+                anchor = self.history.state_anchor.to(values)
+                if values.ndim == 3:
+                    commands[..., dims] = values[..., dims] + anchor[:, None, dims]
+                else:
+                    commands[..., dims] += anchor[..., dims]
             else:
-                commands[..., dims] += anchor[..., dims]
+                if self.history.output_anchor is None:
+                    raise ValueError("Delta postprocessing requires the preprocessor's command history")
+                anchor = self.history.output_anchor.to(values)
+                if values.ndim == 3:
+                    commands[..., dims] = values[..., dims].cumsum(1) + anchor[:, None, dims]
+                else:
+                    commands[..., dims] += anchor[..., dims]
         if values.ndim == 2:
             self.history.last_command = commands.clone()
         return commands
@@ -521,6 +573,7 @@ def connect_history_processors(config, pre, post):
                 raise ValueError("Pre/postprocessor action quantiles disagree")
     # Camera selection follows the policy, including overrides when adapting a saved base.
     history.camera_keys = list(config.camera_order)
+    action.history = history
     output.history = history
     return pre, post
 

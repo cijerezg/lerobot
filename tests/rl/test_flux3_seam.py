@@ -102,7 +102,7 @@ def runtime_config(**overrides):
     from lerobot.rl.flux3.rl_flux3 import Flux3RLConfig
 
     cameras = [CAMERA, "observation.images.wrist"]
-    return Flux3RLConfig(
+    defaults = dict(
         n_obs_steps=3,
         history_snapshots=3,
         obs_stride=30,
@@ -117,8 +117,9 @@ def runtime_config(**overrides):
         },
         output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(7,))},
         device="cpu",
-        **overrides,
     )
+    defaults.update(overrides)
+    return Flux3RLConfig(**defaults)
 
 
 def test_runtime_state_window_is_the_training_state_window():
@@ -216,3 +217,360 @@ def test_runtime_policy_takes_the_runtime_arguments(monkeypatch):
     monkeypatch.setattr(Flux3Policy, "predict_action_chunk", lambda self, batch: batch)
     policy = Flux3RuntimePolicy.__new__(Flux3RuntimePolicy)
     assert policy.predict_action_chunk("b", inference_delay=2, prev_chunk_left_over=None, execution_horizon=12) == "b"
+
+
+def test_per_timestep_anchor_roundtrip_and_rtc_alignment(tmp_path):
+    from lerobot.policies.flux3.processor_flux3 import (
+        make_flux3_pre_post_processors,
+        make_flux3_pre_post_processors_from_pretrained,
+    )
+    from lerobot.rl.flux3.inference import chunk_postprocessor
+    from lerobot.rl.rtc_actor_runtime import align_prev_actions
+    from lerobot.utils.action_smoothing import apply_butterworth_filter
+
+    table = frames()  # ep0: 5 frames, ep1: 4 frames
+    cmds = np.stack(table[ACTION]).astype(np.float32)
+    st = windows.states(table)
+    chunks = windows.anchor_chunks(cmds, st, table, chunk_size=3, absolute_dims=[-1])
+    # Valid 3-step starts: indices 0,1,2 in ep0 (len 5) and 5,6 in ep1 (len 4) = 5 starts
+    assert chunks.shape == (5, 3, 7)
+    assert np.allclose(chunks[0, :, :6], cmds[0:3, :6] - st[0:1, :6])
+    assert np.allclose(chunks[0, :, 6], cmds[0:3, 6])
+
+    # Build per-timestep quantiles with diverging spread across k=0..17
+    chunk_size = 18
+    q01 = [[-(k + 1) * 2.0] * 6 + [-200.0] for k in range(chunk_size)]
+    q99 = [[+(k + 1) * 2.0] * 6 + [0.0] for k in range(chunk_size)]
+    stats = {
+        "state": {"q01": [-10.0] * 21, "q99": [10.0] * 21},
+        "action": {"q01": q01, "q99": q99},
+    }
+    cfg = runtime_config(
+        action_representation="anchor",
+        chunk_size=chunk_size,
+        n_action_steps=chunk_size,
+        canvas_hw=(416, 832),
+        normalization_stats=stats,
+    )
+    pre, post = make_flux3_pre_post_processors(cfg)
+
+    # Training window: 3 obs + 18 future commands; state[:, -1, :7] is anchor s_t
+    state_win = torch.zeros(2, 3, 21)
+    state_win[:, -1, :7] = torch.tensor([[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, -50.0], [-5.0] * 7])
+    future_cmds = torch.tensor(
+        [
+            [[11.0, 21.0, 31.0, 41.0, 51.0, 61.0, -100.0 + 5.0 * k] for k in range(chunk_size)],
+            [[-4.0, -4.0, -4.0, -4.0, -4.0, -4.0, -10.0 * k] for k in range(chunk_size)],
+        ]
+    )
+    cmd_win = torch.cat([torch.zeros(2, 3, 7), future_cmds], dim=1)
+    imgs = {cam: torch.zeros(2, 3 + chunk_size, 3, 448, 448) for cam in cfg.camera_order}
+    processed = pre({OBS_STATE: state_win.clone(), ACTION: cmd_win.clone(), **imgs})
+    norm_targets = processed[ACTION]
+    assert norm_targets.shape == (2, chunk_size, 7)
+    # At k=0, delta=+1 on [-2,+2] -> +0.5; at k=3, delta=+1 on [-8,+8] -> +0.125
+    assert torch.allclose(norm_targets[0, 0, :6], torch.full((6,), 0.5), atol=1e-5)
+    assert torch.allclose(norm_targets[0, 3, :6], torch.full((6,), 0.125), atol=1e-5)
+
+    # Decode back WITHOUT observation.command_history
+    pre({OBS_STATE: state_win.clone(), **{k: v[:, :3] for k, v in imgs.items()}})
+    decoded = post(norm_targets)
+    assert torch.allclose(decoded, future_cmds, atol=1e-4)
+
+    # Save & reload processors preserve 2D per-timestep quantiles
+    pre.save_pretrained(tmp_path)
+    post.save_pretrained(tmp_path)
+    pre2, post2 = make_flux3_pre_post_processors_from_pretrained(cfg, tmp_path)
+    pre2({OBS_STATE: state_win[:1].clone(), **{k: v[:1, :3] for k, v in imgs.items()}})
+    assert torch.allclose(chunk_postprocessor(post2)(norm_targets[0]), future_cmds[0], atol=1e-4)
+
+    # RTC leftover alignment shifts both anchor_old -> anchor_now AND quantile index [offset:] -> [:n_left]
+    normalizer = next(s for s in pre.steps if callable(getattr(s, "_normalize_action", None)))
+    anchor_old = state_win[0, -1, :7]
+    anchor_now = anchor_old + torch.tensor([0.5, -0.5, 1.0, 0.0, 0.0, -1.0, 30.0])  # gripper shift +30 must be ignored!
+    prev_leftover = norm_targets[0, 14:]  # last 4 steps (k=14..17) of chunk 0
+    aligned = align_prev_actions(
+        prev_actions=prev_leftover,
+        anchor_old=anchor_old,
+        anchor_now=anchor_now,
+        action_encoding="anchor",
+        chunk_size=chunk_size,
+        normalizer=normalizer,
+    )
+    # Unnormalizing aligned at k=0..3 around anchor_now must recover exact future_cmds[0, 14:18]!
+    padded = torch.zeros(1, chunk_size, 7)
+    padded[0, :4] = aligned
+    pre({OBS_STATE: torch.cat([torch.zeros(1, 2, 21), torch.cat([anchor_now, torch.zeros(14)])[None, None]], dim=1), **{k: v[:1, :3] for k, v in imgs.items()}})
+    reconstructed = post(padded)[0, :4]
+    assert torch.allclose(reconstructed, future_cmds[0, 14:18], atol=1e-4)
+
+    # Butterworth exclude_dims=(-1,) leaves step-change gripper exact while smoothing arm joints
+    step_chunk = torch.zeros(20, 7)
+    step_chunk[10:, :] = 10.0
+    filtered = apply_butterworth_filter(step_chunk, exclude_dims=(-1,))
+    assert torch.equal(filtered[:, 6], step_chunk[:, 6])
+    assert not torch.allclose(filtered[:, 0], step_chunk[:, 0])
+
+
+def test_runtime_policy_batches_and_applies_rtc_guidance(monkeypatch):
+    from lerobot.rl.flux3.inference import Flux3RuntimePolicy
+    from tests.policies.flux3.helpers import FakeVideoVAE, MockTextEncoder
+
+    class HistoryFakeVAE(FakeVideoVAE):
+        def encode_task(self, video):
+            return super().encode(video[:, :, : 1 + 4 * ((video.shape[2] - 1) // 4)])
+
+    monkeypatch.setattr(Flux3RuntimePolicy, "_build_video_vae", lambda self, cfg: HistoryFakeVAE())
+    monkeypatch.setattr(
+        Flux3RuntimePolicy,
+        "_build_text_encoder",
+        lambda self, cfg: MockTextEncoder(self.dit_params.context_in_dim),
+    )
+    stats = {
+        "state": {"q01": [-1.0] * 21, "q99": [1.0] * 21},
+        "action": {"q01": [[-1.0] * 7 for _ in range(18)], "q99": [[1.0] * 7 for _ in range(18)]},
+    }
+    cfg = runtime_config(
+        action_representation="anchor",
+        canvas_hw=(64, 128),
+        chunk_size=18,
+        n_action_steps=18,
+        text_fixed_length=16,
+        guidance_scale=1.0,
+        guidance_scale_action=1.0,
+        normalization_stats=stats,
+        dit_config={
+            "hidden_size": 64,
+            "num_heads": 2,
+            "axes_dim": [8, 8, 8, 8],
+            "depth": 1,
+            "depth_single_blocks": 1,
+            "depth_late_blocks": 0,
+        },
+        input_features={
+            CAMERA: runtime_config().input_features[CAMERA].__class__(type=runtime_config().input_features[CAMERA].type, shape=(3, 64, 64)),
+            "observation.images.wrist": runtime_config().input_features[CAMERA].__class__(type=runtime_config().input_features[CAMERA].type, shape=(3, 64, 64)),
+            OBS_STATE: runtime_config().input_features[OBS_STATE],
+        },
+    )
+    policy = Flux3RuntimePolicy(cfg)
+    batch = {
+        CAMERA: torch.rand(2, 3, 3, 64, 64),
+        "observation.images.wrist": torch.rand(2, 3, 3, 64, 64),
+        OBS_STATE: torch.zeros(2, 3, 21),
+        "task": ["The task is a.", "The task is b."],
+    }
+    g1 = torch.Generator().manual_seed(7)
+    g2 = torch.Generator().manual_seed(7)
+    unguided = policy.predict_action_chunk(batch, generator=g1)
+    target_prefix = torch.full((2, 10, 7), 0.75)
+    guided = policy.predict_action_chunk(
+        batch,
+        inference_delay=4,
+        prev_chunk_left_over=target_prefix,
+        execution_horizon=10,
+        generator=g2,
+    )
+    assert unguided.shape == guided.shape == (2, 18, 7)
+    # RTC guidance must pull the delayed prefix significantly closer to target_prefix (0.75)
+    err_unguided = (unguided[:, :4] - 0.75).abs().mean()
+    err_guided = (guided[:, :4] - 0.75).abs().mean()
+    assert err_guided < err_unguided * 0.5
+
+    # Backbone freeze check: trunk requires_grad=False, heads requires_grad=True
+    policy.set_backbone_frozen(True)
+    assert not next(policy.dit.single_blocks.parameters()).requires_grad
+    assert policy.dit.emb_in["action"].weight.requires_grad
+    assert policy.dit.emb_in["action_cond"].weight.requires_grad
+    policy.set_backbone_frozen(False)
+    assert next(policy.dit.single_blocks.parameters()).requires_grad
+
+    # Probe adapter training_losses + stratified flow_timestep_grid + batched sampling
+    from types import SimpleNamespace
+
+    from lerobot.policies.flux3 import make_flux3_pre_post_processors
+    from lerobot.probes.adapters.flux3 import Flux3Adapter
+    from lerobot.probes.objective import flow_timestep_grid
+
+    grid = flow_timestep_grid(cfg, 4)
+    assert grid.shape == (4,) and (grid > 0).all() and (grid < 1).all()
+    assert list(grid) == sorted(grid)
+
+    pre, post = make_flux3_pre_post_processors(cfg)
+    adapter_cfg = SimpleNamespace(policy=cfg, env=SimpleNamespace(fps=30), dataset=SimpleNamespace(video_backend="pyav"))
+    adapter = Flux3Adapter(policy, pre, post, torch.device("cpu"), adapter_cfg)
+    probe_obs = {
+        CAMERA: torch.rand(1, 3, 64, 64),
+        f"history.{CAMERA}": torch.rand(1, 2, 3, 64, 64),
+        "observation.images.wrist": torch.rand(1, 3, 64, 64),
+        "history.observation.images.wrist": torch.rand(1, 2, 3, 64, 64),
+        OBS_STATE: torch.zeros(1, 7),
+        f"history.{OBS_STATE}": torch.zeros(1, 2, 7),
+        "probe_complementary.motor_velocity": torch.zeros(1, 3, 7),
+        "probe_complementary.motor_torque": torch.zeros(1, 3, 7),
+        "probe_complementary.command_history": torch.zeros(1, 3, 7),
+    }
+    frame = {
+        "obs": probe_obs,
+        "gt_actions": torch.full((18, 7), 0.25),
+        "state": torch.zeros(7),
+        "subtask": "pick up the nut",
+        "task": "tidy up the table",
+        "metadata": None,
+        "episode_idx": 0,
+        "frame_idx": 30,
+        "global_idx": 30,
+    }
+    losses = adapter.training_losses(frame, flow_timesteps=torch.from_numpy(grid).float(), flow_noise_seed=123)
+    assert losses["loss_flow_by_timestep"].shape == (4,)
+    assert losses["loss_flow_by_action_step"].shape == (18,)
+    assert losses["loss_flow_by_dim"].shape == (7,)
+    assert np.isfinite(losses["loss_flow_joint"]) and np.isfinite(losses["loss_video_flow"])
+    # Seeded determinism check
+    losses_again = adapter.training_losses(frame, flow_timesteps=torch.from_numpy(grid).float(), flow_noise_seed=123)
+    assert np.allclose(losses["loss_flow_by_timestep"], losses_again["loss_flow_by_timestep"])
+
+    # Batched multi-sample draw check
+    noise = torch.cat([adapter.flow_noise_like(1, 100 + i) for i in range(4)], dim=0)
+    unnorm, norm = adapter.predict_action_chunk_batch(probe_obs, "tidy up the table", ["pick up the nut"] * 4, noise=noise)
+    assert unnorm.shape == norm.shape == (4, 18, 7)
+
+
+def test_flux3_val_loss_and_console_log_metrics(tmp_path, monkeypatch, caplog):
+    import json
+    import logging
+
+    from lerobot.policies.flux3 import Flux3Policy, make_flux3_pre_post_processors
+    from lerobot.rl.flux3.val_loss import ValLoss
+    from tests.policies.flux3.helpers import FakeVideoVAE, MockTextEncoder
+
+    class HistoryFakeVAE(FakeVideoVAE):
+        def encode_task(self, video):
+            return super().encode(video[:, :, : 1 + 4 * ((video.shape[2] - 1) // 4)])
+
+    monkeypatch.setattr(Flux3Policy, "_build_video_vae", lambda self, cfg: HistoryFakeVAE())
+    monkeypatch.setattr(
+        Flux3Policy,
+        "_build_text_encoder",
+        lambda self, cfg: MockTextEncoder(self.dit_params.context_in_dim),
+    )
+
+    n = 48
+    rng = np.random.default_rng(7)
+    data_dir = tmp_path / "data" / "chunk-000"
+    meta_dir = tmp_path / "meta"
+    data_dir.mkdir(parents=True)
+    meta_dir.mkdir(parents=True)
+    import datasets
+
+    table = pd.DataFrame(
+        {
+            "index": range(n),
+            "episode_index": [0] * n,
+            "frame_index": range(n),
+            "timestamp": np.arange(n, dtype=np.float32) / 30.0,
+            "task_index": [0] * n,
+            ACTION: list(rng.normal(size=(n, 7)).astype(np.float32)),
+            OBS_STATE: list(rng.normal(size=(n, 7)).astype(np.float32)),
+            windows.OBS_VELOCITY: list(rng.normal(size=(n, 7)).astype(np.float32)),
+            windows.OBS_EFFORT: list(rng.normal(size=(n, 7)).astype(np.float32)),
+        }
+    )
+    table.to_parquet(data_dir / "file-000.parquet")
+    pd.DataFrame({"from_index": [0], "to_index": [6], "mistake": [True]}).to_parquet(meta_dir / "mistakes.parquet")
+    pd.DataFrame({"from_index": [0], "to_index": [n], "level": ["fast"]}).to_parquet(meta_dir / "speed_level.parquet")
+    (meta_dir / "subtask_windows.json").write_text(
+        json.dumps({"episodes": {"0": [{"from_index": 0, "to_index": n, "subtask": "approach nut"}]}})
+    )
+
+    class FakeValDataset:
+        root = tmp_path
+        hf_dataset = datasets.Dataset.from_pandas(table[["index", "episode_index", "frame_index", "task_index"]])
+        meta = SimpleNamespace(
+            video_keys=[],
+            tasks=pd.DataFrame({"task_index": [0]}, index=["tidy up the table"]),
+            subtasks=pd.DataFrame({"subtask_index": [0]}, index=["approach nut"]),
+        )
+
+        def __len__(self):
+            return n
+
+        def __getitem__(self, idx):
+            gen = torch.Generator().manual_seed(1000 + int(idx))
+            return {
+                CAMERA: torch.rand(3, 64, 64, generator=gen),
+                "observation.images.wrist": torch.rand(3, 64, 64, generator=gen),
+            }
+
+    stats = {
+        "state": {"q01": [-1.0] * 21, "q99": [1.0] * 21},
+        "action": {"q01": [[-1.0] * 7 for _ in range(18)], "q99": [[1.0] * 7 for _ in range(18)]},
+    }
+    policy_cfg = runtime_config(
+        action_representation="anchor",
+        canvas_hw=(64, 128),
+        image_storage_size=(64, 64),
+        chunk_size=18,
+        n_action_steps=18,
+        future_video_stride=1,
+        text_fixed_length=16,
+        action_loss_weight=1.0,
+        video_loss_weight=0.2,
+        normalization_stats=stats,
+        dit_config={
+            "hidden_size": 64,
+            "num_heads": 2,
+            "axes_dim": [8, 8, 8, 8],
+            "depth": 1,
+            "depth_single_blocks": 1,
+            "depth_late_blocks": 0,
+        },
+        input_features={
+            CAMERA: runtime_config().input_features[CAMERA].__class__(
+                type=runtime_config().input_features[CAMERA].type, shape=(3, 64, 64)
+            ),
+            "observation.images.wrist": runtime_config().input_features[CAMERA].__class__(
+                type=runtime_config().input_features[CAMERA].type, shape=(3, 64, 64)
+            ),
+            OBS_STATE: runtime_config().input_features[OBS_STATE],
+        },
+    )
+    policy = Flux3Policy(policy_cfg)
+    pre, _ = make_flux3_pre_post_processors(policy_cfg)
+    cfg = SimpleNamespace(
+        policy=policy_cfg,
+        batch_size=3,
+        seed=42,
+        probe_parameters=SimpleNamespace(random_seed=42),
+        dataset=SimpleNamespace(video_backend="pyav"),
+    )
+    val_loss = ValLoss(FakeValDataset(), policy, pre, cfg, "cpu", n_frames=6, batch_size=3)
+    policy.train()
+    m1 = val_loss(policy)
+    m2 = val_loss(policy)
+    assert policy.training  # training mode restored
+    assert set(m1) == {"val_loss_actor", "val_action_mse", "val_video_mse"}
+    assert all(np.isfinite(v) for v in m1.values())
+    # Exact determinism across calls when weights do not move
+    assert m1 == m2
+    assert np.isclose(m1["val_loss_actor"], 1.0 * m1["val_action_mse"] + 0.2 * m1["val_video_mse"], rtol=1e-5)
+
+    # Backbone freeze does not shift the val_loss_actor yardstick
+    policy.set_backbone_frozen(True)
+    assert val_loss(policy) == m1
+
+    with caplog.at_level(logging.INFO):
+        Flux3Trainer().log_metrics(
+            {
+                "loss_actor": 1.5,
+                "action_mse": 1.4,
+                "video_mse": 0.5,
+                "actor_grad_norm": 0.8,
+                "n_valid_windows": 16.0,
+                **m1,
+            },
+            step=40,
+            aim_logger=None,
+            _policy=policy,
+        )
+    assert any("[FLUX3] step=40" in r.message and "val_action_mse" in r.message for r in caplog.records)

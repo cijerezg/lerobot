@@ -172,7 +172,7 @@ else
     || die "cannot ssh to '$HOST' — add a 'Host $HOST' block to ~/.ssh/config, or pass --host"
 
   # --sim: the runtime reads no dataset root and no buffer cache, only the model's own files.
-  asset_keys='root|val_dataset_path|buffer_cache_dir|base_path|discrete_action_tokenizer|action_encoding_stats_path|embodiment_stats_path'
+  asset_keys='root|val_dataset_path|buffer_cache_dir|base_path|discrete_action_tokenizer|action_encoding_stats_path|embodiment_stats_path|video_vae_id|text_encoder_id'
   (( SIM )) && asset_keys='base_path|discrete_action_tokenizer|action_encoding_stats_path|embodiment_stats_path|video_vae_id|text_encoder_id'
   mapfile -t ASSETS < <(
     grep -hoE "(^|[[:space:]])($asset_keys):[[:space:]]*[^[:space:]#]+" "$CONFIG" \
@@ -216,6 +216,9 @@ print("\n".join([policy["video_vae_id"], policy["molmo_dir"], *(source["root"] f
   (( ! WITH_SIM )) || run rsync -a -e "ssh ${SSH_OPTS[*]}" "$SIM_CONFIG" "$HOST:$REMOTE_SIM_CONFIG" || die "sim config rsync failed"
   run rsync -a -e "ssh ${SSH_OPTS[*]}" "$WS/lerobot/scripts/run_probes.sh" "$WS/lerobot/scripts/run_sim_eval.sh" "$HOST:$WS/lerobot/scripts/" || die "probe launcher rsync failed"
   run rsync -a -e "ssh ${SSH_OPTS[*]}" "$WS/lerobot/scripts/probes/" "$HOST:$WS/lerobot/scripts/probes/" || die "probe helpers rsync failed"
+  if [[ -d "$WS/lerobot/adhocs/flux3_smoke" ]]; then
+    run sshx "mkdir -p '$WS/lerobot/adhocs/flux3_smoke'" && run rsync -a --exclude='__pycache__/' -e "ssh ${SSH_OPTS[*]}" "$WS/lerobot/adhocs/flux3_smoke/" "$HOST:$WS/lerobot/adhocs/flux3_smoke/" || die "flux3_smoke rsync failed"
+  fi
   # Tip target rows (utils/tip_target.py, policy.tip_target): read by root name from the repo, not from the dataset root.
   if [[ -d "$WS/lerobot/annotation_data/tip_offset" ]]; then
     run sshx "mkdir -p '$WS/lerobot/annotation_data'" && run rsync -a -e "ssh ${SSH_OPTS[*]}" "$WS/lerobot/annotation_data/tip_offset" "$HOST:$WS/lerobot/annotation_data/" || die "tip target rsync failed"

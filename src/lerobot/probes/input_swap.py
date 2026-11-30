@@ -196,13 +196,54 @@ FACTOR_COLORS = {"state": "#1f77b4", "image": "#2ca02c", "subtask": "#ff7f0e", "
 INTERACTION_COLORS = ["#bbbbbb", "#777777", "#444444", "#222222"]  # two-way, three-way, ... in the shares figure
 REF_COLOR = "#000000"
 ALL_DONOR_COLOR = "#d62728"
-KIND_COLORS = {"same_episode": "#2a9d8f", "matched": "#e07b00", "random": "#5b2c83"}
+KIND_COLORS = {
+    "same_episode": "#2a9d8f",
+    "matched": "#e07b00",
+    "random": "#5b2c83",
+    "picked": "#e07b00",
+    "torque": "#d62728",
+    "velocity": "#9467bd",
+    "image": "#2ca02c",
+    "state": "#1f77b4",
+}
+_FALLBACK_KIND_COLORS = ["#17becf", "#8c564b", "#e377c2", "#bcbd22", "#7f7f7f"]
 KIND_LABELS = {
     "same_episode": f"same episode, ≥{SAME_EPISODE_MIN_GAP_S:.0f} s away",
     "matched": "other episode, nearest state",
     "random": "other episode, random frame",
     "picked": "hand-picked frame",
+    "torque": "torque pairs",
+    "velocity": "velocity pairs",
+    "image": "image pairs",
+    "state": "state pairs",
 }
+
+
+def _kind_color(kind: str, idx: int = 0) -> str:
+    return KIND_COLORS.get(kind, _FALLBACK_KIND_COLORS[idx % len(_FALLBACK_KIND_COLORS)])
+
+
+def _kind_label(kind: str) -> str:
+    return KIND_LABELS.get(kind, kind.replace("_", " "))
+
+
+def _parse_pairs(spec: str, grid: np.ndarray) -> tuple[list[tuple[int, int, str]], bool]:
+    """Parse ``anchor:donor,...`` or ``group=anchor:donor,...`` snapped onto ``grid``."""
+    out: list[tuple[int, int, str]] = []
+    has_groups = False
+    for raw in spec.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if "=" in item:
+            group, pair_s = item.split("=", 1)
+            group = group.strip()
+            has_groups = True
+        else:
+            group, pair_s = "picked", item
+        anchor_s, donor_s = pair_s.strip().split(":")
+        out.append((_snap(grid, int(anchor_s)), _snap(grid, int(donor_s)), group))
+    return out, has_groups
 
 
 @dataclass
@@ -452,10 +493,10 @@ def _describe_donor(table: dict, anchor_pos: int, donor_pos: int, fps: float) ->
     }
 
 
-def _picked_donor(table: dict, anchor_gidx: int, donor_gidx: int, fps: float) -> dict[str, dict]:
+def _picked_donor(table: dict, anchor_gidx: int, donor_gidx: int, fps: float, kind: str = "picked") -> dict[str, dict]:
     anchor_pos = int(np.flatnonzero(table["global_idx"] == anchor_gidx)[0])
     donor_pos = int(np.flatnonzero(table["global_idx"] == donor_gidx)[0])
-    return {"picked": _describe_donor(table, anchor_pos, donor_pos, fps)}
+    return {kind: _describe_donor(table, anchor_pos, donor_pos, fps)}
 
 
 # ── Measurements ──────────────────────────────────────────────────────────────
@@ -542,8 +583,8 @@ def _quartiles(values) -> dict:
     }
 
 
-def _summarize(rows: list[dict], horizon: int, cube: Cube) -> dict:
-    by_kind = {kind: [r for r in rows if r["donor_kind"] == kind] for kind in DONOR_KINDS}
+def _summarize(rows: list[dict], horizon: int, cube: Cube, donor_kinds: tuple[str, ...] = DONOR_KINDS) -> dict:
+    by_kind = {kind: [r for r in rows if r["donor_kind"] == kind] for kind in donor_kinds}
     codes = [cube.code(m) for m in range(cube.n_cells)]
     n_joints = len(rows[0]["per_joint"][0])
     t_bit = cube.text_bit
@@ -559,8 +600,8 @@ def _summarize(rows: list[dict], horizon: int, cube: Cube) -> dict:
         "cells": codes,
         "cell_labels": {code: cube.label(m) for m, code in enumerate(codes)},
         "factors": list(cube.factors),
-        "donor_kinds": list(DONOR_KINDS),
-        "n_anchors": len(by_kind[DONOR_KINDS[0]]),
+        "donor_kinds": list(donor_kinds),
+        "n_anchors": len({r["anchor"]["global_idx"] for r in rows}),
         "n_pairs": {kind: len(v) for kind, v in by_kind.items()},
         "reseed_distance": _quartiles([r["reseed_distance"] for r in rows if r["reseed_distance"] is not None]),
         "horizon": horizon,
@@ -572,7 +613,7 @@ def _summarize(rows: list[dict], horizon: int, cube: Cube) -> dict:
         },
         "kinds": {},
     }
-    for kind in DONOR_KINDS:
+    for kind in donor_kinds:
         rows_k = by_kind[kind]
         rows_t = [r for r in rows_k if r["subtask_differs"]] if cube.has_text else rows_k
 
@@ -704,32 +745,35 @@ def _box(ax, position: float, values, color: str, width: float):
 
 def _kind_legend(ax, summary: dict, loc: str = "upper left") -> None:
     handles = []
-    for kind in DONOR_KINDS:
+    for k_idx, kind in enumerate(summary["donor_kinds"]):
         block = summary["kinds"][kind]
         detail = (
             f"median time gap {block['time_gap_s']['median']:.0f} s"
             if kind == "same_episode"
-            else f"median arm gap {block['arm_gap_deg']['median']:.0f} deg"
+            else f"n={block['n_pairs']}, median arm gap {block['arm_gap_deg']['median']:.0f} deg"
         )
         if "subtask" in summary["factors"]:
             detail += f"; T differs on {block['subtask_differs_n']}/{block['n_pairs']}"
-        handles.append(Patch(facecolor=KIND_COLORS[kind], label=f"{KIND_LABELS[kind]}  ({detail})"))
+        handles.append(Patch(facecolor=_kind_color(kind, k_idx), label=f"{_kind_label(kind)}  ({detail})"))
     ax.legend(handles=handles, fontsize=8, loc=loc, title="donor", title_fontsize=8)
 
 
 def _render_distributions(rows: list[dict], summary: dict, output_path: str, cube: Cube) -> None:
-    by_kind = {kind: [r for r in rows if r["donor_kind"] == kind] for kind in DONOR_KINDS}
+    kinds = summary["donor_kinds"]
+    by_kind = {kind: [r for r in rows if r["donor_kind"] == kind] for kind in kinds}
     cells = cube.shown_cells()
     reseed = summary["reseed_distance"]["median"]
     fig, ax = plt.subplots(figsize=(13, 6.4))
-    offsets = np.linspace(-0.27, 0.27, len(DONOR_KINDS))
+    n_k = len(kinds)
+    offsets = np.linspace(-0.28, 0.28, n_k) if n_k > 1 else np.array([0.0])
+    box_w = min(0.22, 0.68 / max(n_k, 1))
     t_bit = cube.text_bit
     for pos, mask in enumerate(cells):
-        for offset, kind in zip(offsets, DONOR_KINDS):
+        for k_idx, (offset, kind) in enumerate(zip(offsets, kinds)):
             rows_k = by_kind[kind]
             if mask & t_bit and mask != cube.all_donor:
                 rows_k = [r for r in rows_k if r["subtask_differs"]]
-            _box(ax, pos + offset, [r["rms"][mask] for r in rows_k], KIND_COLORS[kind], width=0.22)
+            _box(ax, pos + offset, [r["rms"][mask] for r in rows_k], _kind_color(kind, k_idx), width=box_w)
     # Separators: after the single-stream cells and before the all-donor corner.
     for boundary in (len(cube.factors) - 0.5, len(cells) - 1.5):
         ax.axvline(boundary, color="#dddddd", linewidth=0.8)
@@ -762,8 +806,10 @@ def _render_distributions(rows: list[dict], summary: dict, output_path: str, cub
 
 
 def _render_per_joint(summary: dict, joint_names: list[str], output_path: str, cube: Cube) -> None:
-    fig, axes = plt.subplots(len(DONOR_KINDS), 2, figsize=(13, 3.6 * len(DONOR_KINDS)), gridspec_kw={"width_ratios": [1.15, 1.0]})
-    for row, kind in enumerate(DONOR_KINDS):
+    kinds = summary["donor_kinds"]
+    fig, axes = plt.subplots(len(kinds), 2, figsize=(13, 3.6 * len(kinds)), gridspec_kw={"width_ratios": [1.15, 1.0]})
+    axes = np.atleast_2d(axes)
+    for row, kind in enumerate(kinds):
         block = summary["kinds"][kind]
         matrix = np.array([block["per_joint_single_in"][f] for f in cube.factors], dtype=np.float64)
         vmax = float(np.nanmax(matrix)) if np.isfinite(matrix).any() else 1.0
@@ -781,14 +827,14 @@ def _render_per_joint(summary: dict, joint_names: list[str], output_path: str, c
                 if np.isfinite(matrix[i, j]):
                     ax.text(j, i, f"{matrix[i, j]:.3f}", ha="center", va="center", fontsize=6.6,
                             color="white" if matrix[i, j] < vmax * 0.6 else "black")
-        ax.set_title(f"{KIND_LABELS[kind]}: median displacement per joint, one switch flipped to the donor", fontsize=9)
+        ax.set_title(f"{_kind_label(kind)}: median displacement per joint, one switch flipped to the donor", fontsize=9)
         fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02)
         ax = axes[row, 1]
         for i, f in enumerate(cube.factors):
             ax.plot(block["per_step_single_in"][f], color=FACTOR_COLORS[f], label=f"{cube.letters[i]} only")
         ax.set_xlabel("chunk step", fontsize=8)
         ax.set_ylabel("RMS over joints (normalized)", fontsize=8)
-        ax.set_title(f"{KIND_LABELS[kind]}: median displacement per chunk step", fontsize=9)
+        ax.set_title(f"{_kind_label(kind)}: median displacement per chunk step", fontsize=9)
         ax.legend(fontsize=7.5)
         ax.grid(alpha=0.25)
         ax.tick_params(labelsize=7.5)
@@ -798,11 +844,12 @@ def _render_per_joint(summary: dict, joint_names: list[str], output_path: str, c
 
 
 def _render_shares(summary: dict, output_path: str, cube: Cube) -> None:
+    kinds = summary["donor_kinds"]
     keys = (*cube.factors, *cube.interaction_keys)
     labels = {**{f: f"{f} (main effect)" for f in cube.factors}, **{k: f"{k.replace('_', '-')} interactions" for k in cube.interaction_keys}}
     colors = [*(FACTOR_COLORS[f] for f in cube.factors), *INTERACTION_COLORS[: len(cube.interaction_keys)]]
     fig, ax = plt.subplots(figsize=(8.5, 4.8))
-    for x, kind in enumerate(DONOR_KINDS):
+    for x, kind in enumerate(kinds):
         block = summary["kinds"][kind]["variance_share"]
         values = np.array([block[k]["median"] or 0.0 for k in keys])
         values = values / values.sum() if values.sum() > 0 else values
@@ -814,8 +861,8 @@ def _render_shares(summary: dict, output_path: str, cube: Cube) -> None:
                         color="white" if key in cube.factors else "black")
             bottom += value
         ax.text(x, 1.02, f"spread {_fmt(block['spread']['median'], 3)}", ha="center", fontsize=7.5)
-    ax.set_xticks(range(len(DONOR_KINDS)))
-    ax.set_xticklabels([KIND_LABELS[k].replace(", ", ",\n") for k in DONOR_KINDS], fontsize=8.5)
+    ax.set_xticks(range(len(kinds)))
+    ax.set_xticklabels([_kind_label(k).replace(", ", ",\n") for k in kinds], fontsize=8.5)
     ax.set_ylim(0, 1.08)
     ax.set_ylabel(f"share of the {cube.n_cells} chunks' variance (median over anchors)", fontsize=8.5)
     ax.legend(fontsize=7.5, loc="upper left", bbox_to_anchor=(1.01, 1.0))
@@ -833,7 +880,7 @@ def _render_shares(summary: dict, output_path: str, cube: Cube) -> None:
 
 
 def _render_anchors(rows: list[dict], episode_lengths: dict[int, int], fps: float, output_path: str) -> None:
-    matched = [r for r in rows if r["donor_kind"] == "matched"]
+    matched = [r for r in rows if r["donor_kind"] == "matched"] or rows
     episodes = sorted(episode_lengths)
     fig, ax = plt.subplots(figsize=(12, 0.9 + 0.75 * len(episodes)))
     gaps = np.array([r["donor"]["arm_gap_deg"] for r in matched])
@@ -865,18 +912,21 @@ def _render_anchors(rows: list[dict], episode_lengths: dict[int, int], fps: floa
 
 
 def _render_demo_gap(rows: list[dict], summary: dict, output_path: str, cube: Cube) -> None:
+    kinds = summary["donor_kinds"]
     fig, axes = plt.subplots(1, 2, figsize=(12, 5.2))
     scene = summary["scene_factor"]
     panels = ((cube.all_donor, "all donor: the donor's whole frame"), (cube.bit(scene), f"{FACTOR_LETTERS[scene]} only: the donor's {FACTOR_WORDS[scene]}"))
     for ax, (mask, title) in zip(axes, panels, strict=True):
         lo, hi = np.inf, 0.0
-        for kind in DONOR_KINDS:
+        for k_idx, kind in enumerate(kinds):
             rows_k = [r for r in rows if r["donor_kind"] == kind]
+            if not rows_k:
+                continue
             gaps = np.array([r["demo_gap"] for r in rows_k])
             policy = np.array([r["rms"][mask] for r in rows_k])
             rho = _spearman(policy, gaps)
-            ax.scatter(gaps, policy, s=18, color=KIND_COLORS[kind], alpha=0.8,
-                       label=f"{KIND_LABELS[kind]}  (Spearman {rho:.2f})" if rho is not None else KIND_LABELS[kind])
+            ax.scatter(gaps, policy, s=22, color=_kind_color(kind, k_idx), alpha=0.85,
+                       label=f"{_kind_label(kind)}  (Spearman {rho:.2f})" if rho is not None else _kind_label(kind))
             lo, hi = min(lo, gaps.min(), policy.min()), max(hi, gaps.max(), policy.max())
         lo, hi = max(lo * 0.8, 1e-4), hi * 1.2
         ax.plot([lo, hi], [lo, hi], color="#888888", linewidth=0.8, linestyle="--")
@@ -901,14 +951,14 @@ def _render_demo_gap(rows: list[dict], summary: dict, output_path: str, cube: Cu
 def _render_state_follow(summary: dict, output_path: str, cube: Cube) -> None:
     fig, ax = plt.subplots(figsize=(8, 4.6))
     drawn = False
-    for kind in DONOR_KINDS:
+    for k_idx, kind in enumerate(summary["donor_kinds"]):
         block = summary["kinds"][kind]["state_follow"]
         if not block["median"]:
             continue
         drawn = True
         steps = np.arange(len(block["median"]))
-        ax.plot(steps, block["median"], color=KIND_COLORS[kind], label=f"{KIND_LABELS[kind]} (n={block['n']})")
-        ax.fill_between(steps, block["q25"], block["q75"], color=KIND_COLORS[kind], alpha=0.18)
+        ax.plot(steps, block["median"], color=_kind_color(kind, k_idx), label=f"{_kind_label(kind)} (n={block['n']})")
+        ax.fill_between(steps, block["q25"], block["q75"], color=_kind_color(kind, k_idx), alpha=0.18)
     if not drawn:
         plt.close(fig)
         return
@@ -955,7 +1005,7 @@ def _pair_notes(kind: str, label: str, subtask: str | None, row: dict, cube: Cub
         gap = f"time gap {row['donor']['time_gap_s']:.0f} s, " + gap
     same_text = "" if row["subtask_differs"] or not cube.has_text else "   (same text: the T cells duplicate their partners)"
     return (
-        f"donor: {KIND_LABELS[kind]}  ({gap});  {label};  cube spread {row['shares']['spread']:.4f}\n"
+        f"donor: {_kind_label(kind)}  ({gap});  {label};  cube spread {row['shares']['spread']:.4f}\n"
         f"subtask  anchor: {subtask!r}   donor: {row['donor_subtask']!r}{same_text}\n"
         f"variance shares  {shares}  interactions {interactions:.2f}\n"
         f"demonstrations' gap {row['demo_gap']:.4f}   all-donor displacement {row['rms'][cube.all_donor]:.4f}\n\n"
@@ -1067,7 +1117,7 @@ def _trace_record(anchor_frame: dict, donor_frame: dict, row: dict, chunks: dict
     return {
         "label": (
             f"{label}: anchor ep{anchor_frame['episode_idx']} fr{anchor_frame['frame_idx']} ← donor "
-            f"ep{donor_frame['episode_idx']} fr{donor_frame['frame_idx']} ({KIND_LABELS[row['donor_kind']]})"
+            f"ep{donor_frame['episode_idx']} fr{donor_frame['frame_idx']} ({_kind_label(row['donor_kind'])})"
         ),
         "slider": f"ep{anchor_frame['episode_idx']}:{anchor_frame['frame_idx']}←ep{donor_frame['episode_idx']}:{donor_frame['frame_idx']}",
         "subtask": f"anchor: {anchor_frame['subtask'] or '(no clause)'}   |   donor: {donor_frame['subtask'] or '(no clause)'}",
@@ -1278,17 +1328,20 @@ def _render_trace(records: list[dict], output_path: str, joint_names: list[str],
 
 def _write_manifest(output_dir: str, summary: dict, example_files: list[tuple[str, str]], cube: Cube) -> dict:
     reseed = summary["reseed_distance"]["median"]
+    donor_kinds = summary["donor_kinds"]
+    has_matched = "matched" in donor_kinds
     metrics = []
-    for kind in DONOR_KINDS:
+    for kind in donor_kinds:
         for factor in cube.factors:
+            is_primary = (kind == "matched") if has_matched else (kind == factor)
             metrics.append(
                 Metric(
                     f"kinds.{kind}.headline.single_in_displacement.{factor}",
                     f"{kind}: chunk displacement when only the {factor} comes from the donor",
                     fmt=3,
                     baseline=reseed,
-                    primary=(kind == "matched"),
-                    trend=(kind == "matched"),
+                    primary=is_primary,
+                    trend=is_primary,
                     note=(
                         "Median over the pairs whose subtask texts differ of the normalized RMS distance from the anchor's own chunk (a shared text makes this cell a duplicate)."
                         if factor == "subtask"
@@ -1305,12 +1358,13 @@ def _write_manifest(output_dir: str, summary: dict, example_files: list[tuple[st
             )
         )
         for factor in cube.factors:
+            is_primary = (kind == "matched") if has_matched else (kind == factor)
             metrics.append(
                 Metric(
                     f"kinds.{kind}.headline.variance_share.{factor}",
                     f"{kind}: share of the cube's variance from the {factor}",
                     fmt=2,
-                    primary=(kind == "matched"),
+                    primary=is_primary,
                     note=f"Fraction of the {cube.n_cells} chunks' total variance carried by this switch's main effect, median over anchors.",
                 )
             )
@@ -1331,7 +1385,7 @@ def _write_manifest(output_dir: str, summary: dict, example_files: list[tuple[st
                 f"{kind}: policy displacement over the demonstrations' gap",
                 fmt=2,
                 baseline=1.0,
-                primary=(kind == "matched"),
+                primary=(kind == "matched") if has_matched else True,
                 note=f"$\\|a_{{{cube.code(cube.all_donor)}}}-a_{{{cube.code(0)}}}\\| / \\|a^\\star_{{donor}}-a^\\star_{{anchor}}\\|$ per pair, median. Below 1: the policy's chunk differs less between the two frames than the humans' did.",
             )
         )
@@ -1450,30 +1504,31 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
 
     table = _frame_table(dataset, stride)
     grid = table["global_idx"]
-    pairs: list[tuple[int, int]] = []
-    for item in str(getattr(cfg, "pairs", "") or "").split(","):
-        if item.strip():
-            anchor_s, donor_s = item.split(":")
-            pairs.append((_snap(grid, int(anchor_s)), _snap(grid, int(donor_s))))
+    pairs_spec = str(getattr(cfg, "pairs", "") or getattr(p, "input_swap_pairs", "") or "").strip()
+    pairs, grouped_pairs = _parse_pairs(pairs_spec, grid)
     explicit = [int(s) for s in str(getattr(cfg, "frame_indices", "") or "").split(",") if s.strip()]
-    kinds = ("picked",) if pairs else DONOR_KINDS
     if pairs:
-        anchors = [anchor for anchor, _ in pairs]
+        anchors = [anchor for anchor, _, _ in pairs]
+        donor_kinds = tuple(dict.fromkeys(group for _, _, group in pairs))
     elif explicit:
         anchors = [_snap(grid, idx) for idx in explicit]
+        donor_kinds = DONOR_KINDS
     elif getattr(p, "n_frames_across_subtasks", None):
         anchors = [g for _, _, g in sample_frames_across_subtasks(dataset, int(p.n_frames_across_subtasks), seed, stride)]
+        donor_kinds = DONOR_KINDS
     else:
         n_per_episode = int(getattr(p, "input_swap_n_frames_per_episode", None) or p.n_frames_per_episode)
         anchors = [g for _, _, g in sample_episodes_evenly(dataset, n_per_episode, p.max_episodes, seed, stride)]
+        donor_kinds = DONOR_KINDS
     if not anchors:
         logging.warning("[input_swap] no anchors selected.")
         return
 
+    n_forwards = len(pairs) if pairs else len(anchors) * len(donor_kinds)
     episode_lengths = {ep: len(idx) for ep, idx in build_episode_index(dataset).items()}
     logging.info(
-        f"[input_swap] {len(anchors)} anchors x {len(kinds)} donors x {cube.n_cells} cells ({cube.letters}; +{n_reseeds} reseeds) = "
-        f"{len(anchors) * len(kinds)} stacked forwards; seed {seed}, stride {stride}"
+        f"[input_swap] {len(anchors)} anchors ({', '.join(donor_kinds)}) x {cube.n_cells} cells ({cube.letters}; +{n_reseeds} reseeds) = "
+        f"{n_forwards} stacked forwards; seed {seed}, stride {stride}"
     )
 
     base_noise = adapter.flow_noise_like(1, seed)
@@ -1492,11 +1547,14 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
             anchor_state = anchor["state"].numpy().astype(np.float64)
             gt_anchor_norm = adapter.normalize_gt_actions(anchor["gt_actions"], anchor["state"]).numpy()[:, :n_joints]
             if pairs:
-                donors = _picked_donor(table, anchor_gidx, pairs[a_idx][1], fps)
+                pair_kind = pairs[a_idx][2]
+                donors = _picked_donor(table, anchor_gidx, pairs[a_idx][1], fps, kind=pair_kind)
+                row_kinds = (pair_kind,)
             else:
                 donors = _choose_donors(table, anchor_gidx, fps, rng)
+                row_kinds = donor_kinds
 
-            for k_idx, kind in enumerate(kinds):
+            for k_idx, kind in enumerate(row_kinds):
                 donor_info = donors[kind]
                 donor = probe_frame_inputs(dataset, cfg, donor_info["global_idx"], chunk_size)
                 cells = [_cell(anchor["obs"], donor["obs"], mask, groups, fixed, cube) for mask in range(cube.n_cells)]
@@ -1564,8 +1622,8 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
                     "donor_state": donor_state[:n_joints],
                 }
 
-            focus_kind = "picked" if pairs else "matched"
-            focus = next(r for r in rows[-len(kinds):] if r["donor_kind"] == focus_kind)
+            focus_kind = row_kinds[0] if pairs else "matched"
+            focus = next(r for r in rows[-len(row_kinds):] if r["donor_kind"] == focus_kind)
             elapsed = time.time() - started
             singles = "/".join(f"{focus['rms'][cube.single_in(i)]:.3f}" for i in range(len(cube.factors)))
             logging.info(
@@ -1583,7 +1641,8 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
     joint_names = joint_names_for_dim(n_joints)
     # (row, file, caption, label) per example figure; the same pairs feed the dashboard.
     examples: list[tuple[dict, str, str, str]] = []
-    if pairs:
+    unstacked_pairs = bool(pairs) and not grouped_pairs
+    if unstacked_pairs:
         summary = _summarize_pairs(rows, horizon, cube)
         for k, row in enumerate(rows, start=1):
             file = f"examples/pair{k:02d}_ep{row['anchor']['episode']:04d}_fr{row['anchor']['frame']:06d}.png"
@@ -1593,7 +1652,7 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
             )
             examples.append((row, file, caption, f"hand-picked pair {k}"))
     else:
-        summary = _summarize(rows, horizon, cube)
+        summary = _summarize(rows, horizon, cube, donor_kinds=donor_kinds)
         _render_distributions(rows, summary, os.path.join(output_dir, "input_swap.png"), cube)
         _render_per_joint(summary, joint_names, os.path.join(output_dir, "per_joint.png"), cube)
         _render_shares(summary, os.path.join(output_dir, "variance_shares.png"), cube)
@@ -1602,12 +1661,12 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
         if "state" in cube.factors:
             _render_state_follow(summary, os.path.join(output_dir, "state_follow.png"), cube)
         # Examples stratified by the cube's spread: concentrated, typical, spread out.
-        for kind in DONOR_KINDS:
+        for kind in donor_kinds:
             rows_k = sorted((r for r in rows if r["donor_kind"] == kind), key=lambda r: r["shares"]["spread"])
             for pct in (10, 50, 90):
                 row = rows_k[min(int(round(pct / 100 * (len(rows_k) - 1))), len(rows_k) - 1)]
                 file = f"examples/{kind}_p{pct:02d}_ep{row['anchor']['episode']:04d}_fr{row['anchor']['frame']:06d}.png"
-                caption = f"{KIND_LABELS[kind]}, spread p{pct}: anchor ep{row['anchor']['episode']} fr{row['anchor']['frame']}"
+                caption = f"{_kind_label(kind)}, spread p{pct}: anchor ep{row['anchor']['episode']} fr{row['anchor']['frame']}"
                 examples.append((row, file, caption, f"p{pct} of the cube's spread"))
     summary["batch_consistency_max_abs"] = consistency
     summary["seed"] = seed
@@ -1624,12 +1683,12 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
         _render_example(os.path.join(output_dir, file), row["donor_kind"], label, anchor, donor, row, chunks, joint_names, fps, cube)
         example_files.append((file, caption))
         trace_records.append(_trace_record(anchor, donor, row, chunks, label, cube))
-    trace_file = "trace.html" if pairs else "examples/trace.html"
+    trace_file = "trace.html" if unstacked_pairs else "examples/trace.html"
     _render_trace(trace_records, os.path.join(output_dir, trace_file), joint_names, fps, float(p.trace_table_z), cube)
 
     with open(os.path.join(output_dir, "input_swap.json"), "w") as f:
         json.dump({"summary": summary, "rows": rows}, f, indent=1)
-    if pairs:
+    if unstacked_pairs:
         _write_pairs_manifest(output_dir, summary, example_files, cube)
         for name, block in summary["pairs"].items():
             head = block["headline"]
@@ -1642,7 +1701,7 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
             )
     else:
         _write_manifest(output_dir, summary, example_files, cube)
-        for kind in DONOR_KINDS:
+        for kind in donor_kinds:
             head = summary["kinds"][kind]["headline"]
             shares = "  ".join(f"{cube.letters[i]} {_fmt(head['variance_share'][f], 2)}" for i, f in enumerate(cube.factors))
             single = "  ".join(f"{cube.letters[i]} {_fmt(head['single_in_displacement'][f], 3)}" for i, f in enumerate(cube.factors))
@@ -1677,7 +1736,8 @@ def cli(cfg: InputSwapProbeConfig):
     for part in str(getattr(cfg.policy, "pretrained_path", "") or "").split(os.sep):
         if part.isdigit():
             step = int(part)
-    probe_dir = "input_swap_pairs" if str(getattr(cfg, "pairs", "") or "").strip() else "input_swap"
+    cli_pairs = str(getattr(cfg, "pairs", "") or "").strip()
+    probe_dir = "input_swap_pairs" if (cli_pairs and "=" not in cli_pairs) else "input_swap"
     run(adapter, dataset, cfg, os.path.join(cfg.probe_parameters.output_dir, "validation", f"step_{step:08d}", probe_dir))
 
 

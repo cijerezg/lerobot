@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sys
 import textwrap
@@ -139,6 +140,14 @@ def flow_timestep_grid(policy_cfg, n_timesteps: int) -> np.ndarray:
     Equiprobable strata, so the unweighted mean over the grid estimates the same
     expectation the randomly-drawn training loss does — with the draw's variance gone.
     """
+    quantiles = (np.arange(n_timesteps) + 0.5) / n_timesteps
+    if hasattr(policy_cfg, "train_timestep_width"):
+        width = float(policy_cfg.train_timestep_width)
+        shift = float(policy_cfg.train_timestep_shift)
+        logit_u = np.log(quantiles / (1.0 - quantiles))
+        t0 = 1.0 / (1.0 + np.exp(-width * logit_u))
+        return shift * t0 / (1.0 + (shift - 1.0) * t0)
+
     from scipy.stats import beta as beta_dist
 
     offset = float(policy_cfg.flow_matching_time_offset)
@@ -146,7 +155,6 @@ def flow_timestep_grid(policy_cfg, n_timesteps: int) -> np.ndarray:
         float(policy_cfg.flow_matching_cutoff),
         offset + float(policy_cfg.flow_matching_time_scale),
     )
-    quantiles = (np.arange(n_timesteps) + 0.5) / n_timesteps
     unit = beta_dist.ppf(
         quantiles,
         float(policy_cfg.flow_matching_beta_alpha),
@@ -226,19 +234,30 @@ def draw_samples(adapter, frame: dict, seed: int, k: int) -> torch.Tensor:
 
 
 def measure_split(adapter, datasets, cfg, split: str, timesteps: np.ndarray) -> list[dict]:
-    """One ``training_losses`` forward plus one ``SAMPLE_COUNT``-wide sampling forward
-    per sampled frame, over every dataset in the split."""
+    """One ``training_losses`` forward (plus optional ``SAMPLE_COUNT``-wide sampling when
+    ``objective_sample_fit`` is enabled) per sampled frame, over every dataset in the split."""
     p = cfg.probe_parameters
     chunk_size = int(cfg.policy.chunk_size)
     stride = probe_image_stride(cfg)
-    n_frames = int(getattr(p, "objective_n_frames_per_episode", None) or p.n_frames_per_episode)
     max_episodes = getattr(p, "objective_max_episodes", None) or p.max_episodes
     grid = torch.from_numpy(timesteps).float()
     per_source = None if max_episodes is None else max(int(max_episodes) // max(len(datasets), 1), 1)
+    run_sample_fit = bool(getattr(p, "objective_sample_fit", False))
+
+    episode_indices = [(name, dataset, build_episode_index(dataset)) for name, dataset in datasets]
+    target_total = getattr(p, "objective_n_frames", None)
+    if target_total is not None:
+        total_eps = sum(
+            min(len(ep_idx), per_source) if per_source is not None else len(ep_idx)
+            for _, _, ep_idx in episode_indices
+        )
+        n_frames = max(math.ceil(int(target_total) / max(total_eps, 1)), 1)
+    else:
+        n_frames = int(getattr(p, "objective_n_frames_per_episode", None) or p.n_frames_per_episode)
 
     rows: list[dict] = []
-    for name, dataset in datasets:
-        episode_lengths = {ep: len(idx) for ep, idx in build_episode_index(dataset).items()}
+    for name, dataset, ep_index in episode_indices:
+        episode_lengths = {ep: len(idx) for ep, idx in ep_index.items()}
         samples = sample_episodes_evenly(dataset, n_frames, per_source, p.random_seed, stride)
         for ep_idx, fr_idx, global_idx in samples:
             frame = probe_frame_inputs(dataset, cfg, global_idx, chunk_size)
@@ -255,18 +274,20 @@ def measure_split(adapter, datasets, cfg, split: str, timesteps: np.ndarray) -> 
                 losses["loss_flow_joint"] = losses.get("loss_hand_joint")
                 if losses["loss_flow_joint"] is None:
                     losses["loss_flow_joint"] = losses.get("loss_flow")
-            # GT past the episode end is the last action repeated (get_frame_data);
-            # those steps are not scored.
-            n_steps = min(chunk_size, episode_lengths[ep_idx] - int(fr_idx))
-            state = frame["state"]
-            hold = state[: frame["gt_actions"].shape[-1]].unsqueeze(0).repeat(chunk_size, 1)
-            fit = sample_fit(
-                draw_samples(adapter, frame, seed, SAMPLE_COUNT),
-                adapter.normalize_gt_actions(frame["gt_actions"], state),
-                adapter.normalize_gt_actions(hold, state),
-                losses["valid_dims"],
-                n_steps,
-            )
+            fit: dict = {}
+            if run_sample_fit:
+                # GT past the episode end is the last action repeated (get_frame_data);
+                # those steps are not scored.
+                n_steps = min(chunk_size, episode_lengths[ep_idx] - int(fr_idx))
+                state = frame["state"]
+                hold = state[: frame["gt_actions"].shape[-1]].unsqueeze(0).repeat(chunk_size, 1)
+                fit = sample_fit(
+                    draw_samples(adapter, frame, seed, SAMPLE_COUNT),
+                    adapter.normalize_gt_actions(frame["gt_actions"], state),
+                    adapter.normalize_gt_actions(hold, state),
+                    losses["valid_dims"],
+                    n_steps,
+                )
             rows.append(
                 {
                     **losses,
@@ -482,10 +503,12 @@ def build_summary(val_rows, train_rows, timesteps, action_dim, n_action_tokens, 
         "n_val_frames": len(val_rows),
         "n_train_frames": len(train_rows),
         "flow_timesteps": timesteps.tolist(),
+        "flow_convention": "flux3" if hasattr(cfg.policy, "train_timestep_width") else "standard",
         "data": provenance(val_rows, train_rows, cfg, timesteps),
         "regime": "prompt/modality dropout suppressed on both splits; flow timesteps on "
         "the stratified quantile grid; flow noise seeded per frame.",
         "loss_flow": compare(val_rows, train_rows, "loss_flow"),
+        "loss_video_flow": compare(val_rows, train_rows, "loss_video_flow"),
         "loss_hand_pose": compare(val_rows, train_rows, "loss_hand_pose"),
         "loss_hand_fk": compare(val_rows, train_rows, "loss_hand_fk"),
         "loss_flow_joint": compare(val_rows, train_rows, "loss_flow_joint"),
@@ -740,6 +763,7 @@ def render_objective(summary, val_rows, train_rows, output_dir: str) -> None:
 def render_flow_components(summary, output_dir: str) -> None:
     entries = [(key, label) for key, label in (
         ("loss_flow_joint", "Joint flow (unweighted)"),
+        ("loss_video_flow", "Video flow (unweighted)"),
         ("loss_hand_pose", "Hand flow (unweighted)"),
         ("loss_hand_fk", "FK (unweighted)"),
         ("loss_flow", "Combined flow objective"),
@@ -755,6 +779,8 @@ def render_flow_components(summary, output_dir: str) -> None:
 
 
 def render_sample_fit(summary, output_dir: str) -> None:
+    if not any(summary.get(k) for k in SAMPLE_FIT_KEYS):
+        return
     fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.4))
     for ax, (key, title, ylabel) in zip(
         axes,
@@ -802,7 +828,12 @@ def render_flow(summary, output_dir: str) -> None:
                 np.arange(len(joints)) + offset, list(joints.values()), height=0.38, color=color, label=split
             )
 
-    axes[0].set_xlabel("flow timestep $t$  (0 = pure noise, 1 = data)")
+    t_label = (
+        "flow timestep $t$  (0 = data, 1 = pure noise)"
+        if summary.get("flow_convention") == "flux3"
+        else "flow timestep $t$  (0 = pure noise, 1 = data)"
+    )
+    axes[0].set_xlabel(t_label)
     axes[0].set_ylabel("$\\mathcal{L}_{flow}(t)$")
     axes[0].legend(fontsize=8)
     _style(axes[0], "Loss against the timestep grid")
@@ -1095,7 +1126,8 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
     """
     makedirs(output_dir)
     p = cfg.probe_parameters
-    n_timesteps = max(1, int(getattr(cfg.policy, "num_flow_timesteps", 1)))
+    default_k = 4 if hasattr(cfg.policy, "train_timestep_width") else 1
+    n_timesteps = max(1, int(getattr(cfg.policy, "num_flow_timesteps", default_k)))
     timesteps = flow_timestep_grid(cfg.policy, n_timesteps)
 
     adapter._set_probe_cuda_graph_enabled(False)
@@ -1150,6 +1182,7 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
     parts = []
     for label, key in (
         ("flow_joint", "loss_flow_joint"),
+        ("flow_video", "loss_video_flow"),
         ("flow_combined", "loss_flow"),
         ("flow_hand", "loss_hand_pose"),
         ("fk", "loss_hand_fk"),
@@ -1194,6 +1227,7 @@ def aim_scalars(summary: dict) -> dict:
     scalars: dict[str, float] = {}
     headline_keys = (
         ("flow_joint", "loss_flow_joint"),
+        ("flow_video", "loss_video_flow"),
         ("flow_combined", "loss_flow"),
         ("flow_hand", "loss_hand_pose"),
         ("fk", "loss_hand_fk"),
@@ -1273,9 +1307,11 @@ def _write_index(summary: dict, output_dir: str) -> None:
                     note=note, trend=True,
                 )
                 for key, label, note in (
+                    ("loss_video_flow", "Future video flow loss (val)",
+                     "Unweighted Video VAE latent flow-matching MSE on strided future frames."),
                     ("loss_flow", "Combined flow objective (val)",
-                     "Trainer action_flow_loss: weighted joint flow + hand flow + weighted FK "
-                     "when the hand block is enabled. Excludes FAST and depth losses. "
+                     "Trainer flow objective (weighted action + video flow for FLUX 3; "
+                     "weighted joint + hand + FK flow for MolmoAct2). "
                      "Do not compare across changes in objective weights."),
                     ("loss_hand_pose", "Hand flow loss (val)",
                      "Unweighted mean of position, rotation, and aperture flow losses."),
@@ -1545,6 +1581,7 @@ def cli(cfg: TrainRLServerPipelineConfig):
 
 def main() -> None:
     # Same pre-parse machinery as rl_offline: register policy configs, strip inactive-model YAML fields.
+    import lerobot.rl.flux3.rl_flux3  # noqa: F401 — registers Flux3RLConfig
     import lerobot.rl.molmoact2.rl_molmoact2  # noqa: F401 — registers MolmoAct2RLConfig
     import lerobot.rl.pi05.rl_pi05  # noqa: F401 — registers PI05RLConfig
     from lerobot.robots import rebot_b601_follower, so_follower  # noqa: F401 — registers robot configs

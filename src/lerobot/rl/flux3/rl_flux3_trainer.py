@@ -35,12 +35,26 @@ SPEED = "flux3_speed"
 
 class Flux3Trainer(Trainer):
     def make_policy(self, cfg) -> nn.Module:
+        if cfg.policy.pretrained_path:
+            saved = json.loads((Path(cfg.policy.pretrained_path) / "config.json").read_text())
+            cfg.policy.normalization_stats = saved["normalization_stats"]
+            return Flux3Policy.from_pretrained(cfg.policy.pretrained_path, config=cfg.policy).to(cfg.policy.device)
         roots = [source.root for source in get_offline_dataset_sources(cfg)]
-        stats = windows.normalization_stats(roots, cfg.policy.delta_absolute_dims)
+        stats = windows.normalization_stats(
+            roots,
+            cfg.policy.delta_absolute_dims,
+            action_representation=cfg.policy.action_representation,
+            chunk_size=cfg.policy.chunk_size,
+        )
         cfg.policy.normalization_stats = stats
         for stream, q in stats.items():
-            logging.info(f"[FLUX3] {stream} q01 {np.round(q['q01'], 2).tolist()}")
-            logging.info(f"[FLUX3] {stream} q99 {np.round(q['q99'], 2).tolist()}")
+            q01, q99 = np.asarray(q["q01"]), np.asarray(q["q99"])
+            if q01.ndim == 2:
+                logging.info(f"[FLUX3] {stream} t=0  q01 {np.round(q01[0], 2).tolist()}  q99 {np.round(q99[0], 2).tolist()}")
+                logging.info(f"[FLUX3] {stream} t=-1 q01 {np.round(q01[-1], 2).tolist()}  q99 {np.round(q99[-1], 2).tolist()}")
+            else:
+                logging.info(f"[FLUX3] {stream} q01 {np.round(q01, 2).tolist()}")
+                logging.info(f"[FLUX3] {stream} q99 {np.round(q99, 2).tolist()}")
         return Flux3Policy(cfg.policy).to(cfg.policy.device)
 
     def make_processors(self, cfg, dataset=None, is_main_process: bool = True) -> tuple:
@@ -122,6 +136,18 @@ class Flux3Trainer(Trainer):
         runtime = kwargs["training_runtime"]
         steps = int(cfg.policy.gradient_accumulation_steps)
         optimizer = optimizers["policy"]
+        raw_policy = runtime.unwrap_model(policy)
+        freeze_steps = int(getattr(cfg.policy, "scheduler_freeze_backbone_steps", 0))
+        should_freeze = (
+            freeze_steps > 0
+            and kwargs["optimization_step"] <= freeze_steps
+            and optimizer.param_groups[0]["lr"] == 0.0
+            and runtime.num_processes == 1
+        )
+        if hasattr(raw_policy, "set_backbone_frozen") and raw_policy._backbone_frozen != should_freeze:
+            raw_policy.set_backbone_frozen(should_freeze)
+            state_label = "frozen (head calibration)" if should_freeze else "unfrozen (joint training)"
+            logging.info(f"[FLUX3] Step {kwargs['optimization_step']}: trunk {state_label}")
         optimizer.zero_grad()
         totals = {"loss_actor": 0.0, "video_mse": 0.0, "action_mse": 0.0, "n_valid_windows": 0.0}
         for _ in range(steps):
@@ -132,12 +158,37 @@ class Flux3Trainer(Trainer):
             totals["loss_actor"] += out.pop("loss_actor").item() / steps
             for key in out:
                 totals[key] += float(out[key]) / steps
-        if kwargs["optimization_step"] % cfg.log_freq == 0:
-            logging.info("[FLUX3] " + "  ".join(f"{key} {value:.4f}" for key, value in totals.items()))
         params = [p for p in runtime.unwrap_model(policy).parameters() if p.requires_grad]
         totals["actor_grad_norm"] = runtime.clip_grad_norm_(params, cfg.policy.optimizer_grad_clip_norm).item()
         optimizer.step()
         return totals
+
+    _CONSOLE_KEYS = (
+        "loss_actor",
+        "val_loss_actor",
+        "action_mse",
+        "val_action_mse",
+        "video_mse",
+        "val_video_mse",
+        "actor_grad_norm",
+        "n_valid_windows",
+    )
+
+    def log_metrics(
+        self,
+        training_infos: dict,
+        step: int,
+        aim_logger,
+        _policy: nn.Module,
+    ) -> None:
+        parts = [
+            f"{key} {training_infos[key]:.4f}"
+            for key in self._CONSOLE_KEYS
+            if isinstance(training_infos.get(key), (int, float))
+        ]
+        if parts:
+            logging.info(f"[FLUX3] step={step}  " + "  ".join(parts))
+        super().log_metrics(training_infos, step, aim_logger, _policy)
 
     # -- not part of the actor-only finetune ----------------------------------------------------------
     def update_critic(self, *_, **__):

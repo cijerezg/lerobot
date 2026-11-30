@@ -423,6 +423,14 @@ class RTCSharedState:
         with self.lock:
             return dict(self.latest_obs) if self.latest_obs is not None else None
 
+    def set_last_action(self, action: torch.Tensor | None) -> None:
+        with self.lock:
+            self.last_action = action.clone() if action is not None else None
+
+    def get_last_action(self) -> torch.Tensor | None:
+        with self.lock:
+            return self.last_action.clone() if self.last_action is not None else None
+
     def set_intervention(self, status: bool) -> None:
         with self.lock:
             self.is_intervening = status
@@ -674,10 +682,12 @@ def align_prev_actions(
 
     dev = d_abs.device
     delta_s = anchor_old.squeeze(0).to(dev) - anchor_now.squeeze(0).to(dev)
+    abs_dims = {d % action_dim for d in getattr(normalizer, "absolute_dims", [])}
+    rel_dims = [d for d in range(action_dim) if d not in abs_dims]
     if action_encoding == "anchor":
-        d_abs[offset:] += delta_s
+        d_abs[offset:, rel_dims] += delta_s[rel_dims]
     else:
-        d_abs[0] += delta_s
+        d_abs[0, rel_dims] += delta_s[rel_dims]
 
     left_padded = torch.zeros(chunk_size, action_dim, device=dev, dtype=d_abs.dtype)
     left_padded[:n_left] = d_abs[offset:]
@@ -690,6 +700,7 @@ def _resolve_prev_actions_and_anchor(
     action_queue: ActionQueue,
     latest_obs: dict,
     policy,
+    preprocessor=None,
     stats_rows: dict | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Return (prev_actions, anchor_now) ready for the next RTC inference call.
@@ -699,7 +710,9 @@ def _resolve_prev_actions_and_anchor(
     into v2.1 before being subtracted, so delta_s matches the normalizer frame.
     Returns (prev_actions, None) for absolute encoding or when OBS_STATE is missing.
     """
-    action_encoding = getattr(policy.config, "action_encoding", "absolute")
+    action_encoding = getattr(policy.config, "action_encoding", None) or getattr(
+        policy.config, "action_representation", "absolute"
+    )
     anchor_now = None
     if action_encoding not in {"anchor", "delta"}:
         return prev_actions, anchor_now
@@ -718,10 +731,11 @@ def _resolve_prev_actions_and_anchor(
         return prev_actions, anchor_now
 
     try:
-        from lerobot.processor import NormalizerProcessorStep
+        proc = preprocessor if preprocessor is not None else getattr(policy, "preprocessor", None)
         normalizer = next(
-            step for step in policy.preprocessor.steps
-            if isinstance(step, NormalizerProcessorStep)
+            step
+            for step in reversed(getattr(proc, "steps", []))
+            if callable(getattr(step, "_normalize_action", None))
         )
     except Exception:
         logger.warning("[RTC] Could not find action normalizer; skipping leftover alignment.")
@@ -905,7 +919,7 @@ def rtc_inference_worker(
                     velocity=_velocity(shared_state, cfg),
                     velocities=shared_state.velocity_snapshot(),
                     torques=shared_state.torque_snapshot(),
-                    last_action=shared_state.last_action,
+                    last_action=shared_state.get_last_action(),
                     policy=policy,
                 )
                 t_preproc_end = time.perf_counter()
@@ -917,6 +931,7 @@ def rtc_inference_worker(
                     action_queue=action_queue,
                     latest_obs=latest_obs,
                     policy=policy,
+                    preprocessor=preprocessor,
                     stats_rows={
                         k: processed_batch[k]
                         for k in ("embodiment_index", "action_layout_id")
@@ -1009,7 +1024,10 @@ def rtc_inference_worker(
                     else:
                         processed_actions = unnormalized_actions
 
-                processed_actions = apply_butterworth_filter(processed_actions)
+                processed_actions = apply_butterworth_filter(
+                    processed_actions,
+                    exclude_dims=tuple(getattr(policy.config, "delta_absolute_dims", ())),
+                )
 
                 processed_actions = bound_policy_actions(processed_actions, latest_obs, policy)
 
@@ -1168,7 +1186,7 @@ def rtc_env_worker(
                 shared_state.clear_gripper_torques()
                 shared_state.clear_velocities()
                 shared_state.clear_torques()
-                shared_state.last_action = None
+                shared_state.set_last_action(None)
                 shared_state.clear_subtask_state()
                 shared_state.request_reset()
                 if not standalone:
@@ -1302,7 +1320,7 @@ def rtc_env_worker(
             # action column) is the padded layout width. Zero-fill the pad columns.
             executed_action = torch.nn.functional.pad(executed_action, (0, action_dim - executed_action.shape[-1]))
             last_action = executed_action
-            shared_state.last_action = executed_action
+            shared_state.set_last_action(executed_action)
             reward = new_transition[TransitionKey.REWARD]
             done = new_transition.get(TransitionKey.DONE, False)
             truncated = new_transition.get(TransitionKey.TRUNCATED, False)
@@ -1477,7 +1495,8 @@ def rtc_env_worker(
                     rerun_queue.put_nowait((interaction_step, interaction_step / cfg.env.fps, obs_log, act_log))
             _t_rerun_end = time.perf_counter()
 
-            _push_gripper_torque(shared_state, online_env)
+            if not frozen:
+                _push_gripper_torque(shared_state, online_env)
             shared_state.update_observation(
                 _obs_with_depth(next_policy_fmt_obs, new_transition[TransitionKey.OBSERVATION], cfg),
                 is_intervening,

@@ -506,7 +506,7 @@ def pack_history_actions(
         (actions * scale).transpose(1, 2),
         times_to_ids((torch.arange(actions.shape[1]).float() / fps).expand(b, -1)),
     )
-    result.update({f"x_{modality}": action.to(torch.bfloat16), f"x_{modality}_ids": ids})
+    result.update({f"x_{modality}": action.float(), f"x_{modality}_ids": ids})
     return result
 
 

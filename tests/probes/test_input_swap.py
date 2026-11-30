@@ -152,3 +152,50 @@ def test_prompt_columns_follow_their_switch_or_stay_the_anchors():
     assert cube.letters == "SIG" and groups["gripper_torque"] == ["probe_complementary.gripper_torque_level"]
     cell = isw._cell(obs, donor, cube.bit("gripper_torque"), groups, fixed, cube)
     assert cell["probe_complementary.gripper_torque_level"].sum() > 0
+
+
+def test_grouped_pairs_parse_summarize_and_render(tmp_path):
+    grid = np.arange(0, 10000)
+    plain, grouped = isw._parse_pairs("100:200,300:400", grid)
+    assert not grouped and plain == [(100, 200, "picked"), (300, 400, "picked")]
+
+    spec = "torque=8561:8363,velocity=7985:7262,image=7964:7250,state=3959:7961"
+    parsed, grouped = isw._parse_pairs(spec, grid)
+    assert grouped and len(parsed) == 4
+    kinds = tuple(dict.fromkeys(k for _, _, k in parsed))
+    assert kinds == ("torque", "velocity", "image", "state")
+
+    cube = isw.cube_from_spec("state,image,velocity,torque")
+    rows = []
+    for i, (a, d, kind) in enumerate(parsed):
+        rows.append({
+            "donor_kind": kind,
+            "anchor": {"global_idx": a, "episode": 0, "frame": a},
+            "donor": {"global_idx": d, "episode": 0, "frame": d, "arm_gap_deg": 5.0 + i * 10, "gripper_gap": 3.0, "time_gap_s": 10.0},
+            "subtask": "grasp nut",
+            "donor_subtask": "move nut to peg",
+            "subtask_differs": True,
+            "rms": [0.0] + [0.1 + 0.05 * c for c in range(1, cube.n_cells)],
+            "rms_vs_all_donor": [0.5] * cube.n_cells,
+            "rms_abs_deg": [0.0] + [1.0 + 0.2 * c for c in range(1, cube.n_cells)],
+            "per_joint": [[0.1] * 7 for _ in range(cube.n_cells)],
+            "per_step": [[0.1] * 5 for _ in range(cube.n_cells)],
+            "main_effect": {f: 0.2 for f in cube.factors},
+            "shares": {**{f: 0.2 for f in cube.factors}, "two_way": 0.1, "three_way": 0.05, "four_way": 0.05, "spread": 0.3},
+            "demo_gap": 1.2 + 0.1 * i,
+            "reseed_distance": 0.05,
+            "state_follow": [0.9, 0.8, 0.7, 0.6, 0.5],
+        })
+    summary = isw._summarize(rows, horizon=5, cube=cube, donor_kinds=kinds)
+    assert summary["donor_kinds"] == list(kinds)
+    assert summary["n_anchors"] == 4
+    isw._render_distributions(rows, summary, str(tmp_path / "input_swap.png"), cube)
+    isw._render_per_joint(summary, [f"j{j}" for j in range(7)], str(tmp_path / "per_joint.png"), cube)
+    isw._render_shares(summary, str(tmp_path / "variance_shares.png"), cube)
+    isw._render_anchors(rows, {0: 9084}, 30.0, str(tmp_path / "anchors.png"))
+    isw._render_demo_gap(rows, summary, str(tmp_path / "demo_gap.png"), cube)
+    isw._render_state_follow(summary, str(tmp_path / "state_follow.png"), cube)
+    manifest = isw._write_manifest(str(tmp_path), summary, [], cube)
+    assert manifest["title"] == "Input Swap"
+    for fname in ("input_swap.png", "per_joint.png", "variance_shares.png", "anchors.png", "demo_gap.png", "state_follow.png", "index.json"):
+        assert (tmp_path / fname).exists()

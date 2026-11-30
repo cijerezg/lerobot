@@ -11,6 +11,24 @@ from lerobot.rl.data_sources.diverse_actor_cache import find_cache
 from lerobot.rl.buffer import ReplayBuffer
 p=argparse.ArgumentParser();p.add_argument('--config',default='config_rl_validate.yaml');args=p.parse_args()
 cfg=yaml.safe_load(Path(args.config).read_text());root=Path(cfg['diverse']['root'])
+policy_type=cfg['policy'].get('type')
+if policy_type=='flux3_rl':
+    sources=cfg['dataset']['sources']
+    for s in sources:
+        r=Path(s['root']);info=json.loads((r/'meta/info.json').read_text())
+        if cfg.get('cache_policy')=='require' and cfg.get('buffer_cache_dir'):
+            proxy=SimpleNamespace(root=r,meta=SimpleNamespace(total_frames=info['total_frames'],total_episodes=info['total_episodes']))
+            keys=[k for k in info['features'] if k.startswith('observation.')]
+            fp=ReplayBuffer._dataset_fingerprint(proxy,state_keys=keys,image_storage_dtype=cfg['policy'].get('image_storage_dtype','uint8'),image_storage_size=cfg['policy'].get('image_storage_size'),image_stride=cfg['policy'].get('image_stride',1))
+            path=Path(cfg['buffer_cache_dir'])/fp/'metadata.json';assert path.is_file(),path
+            metadata=json.loads(path.read_text());assert metadata['num_transitions']==info['total_frames']
+    for k in ('video_vae_id','text_encoder_id'):
+        v=cfg['policy'].get(k)
+        if v and not ':' in str(v):
+            assert Path(v).exists(),f'Missing {k}: {v}'
+    val=Path(cfg['val_dataset_path']);vi=json.loads((val/'meta/info.json').read_text())
+    print(f'PASS (flux3_rl): {len(sources)} ReBot sources, {vi["total_episodes"]} validation episode(s) ({vi["total_frames"]} frames); assets verified.')
+    raise SystemExit(0)
 # diverse.enabled: false (2026-11-15, tube-only run): the corpus is not read, so none of its checks apply.
 diverse_on=bool(cfg['diverse'].get('enabled'));episodes=anchors=0;diverse_outside_pool=False;stats_root=None
 stats=torch.load(cfg['policy']['embodiment_stats_path'],map_location='cpu',weights_only=False)

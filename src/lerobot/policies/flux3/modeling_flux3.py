@@ -148,6 +148,7 @@ class Flux3Policy(PreTrainedPolicy):
         self.frozen = FrozenComponents(self._build_video_vae(config), self._build_text_encoder(config))
         self._ctx_cache: dict[str, tuple[Tensor, Tensor]] = {}
         self._compiled_dit: Callable[..., dict[str, Tensor]] | None = None
+        self._backbone_frozen: bool = False
         self.reset()
 
     @classmethod
@@ -237,6 +238,18 @@ class Flux3Policy(PreTrainedPolicy):
                 {"params": heads, "lr": self.config.optimizer_lr * self.config.optimizer_lr_heads_multiplier}
             )
         return groups
+
+    def set_backbone_frozen(self, frozen: bool) -> None:
+        """Toggle requires_grad on pretrained trunk params during head calibration so Adam moments stay clean."""
+        head_prefixes = tuple(f"{n}." for n in fresh_module_names(self.modality))
+        for name, p in self.dit.named_parameters():
+            if any(name.startswith(prefix) for prefix in head_prefixes):
+                p.requires_grad_(True)
+            else:
+                p.requires_grad_(not frozen)
+                if frozen:
+                    p.grad = None
+        self._backbone_frozen = frozen
 
     def reset(self) -> None:
         self._action_queue: deque[Tensor] = deque([], maxlen=self.config.n_action_steps)
@@ -505,7 +518,7 @@ class Flux3Policy(PreTrainedPolicy):
                 targets,
                 self.modality,
                 cfg.action_loss_weight,
-                cfg.video_loss_weight,
+                0.0 if self._backbone_frozen else cfg.video_loss_weight,
                 reduction=cfg.loss_reduction,
                 channel_weights=cfg.action_channel_weights,
             )
