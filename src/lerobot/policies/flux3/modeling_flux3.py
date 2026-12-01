@@ -96,6 +96,7 @@ class FrozenComponents:
 
     video_vae: Any
     text_encoder: nn.Module
+    text_encoder_offloaded: bool = False
 
     def __post_init__(self) -> None:
         for module in self.modules():
@@ -109,8 +110,11 @@ class FrozenComponents:
                 yield m
 
     def _apply(self, fn) -> None:
-        for module in self.modules():
-            module._apply(fn)
+        vae_mod = getattr(self.video_vae, "module", self.video_vae)
+        if isinstance(vae_mod, nn.Module):
+            vae_mod._apply(fn)
+        if not self.text_encoder_offloaded and isinstance(self.text_encoder, nn.Module):
+            self.text_encoder._apply(fn)
 
 
 class Flux3Policy(PreTrainedPolicy):
@@ -159,6 +163,8 @@ class Flux3Policy(PreTrainedPolicy):
         self._ctx_cache: dict[str, tuple[Tensor, Tensor]] = {}
         self._compiled_dit: Callable[..., dict[str, Tensor]] | None = None
         self._backbone_frozen: bool = False
+        self._permanently_frozen_dit_params: set[str] = set()
+        self.apply_freeze()
         self.reset()
 
     @classmethod
@@ -253,11 +259,74 @@ class Flux3Policy(PreTrainedPolicy):
             )
         return groups
 
+    def _frozen_dit_prefixes(self) -> tuple[str, ...]:
+        cfg = self.config
+        m = self.modality
+        prefixes: list[str] = []
+        if cfg.freeze_text_stem:
+            prefixes.extend(("txt_in.", "txt_mode_blocks.", "early_stream_modulations.txt."))
+        if cfg.freeze_video_stem:
+            prefixes.extend(
+                (
+                    "emb_in.video.",
+                    "emb_in.video_cond.",
+                    "content_mode_blocks.video.",
+                    "content_mode_blocks.video_cond.",
+                    "early_stream_modulations.video.",
+                    "early_stream_modulations.video_cond.",
+                )
+            )
+        if cfg.freeze_action_stem:
+            prefixes.extend(
+                (
+                    f"content_mode_blocks.{m}.",
+                    f"content_mode_blocks.{m}_cond.",
+                    f"early_stream_modulations.{m}.",
+                    f"early_stream_modulations.{m}_cond.",
+                )
+            )
+        if cfg.freeze_conditioning_heads:
+            prefixes.extend(
+                (
+                    "time_in.",
+                    "vector_in.",
+                    "final_layer.video_cond.",
+                    f"final_layer.{m}_cond.",
+                )
+            )
+        if cfg.freeze_single_blocks > 0:
+            prefixes.extend(f"single_blocks.{i}." for i in range(cfg.freeze_single_blocks))
+        return tuple(prefixes)
+
+    def apply_freeze(self) -> set[str]:
+        """Freeze configured DiT stems/heads permanently across both calibration and joint training."""
+        prefixes = self._frozen_dit_prefixes()
+        frozen_names: set[str] = set()
+        for name, p in self.dit.named_parameters():
+            if prefixes and name.startswith(prefixes):
+                p.requires_grad_(False)
+                p.grad = None
+                frozen_names.add(name)
+        self._permanently_frozen_dit_params = frozen_names
+        return frozen_names
+
+    def offload_text_encoder(self) -> None:
+        """Move the frozen Qwen3-VL text encoder to CPU while preserving cached GPU context tensors."""
+        if self.frozen.text_encoder_offloaded:
+            return
+        self.frozen.text_encoder.to("cpu")
+        self.frozen.text_encoder_offloaded = True
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def set_backbone_frozen(self, frozen: bool) -> None:
         """Toggle requires_grad on pretrained trunk params during head calibration so Adam moments stay clean."""
         head_prefixes = tuple(f"{n}." for n in self._head_names())
         for name, p in self.dit.named_parameters():
-            if any(name.startswith(prefix) for prefix in head_prefixes):
+            if name in self._permanently_frozen_dit_params:
+                p.requires_grad_(False)
+                p.grad = None
+            elif any(name.startswith(prefix) for prefix in head_prefixes):
                 p.requires_grad_(True)
             else:
                 p.requires_grad_(not frozen)
@@ -443,8 +512,8 @@ class Flux3Policy(PreTrainedPolicy):
         """Text context ``(1, L, ctx_dim)`` in the DiT dtype plus its position ids, cached per caption."""
         hit = self._ctx_cache.get(caption)
         if hit is None or hit[0].device != device:
-            if len(self._ctx_cache) > 256:
-                self._ctx_cache.clear()
+            if len(self._ctx_cache) >= 4096:
+                self._ctx_cache.pop(next(iter(self._ctx_cache)))
             ctx = text_context(
                 self.frozen.text_encoder, caption, device, fixed_length=self.config.text_fixed_length
             )
@@ -547,7 +616,8 @@ class Flux3Policy(PreTrainedPolicy):
         mse = torch.zeros(2, device=device)
         augment = self.training and cfg.augment
         camera_hw = tuple(cams.shape[-2:])
-        for idxs in groups.values():
+        group_list = list(groups.values())
+        for group_idx, idxs in enumerate(group_list):
             nb = len(idxs)
             videos = torch.stack(
                 [
@@ -561,7 +631,10 @@ class Flux3Policy(PreTrainedPolicy):
                     for i in idxs
                 ]
             )  # (nb, 3, T, Hc, Wc)
+            if group_idx == len(group_list) - 1:
+                del cams
             video = self.packer.pack_video(cfg, self.frozen.video_vae, videos, targets=True)
+            del videos
             action = self.packer.pack_actions(
                 cfg, state[idxs], past_actions[idxs] if past_actions is not None else None, actions[idxs]
             )

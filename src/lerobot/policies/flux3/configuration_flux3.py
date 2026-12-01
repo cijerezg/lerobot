@@ -226,6 +226,14 @@ class Flux3Config(PreTrainedConfig):
     scheduler_decay_steps: int = 0
     scheduler_cooldown_steps: int = 0
 
+    # --- selective freezing & encoder residency ---
+    freeze_text_stem: bool = False  # txt_in, txt_mode_blocks, early_stream_modulations.txt
+    freeze_video_stem: bool = False  # emb_in.video*, content_mode_blocks.video*, early_stream_modulations.video*
+    freeze_action_stem: bool = False  # content_mode_blocks.<mod>*, early_stream_modulations.<mod>* (keeps emb_in trainable)
+    freeze_conditioning_heads: bool = False  # time_in, vector_in, final_layer.video_cond, final_layer.<mod>_cond
+    freeze_single_blocks: int = 0  # freeze single_blocks[0 .. k-1]
+    offload_text_encoder: bool = False  # warm _ctx_cache on GPU, then move Qwen3-VL text_encoder to CPU
+
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.dtype not in {torch.float32, torch.bfloat16}:
@@ -301,6 +309,11 @@ class Flux3Config(PreTrainedConfig):
         if any(c in self.action_modality for c in ". "):
             raise ValueError(
                 "action_modality must be a plain identifier (it becomes part of checkpoint keys)"
+            )
+        max_single = int((self.dit_config or {}).get("depth_single_blocks", 28))
+        if not 0 <= self.freeze_single_blocks <= max_single:
+            raise ValueError(
+                f"freeze_single_blocks must be in [0, {max_single}], got {self.freeze_single_blocks}"
             )
         if self.input_features and self.output_features:
             self.validate_features()

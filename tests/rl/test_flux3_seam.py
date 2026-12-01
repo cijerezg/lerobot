@@ -574,3 +574,201 @@ def test_flux3_val_loss_and_console_log_metrics(tmp_path, monkeypatch, caplog):
             _policy=policy,
         )
     assert any("[FLUX3] step=40" in r.message and "val_action_mse" in r.message for r in caplog.records)
+
+
+def test_stem_freeze_survives_backbone_unfreeze_and_skips_checkpointing(monkeypatch):
+    import lerobot.policies.flux3.f3.transformer as transformer_mod
+    from lerobot.policies.flux3 import Flux3Policy
+    from tests.policies.flux3.helpers import FakeVideoVAE, MockTextEncoder
+
+    class HistoryFakeVAE(FakeVideoVAE):
+        def encode_task(self, video):
+            return super().encode(video[:, :, : 1 + 4 * ((video.shape[2] - 1) // 4)])
+
+    monkeypatch.setattr(Flux3Policy, "_build_video_vae", lambda self, cfg: HistoryFakeVAE())
+    monkeypatch.setattr(
+        Flux3Policy,
+        "_build_text_encoder",
+        lambda self, cfg: MockTextEncoder(self.dit_params.context_in_dim),
+    )
+
+    stats = {
+        "state": {"q01": [-1.0] * 21, "q99": [1.0] * 21},
+        "action": {"q01": [[-1.0] * 7 for _ in range(18)], "q99": [[1.0] * 7 for _ in range(18)]},
+    }
+    base_feats = runtime_config().input_features
+    cfg = runtime_config(
+        action_representation="anchor",
+        canvas_hw=(64, 128),
+        chunk_size=18,
+        n_action_steps=18,
+        future_video_stride=1,
+        text_fixed_length=16,
+        gradient_checkpointing=True,
+        freeze_text_stem=True,
+        freeze_video_stem=True,
+        freeze_conditioning_heads=True,
+        freeze_single_blocks=1,
+        normalization_stats=stats,
+        dit_config={
+            "hidden_size": 64,
+            "num_heads": 2,
+            "axes_dim": [8, 8, 8, 8],
+            "depth": 1,
+            "depth_single_blocks": 2,
+            "depth_late_blocks": 0,
+        },
+        input_features={
+            CAMERA: base_feats[CAMERA].__class__(type=base_feats[CAMERA].type, shape=(3, 64, 64)),
+            "observation.images.wrist": base_feats[CAMERA].__class__(
+                type=base_feats[CAMERA].type, shape=(3, 64, 64)
+            ),
+            OBS_STATE: base_feats[OBS_STATE],
+        },
+    )
+    policy = Flux3Policy(cfg)
+    trainer = Flux3Trainer()
+    trainer.freeze_model(policy, SimpleNamespace(policy=cfg))
+
+    optim_param_ids = {id(p) for g in policy.get_optim_params() for p in g["params"]}
+    trainable_ids_initial = {id(p) for p in policy.parameters() if p.requires_grad}
+    assert optim_param_ids == trainable_ids_initial
+
+    # Check frozen vs trainable modules
+    assert not policy.dit.txt_in.weight.requires_grad
+    assert not any(p.requires_grad for p in policy.dit.txt_mode_blocks.parameters())
+    assert not any(p.requires_grad for p in policy.dit.content_mode_blocks["video"].parameters())
+    assert not any(p.requires_grad for p in policy.dit.content_mode_blocks["video_cond"].parameters())
+    assert not any(p.requires_grad for p in policy.dit.time_in.parameters())
+    assert not any(p.requires_grad for p in policy.dit.vector_in.parameters())
+    assert not any(p.requires_grad for p in policy.dit.final_layer["video_cond"].parameters())
+    assert not any(p.requires_grad for p in policy.dit.final_layer["action_cond"].parameters())
+    assert not any(p.requires_grad for p in policy.dit.single_blocks[0].parameters())
+    assert all(p.requires_grad for p in policy.dit.single_blocks[1].parameters())
+    assert policy.dit.emb_in["action"].weight.requires_grad
+    assert policy.dit.emb_in["action_cond"].weight.requires_grad
+    assert any(p.requires_grad for p in policy.dit.final_layer["action"].parameters())
+
+    # Simulate head calibration (step 0..200) -> joint training unfreeze (step 201)
+    policy.set_backbone_frozen(True)
+    assert not any(p.requires_grad for p in policy.dit.single_blocks[1].parameters())
+    assert not any(p.requires_grad for p in policy.dit.final_layer["action_cond"].parameters())
+    policy.set_backbone_frozen(False)
+    assert {id(p) for p in policy.parameters() if p.requires_grad} == optim_param_ids
+
+    # Track checkpointed blocks during forward + backward
+    checkpointed_blocks: list[type] = []
+    real_checkpoint = transformer_mod.checkpoint
+
+    def spy_checkpoint(block, *args, **kwargs):
+        checkpointed_blocks.append(block)
+        return real_checkpoint(block, *args, **kwargs)
+
+    monkeypatch.setattr(transformer_mod, "checkpoint", spy_checkpoint)
+    policy.train()
+    used_t = cfg.n_obs_steps + cfg.chunk_size
+    batch = {
+        CAMERA: torch.rand(2, used_t, 3, 64, 64),
+        "observation.images.wrist": torch.rand(2, used_t, 3, 64, 64),
+        OBS_STATE: torch.randn(2, cfg.n_obs_steps, 21),
+        ACTION: torch.randn(2, cfg.chunk_size, 7),
+        "task": ["The task is to tidy. The current step is pick. No mistakes are made. The speed is fast."] * 2,
+    }
+    loss, _ = policy(batch)
+    loss.backward()
+    assert torch.isfinite(loss)
+    # Frozen text/video stems have zero requires_grad inputs or params -> never checkpointed
+    assert policy.dit.txt_mode_blocks[0] not in checkpointed_blocks
+    assert policy.dit.content_mode_blocks["video"][0] not in checkpointed_blocks
+    assert policy.dit.content_mode_blocks["video_cond"][0] not in checkpointed_blocks
+    # Active joint blocks ARE checkpointed
+    assert policy.dit.single_blocks[1] in checkpointed_blocks
+    # Permanently frozen parameters accumulate zero .grad tensors
+    for name in policy._permanently_frozen_dit_params:
+        param = dict(policy.dit.named_parameters())[name]
+        assert param.grad is None, f"permanently frozen param {name} leaked a grad tensor"
+
+
+def test_warm_and_offload_text_encoder_pins_encoder_to_cpu_and_caches_captions(monkeypatch):
+    from torch import nn
+    from lerobot.policies.flux3 import Flux3Policy
+    from tests.policies.flux3.helpers import FakeVideoVAE, MockTextEncoder
+
+    class StatefulMockTextEncoder(MockTextEncoder):
+        def __init__(self, context_in_dim: int):
+            super().__init__(context_in_dim)
+            self.dummy = nn.Parameter(torch.ones(1), requires_grad=False)
+            self.calls = 0
+
+        @torch.inference_mode()
+        def forward_bucketed(self, text: str, *, fixed_length: int | None = None) -> torch.Tensor:
+            self.calls += 1
+            return super().forward_bucketed(text, fixed_length=fixed_length)
+
+    class HistoryFakeVAE(FakeVideoVAE):
+        def encode_task(self, video):
+            return super().encode(video[:, :, : 1 + 4 * ((video.shape[2] - 1) // 4)])
+
+    monkeypatch.setattr(Flux3Policy, "_build_video_vae", lambda self, cfg: HistoryFakeVAE())
+    monkeypatch.setattr(
+        Flux3Policy,
+        "_build_text_encoder",
+        lambda self, cfg: StatefulMockTextEncoder(self.dit_params.context_in_dim),
+    )
+
+    stats = {
+        "state": {"q01": [-1.0] * 21, "q99": [1.0] * 21},
+        "action": {"q01": [[-1.0] * 7 for _ in range(18)], "q99": [[1.0] * 7 for _ in range(18)]},
+    }
+    base_feats = runtime_config().input_features
+    cfg = runtime_config(
+        action_representation="anchor",
+        canvas_hw=(64, 128),
+        chunk_size=18,
+        n_action_steps=18,
+        text_fixed_length=16,
+        offload_text_encoder=True,
+        task="tidy up the table",
+        eval_subtasks=["approach nut"],
+        eval_home_subtask="return home",
+        normalization_stats=stats,
+        dit_config={
+            "hidden_size": 64,
+            "num_heads": 2,
+            "axes_dim": [8, 8, 8, 8],
+            "depth": 1,
+            "depth_single_blocks": 1,
+            "depth_late_blocks": 0,
+        },
+        input_features={
+            CAMERA: base_feats[CAMERA].__class__(type=base_feats[CAMERA].type, shape=(3, 64, 64)),
+            "observation.images.wrist": base_feats[CAMERA].__class__(
+                type=base_feats[CAMERA].type, shape=(3, 64, 64)
+            ),
+            OBS_STATE: base_feats[OBS_STATE],
+        },
+    )
+    policy = Flux3Policy(cfg)
+    fake_dataset = SimpleNamespace(
+        meta=SimpleNamespace(
+            tasks=pd.DataFrame({"task_index": [0]}, index=["tidy up the table"]),
+            subtasks=pd.DataFrame({"subtask_index": [0, 1]}, index=["approach nut", "grasp nut"]),
+        )
+    )
+    trainer = Flux3Trainer()
+    trainer._warm_and_offload_text_encoder(policy, fake_dataset, "cpu", SimpleNamespace(policy=cfg))
+
+    assert policy.frozen.text_encoder_offloaded
+    assert policy.frozen.text_encoder.dummy.device.type == "cpu"
+    calls_after_warm = policy.frozen.text_encoder.calls
+    # 1 task * 3 subtasks (approach nut, grasp nut, return home) * 2 mistake * 3 speeds + 1 ("") = 19
+    assert calls_after_warm == 19
+
+    # Subsequent lookups hit _ctx_cache without invoking text_encoder
+    sample_cap = render_caption("tidy up the table", "grasp nut", False, "fast")
+    policy._context(sample_cap, torch.device("cpu"))
+    assert policy.frozen.text_encoder.calls == calls_after_warm
+
+    # Dtype/device _apply on policy leaves offloaded text_encoder untouched
+    policy.to(dtype=torch.float32)
+    assert policy.frozen.text_encoder.dummy.dtype == torch.float32

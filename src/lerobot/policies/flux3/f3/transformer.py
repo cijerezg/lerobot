@@ -401,6 +401,14 @@ class SingleStreamBlock(nn.Module):
         return ctx + mod_gate_ctx * ctx_out, x + mod_gate_x * x_out
 
 
+def _any_requires_grad(obj: object) -> bool:
+    if isinstance(obj, Tensor):
+        return obj.requires_grad
+    if isinstance(obj, tuple | list):
+        return any(_any_requires_grad(x) for x in obj)
+    return False
+
+
 class JointSingleSeq(nn.Module):
     def __init__(self, params: JointSingleSeqParams = JointSingleSeqParams()):
         super().__init__()
@@ -563,7 +571,8 @@ class JointSingleSeq(nn.Module):
 
     def _run_block(self, block, *args, **kwargs):
         if self.training and getattr(self, "gradient_checkpointing", False):
-            return checkpoint(block, *args, use_reentrant=False, **kwargs)
+            if _any_requires_grad(args) or any(p.requires_grad for p in block.parameters()):
+                return checkpoint(block, *args, use_reentrant=False, **kwargs)
         return block(*args, **kwargs)
 
     def embed_timesteps(self, ts: Tensor, out_dtype: torch.dtype) -> Tensor:

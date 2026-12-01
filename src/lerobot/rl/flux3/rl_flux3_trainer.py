@@ -20,6 +20,7 @@ from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS, render_caption
 from lerobot.rl.flux3.wrist_depth_data import load_or_build_root_depth_cache
 from lerobot.rl.offline_dataset_utils import (
     _idx_to_subtask_name,
+    _idx_to_task_name,
     _install_buffer_column,
     get_offline_dataset_sources,
     resolve_task_strings,
@@ -69,7 +70,16 @@ class Flux3Trainer(Trainer):
         return make_flux3_pre_post_processors(cfg.policy)
 
     def freeze_model(self, policy: nn.Module, cfg) -> None:
-        pass  # full finetune; the video VAE and the text encoder are not parameters of the policy
+        if hasattr(policy, "apply_freeze"):
+            frozen = policy.apply_freeze()
+            if frozen:
+                n_total = sum(p.numel() for p in policy.parameters())
+                n_train = sum(p.numel() for p in policy.parameters() if p.requires_grad)
+                n_frozen = n_total - n_train
+                logging.info(
+                    f"[FLUX3] Permanently froze {len(frozen)} DiT tensors "
+                    f"({n_frozen / 1e9:.2f}B / {n_total / 1e9:.2f}B; {n_train / 1e9:.2f}B trainable)"
+                )
 
     def get_optimizer_groups(self, policy: nn.Module, cfg) -> list[dict]:
         # one optimizer, two parameter groups: the trunk, and the fresh heads at their own rate
@@ -150,6 +160,27 @@ class Flux3Trainer(Trainer):
         loss, metrics = policy.forward(batch)
         return {"loss_actor": loss, **metrics}
 
+    def _warm_and_offload_text_encoder(self, raw_policy: Flux3Policy, dataset, device, cfg) -> None:
+        target_dev = torch.device(device)
+        tasks = sorted(set(_idx_to_task_name(dataset).values()) | {str(cfg.policy.task)})
+        subtasks_set = set(_idx_to_subtask_name(dataset).values())
+        subtasks_set.update(getattr(cfg.policy, "eval_subtasks", None) or ())
+        eval_home = getattr(cfg.policy, "eval_home_subtask", None)
+        if eval_home:
+            subtasks_set.add(str(eval_home))
+        captions = {""}
+        for task in tasks:
+            for subtask in sorted(subtasks_set):
+                for mistake in (False, True):
+                    for speed in SPEED_LEVELS:
+                        captions.add(render_caption(task, subtask, mistake, speed))
+        for cap in sorted(captions):
+            raw_policy._context(cap, target_dev)
+        raw_policy.offload_text_encoder()
+        logging.info(
+            f"[FLUX3] Pre-warmed {len(captions)} captions on {target_dev} and offloaded text_encoder to CPU"
+        )
+
     def update_actor(
         self, policy, optimizers, online_iter, offline_iter, preprocessor, dataset, device, cfg, **kwargs
     ) -> dict[str, Any]:
@@ -157,6 +188,8 @@ class Flux3Trainer(Trainer):
         steps = int(cfg.policy.gradient_accumulation_steps)
         optimizer = optimizers["policy"]
         raw_policy = runtime.unwrap_model(policy)
+        if getattr(cfg.policy, "offload_text_encoder", False) and not raw_policy.frozen.text_encoder_offloaded:
+            self._warm_and_offload_text_encoder(raw_policy, dataset, device, cfg)
         freeze_steps = int(getattr(cfg.policy, "scheduler_freeze_backbone_steps", 0))
         should_freeze = (
             freeze_steps > 0
@@ -173,7 +206,9 @@ class Flux3Trainer(Trainer):
         for _ in range(steps):
             raw = move_transition_to_device(next(online_iter), device)
             batch = self.build_training_batch(raw, raw["state"], None, None, preprocessor, dataset, cfg)
+            del raw
             out = self.actor_forward(policy, batch, None, cfg)
+            del batch
             runtime.backward(out["loss_actor"] / steps)
             totals["loss_actor"] += out.pop("loss_actor").item() / steps
             for key in out:
