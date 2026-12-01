@@ -48,7 +48,7 @@ END_TO_TOOL = np.eye(4)
 END_TO_TOOL[:3, :3] = [[0, 0, 1], [0, -1, 0], [1, 0, 0]]
 END_TO_TOOL[:3, 3] = [-0.0072, 0, 0]
 TOOL_TO_END = np.linalg.inv(END_TO_TOOL)
-GRIPPER_WIDTH_OPEN_M = 0.098  # inner pad distance at GRIPPER_DEG_OPEN
+GRIPPER_WIDTH_OPEN_M = 0.064  # inner pad distance at GRIPPER_DEG_OPEN (-270 deg -> 66 mm slide)
 
 HULL_CLEARANCE_M = -0.002  # lowest point of the moving links against the table; the pads touch it at a grasp
 LINEAR_M_S = 0.05
@@ -72,8 +72,8 @@ MOTIONS = ("move_ee", "move_delta", "move_joints", "home", "gripper")
 # The wrist camera in end_link, from the calibrated MJCF camera (scenes/rebot_b601_dm_photo.xml, body gripper_end
 # = end_link): position, and MuJoCo's quaternion turned to the image convention (z forward, y down).
 END_TO_WRIST = np.eye(4)
-END_TO_WRIST[:3, :3] = Rotation.from_quat([-0.395807, 0.434029, 0.587745, -0.556337]).as_matrix() @ np.diag([1.0, -1.0, -1.0])
-END_TO_WRIST[:3, 3] = [-0.05470, -0.00287, 0.05063]
+END_TO_WRIST[:3, :3] = Rotation.from_quat([-0.384085, 0.496543, 0.590901, -0.506714]).as_matrix() @ np.diag([1.0, -1.0, -1.0])
+END_TO_WRIST[:3, 3] = [-0.07219, 0.01598, 0.05494]
 
 
 class Refused(Exception):

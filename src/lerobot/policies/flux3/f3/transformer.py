@@ -74,6 +74,7 @@ class JointSingleSeqParams:
     qkv_bias: bool = False
     gate_type: str | None = None
     attn_mode: str = field(default_factory=_default_attn_mode)
+    depth_cond_in_dim: int | None = None
 
 
 def rope(pos: Tensor, dim: int, theta: int) -> Tensor:
@@ -434,6 +435,11 @@ class JointSingleSeq(nn.Module):
             {m: nn.Linear(c, params.hidden_size, bias=False) for m, c in params.in_channels.items()}
         )
         self.txt_in = nn.Linear(params.context_in_dim, params.hidden_size, bias=False)
+        self.depth_head: nn.Module | None = None
+        if params.depth_cond_in_dim is not None:
+            from ..wrist_depth import WristDepthHead
+
+            self.depth_head = WristDepthHead(params.depth_cond_in_dim, params.hidden_size)
 
         self.time_in = MLPEmbedder(in_dim=256, hidden_dim=params.hidden_size, disable_bias=True)
         self.vector_in: nn.Module = (
@@ -580,6 +586,8 @@ class JointSingleSeq(nn.Module):
         timesteps_ctx: Tensor,
         pag_single_layers: list[int] | None = None,
         pag_strength: float = 1.0,
+        x_depth_cond: Tensor | None = None,
+        x_depth_cond_ids: Tensor | None = None,
         **kwargs: Tensor,
     ) -> dict[str, Tensor]:
         assert vector.ndim == 2
@@ -676,6 +684,18 @@ class JointSingleSeq(nn.Module):
         img = torch.cat([content_by_mod[k] for k in active], dim=1)
         content_mod = tuple(torch.cat([single_content_mods[k][i] for k in active], dim=1) for i in range(3))
         pe_content = torch.cat([pe_by_mod[k] for k in active], dim=2)
+        if x_depth_cond is not None:
+            if self.depth_head is None or x_depth_cond_ids is None:
+                raise ValueError("x_depth_cond requires depth_head and x_depth_cond_ids")
+            d_tok = self.depth_head(x_depth_cond)
+            n_d = d_tok.shape[1]
+            d_mod = tuple(
+                self.depth_head.mod[i].view(1, 1, -1).expand(batch_size, n_d, -1).to(dtype) for i in range(3)
+            )
+            d_pe = self.pe_embedder(x_depth_cond_ids)
+            img = torch.cat([img, d_tok], dim=1)
+            content_mod = tuple(torch.cat([content_mod[i], d_mod[i]], dim=1) for i in range(3))
+            pe_content = torch.cat([pe_content, d_pe], dim=2)
         pe = torch.cat((pe_ctx, pe_content), dim=2)
 
         for i, block in enumerate(self.single_blocks):

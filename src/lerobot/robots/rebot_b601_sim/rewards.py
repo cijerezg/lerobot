@@ -144,6 +144,7 @@ class StepReward:
         self.d_goal0 = {name: max(self._goal(name)[0], 1e-3) for name in self.objects}
         self.t0 = float(self.data.time)
         self.potential = self._state()[0]
+        self.potential0 = float(self.potential)
 
     def tip(self) -> np.ndarray:
         return self.data.xpos[self.ge] + self.tip_len * (self.data.xmat[self.ge].reshape(3, 3) @ self.approach)
@@ -230,3 +231,62 @@ class StepReward:
         row.update(reward=sum(row[k] for k in TERMS), done=self.done, success=self.success, **raw)
         self.rows.append(row)
         return row
+
+    def episode_summary(self) -> dict:
+        return summarize_rows(self.rows, potential0=self.potential0, dt=self.dt)
+
+
+def summarize_rows(rows: list[dict], potential0: float | None = None, dt: float = 1.0 / REAL_FPS) -> dict:
+    """Episode-level RL reward breakdown and physical diagnostics from ``StepReward.rows``."""
+    if not rows:
+        return {}
+    if potential0 is None:
+        potential0 = float(rows[0]["potential"] - rows[0]["progress"])
+    terms = {k: float(sum(r[k] for r in rows)) for k in TERMS}
+    cost = terms["time"] + terms["torque"] + terms["table"] + terms["drop"]
+    ret = terms["progress"] + cost
+    seconds = max(float(rows[-1]["t"]), dt)
+    last_objs = rows[-1]["objects"]
+    n_objects = max(len(last_objs), 1)
+    placed = sum(bool(o["placed"]) for o in last_objs.values())
+    off_desk = any(any(bool(o["off_desk"]) for o in r["objects"].values()) for r in rows)
+    drops = sum(int(round(-r["drop"] / DROP)) for r in rows if r["drop"] < 0)
+    d_tips = [float(r["d_tip_m"]) for r in rows if r["d_tip_m"] is not None]
+    min_d_tip_m = min(d_tips) if d_tips else 0.0
+    lifts = [float(o["lift_m"]) for r in rows for o in r["objects"].values()]
+    max_lift_m = max(lifts) if lifts else 0.0
+    d_goals = [float(o["d_goal_m"]) for r in rows for o in r["objects"].values()]
+    min_d_goal_m = min(d_goals) if d_goals else 0.0
+    max_table_n = max(float(r["table_n"]) for r in rows)
+    table_contact_s = sum(dt for r in rows if float(r["table_n"]) > 1.0)
+    max_torque_ratio = max(float((np.abs(r["contact_torque"]) / TORQUE_THRESHOLD).max()) for r in rows)
+    end_potential = float(rows[-1]["potential"])
+    peak_potential = max(float(potential0), *(float(r["potential"]) for r in rows))
+    return dict(
+        ret=round(ret, 4),
+        return_per_obj=round(ret / n_objects, 4),
+        progress=round(terms["progress"], 4),
+        progress_per_obj=round(terms["progress"] / n_objects, 4),
+        cost=round(cost, 4),
+        cost_per_s=round(cost / seconds, 4),
+        time=round(terms["time"], 4),
+        torque=round(terms["torque"], 4),
+        table=round(terms["table"], 4),
+        drop=round(terms["drop"], 4),
+        potential0=round(float(potential0), 4),
+        end_potential=round(end_potential, 4),
+        peak_potential=round(peak_potential, 4),
+        n_objects=int(len(last_objs)),
+        placed=int(placed),
+        placed_fraction=round(placed / n_objects, 4),
+        drops=int(drops),
+        off_desk=bool(off_desk),
+        seconds=round(seconds, 2),
+        min_d_tip_cm=round(min_d_tip_m * 100.0, 2),
+        max_lift_cm=round(max_lift_m * 100.0, 2),
+        min_d_goal_cm=round(min_d_goal_m * 100.0, 2),
+        max_table_n=round(max_table_n, 1),
+        table_contact_s=round(table_contact_s, 2),
+        max_torque_x_threshold=round(max_torque_ratio, 2),
+        success=bool(rows[-1]["success"]),
+    )

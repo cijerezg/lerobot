@@ -84,6 +84,9 @@ class Flux3RuntimePolicy(Flux3Policy):
             f"{ck}_timesteps": torch.zeros(b, cond[ck].shape[1], device=device),
             "vector": torch.zeros(b, VEC_DIM, device=device, dtype=mdt),
         }
+        if "x_depth_cond" in cond:
+            fixed["x_depth_cond"] = cond["x_depth_cond"].to(device, mdt)
+            fixed["x_depth_cond_ids"] = cond["x_depth_cond_ids"].to(device)
         guidance = {
             "x_video": cfg.guidance_scale,
             ak: cfg.guidance_scale if cfg.guidance_scale_action is None else cfg.guidance_scale_action,
@@ -198,6 +201,7 @@ class Flux3RuntimePolicy(Flux3Policy):
                     targets=False,
                 )
             )
+            cond.update(self._depth_conditioning(batch, idxs, states.device, apply_dropout=False))
             sub_gen = [generator[i] for i in idxs] if isinstance(generator, list | tuple) else generator
             sub_prev = prev_chunk_left_over
             if sub_prev is not None and sub_prev.ndim == 3 and sub_prev.shape[0] == b:

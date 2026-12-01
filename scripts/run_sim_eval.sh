@@ -12,7 +12,7 @@
 # come from the registry (robots/rebot_b601_sim/tasks.py) as CLI overrides of the config's nail-task values.
 # The sim runs on a sim clock (config env.robot.inference_delay_steps, 2026-10-28): the env steps in lockstep with the
 # inference worker at a fixed RTC delay, so layouts can share the GPU without changing the policy's regime.
-# Env: LAYOUTS (default: the registry's eval set, `tasks.py layouts`), SIM_EVAL_ARGS (extra inference_async flags, e.g.
+# Env: LAYOUTS (default: `tasks.py config_layouts "$sim_config"` -> small_layouts / tube_layouts / choice_layouts / twin_* matching env.robot.scene), SIM_EVAL_ARGS (extra inference_async flags, e.g.
 # "--env.robot.episodes=1 --env.processor.reset.control_time_s=20"), PARALLEL (default 1; N runs up to N layouts at
 # once, each layout's console output then goes to <sim>/<layout>.console.log beside its folder), SIM_SERVER (default 1:
 # one policy server process for all layouts, rl/inference_remote.py, which runs the layouts' waiting calls as one
@@ -118,7 +118,7 @@ finish_layout() {  # layout, rc
 
 running_pids=()
 running_layouts=()
-for layout in ${LAYOUTS:-$(.venv/bin/python -c "$registry" layouts)}; do
+for layout in ${LAYOUTS:-$(.venv/bin/python -c "$registry" config_layouts "$sim_config")}; do
   if [[ "${RESUME:-0}" == "1" && -f "$sim_out/$layout/subtask_events.json" ]]; then echo "skip $layout (done)"; continue; fi
   if [[ "${RESUME:-0}" == "1" && -d "$sim_out/$layout" ]]; then
     # a failed attempt left a folder without results (inference_async refuses an existing output dir): keep its console log, drop the folder

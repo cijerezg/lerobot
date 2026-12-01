@@ -34,6 +34,13 @@ from lerobot.configs.types import NormalizationMode
 from lerobot.optim.optimizers import AdamWConfig
 from lerobot.optim.schedulers import FrozenWarmupConstantSchedulerConfig
 from lerobot.policies.flux3.f3 import packing
+from lerobot.policies.flux3.wrist_depth import (
+    DEFAULT_CAM_TO_TOOL_R,
+    DEFAULT_CAM_TO_TOOL_T,
+    DEFAULT_D405_INTRINSICS,
+    wrist_camera_grid,
+    wrist_depth_feature_dim,
+)
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 # Frozen video VAE from FLUX 3 Action and the official Qwen3-VL text encoder.
@@ -150,6 +157,18 @@ class Flux3Config(PreTrainedConfig):
     camera_layout: str = "side_by_side"
     camera_keys: list[str] | None = None
     canvas_hw: tuple[int, int] = (256, 512)
+    # Near-field tool-frame wrist depth tokens (opt-in; 52x52 -> 4x4 fold -> 13x13 tokens entering single_blocks).
+    use_wrist_depth: bool = False
+    wrist_depth_camera: str = "observation.images.wrist"
+    wrist_depth_subgrid: int = 4
+    wrist_depth_z_min_m: float = 0.04
+    wrist_depth_z_max_m: float = 0.25
+    wrist_depth_dropout: float = 0.10
+    wrist_depth_intrinsics: list[float] = field(default_factory=lambda: list(DEFAULT_D405_INTRINSICS))
+    wrist_depth_cam_to_tool_r: list[list[float]] = field(
+        default_factory=lambda: [list(r) for r in DEFAULT_CAM_TO_TOOL_R]
+    )
+    wrist_depth_cam_to_tool_t: list[float] = field(default_factory=lambda: list(DEFAULT_CAM_TO_TOOL_T))
     action_modality: str = "action"
     # The pretrained action stream uses twice the normalized values against unit-variance noise.
     # Packing applies this scale and inference divides it out; retain the checkpoint's value.
@@ -203,6 +222,7 @@ class Flux3Config(PreTrainedConfig):
     scheduler_freeze_backbone_steps: int = 0
     scheduler_warmup_steps: int = 0
     scheduler_warmup_steps_heads: int = 0
+    scheduler_post_freeze_heads_scale: float | None = None
     scheduler_decay_steps: int = 0
     scheduler_cooldown_steps: int = 0
 
@@ -417,6 +437,26 @@ class Flux3Config(PreTrainedConfig):
         for d in self.gripper_flip_dims:
             if not -self.action_dim <= d < self.action_dim:
                 raise ValueError(f"gripper_flip_dims entry {d} outside the action dim {self.action_dim}")
+        if self.use_wrist_depth:
+            if self.wrist_depth_subgrid < 1:
+                raise ValueError("wrist_depth_subgrid must be >= 1")
+            if not (0.0 < self.wrist_depth_z_min_m < self.wrist_depth_z_max_m):
+                raise ValueError("wrist_depth_z_min_m / z_max_m must satisfy 0 < z_min < z_max")
+            if not (0.0 <= self.wrist_depth_dropout < 1.0):
+                raise ValueError("wrist_depth_dropout must be in [0, 1)")
+            if len(self.wrist_depth_intrinsics) != 4:
+                raise ValueError("wrist_depth_intrinsics must be [fx, fy, cx, cy]")
+            if len(self.wrist_depth_cam_to_tool_r) != 3 or any(
+                len(r) != 3 for r in self.wrist_depth_cam_to_tool_r
+            ):
+                raise ValueError("wrist_depth_cam_to_tool_r must be a 3x3 matrix")
+            if len(self.wrist_depth_cam_to_tool_t) != 3:
+                raise ValueError("wrist_depth_cam_to_tool_t must be a 3-vector")
+            wrist_camera_grid(self)
+
+    @property
+    def wrist_depth_in_dim(self) -> int | None:
+        return wrist_depth_feature_dim(self.wrist_depth_subgrid) if self.use_wrist_depth else None
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(
@@ -432,6 +472,7 @@ class Flux3Config(PreTrainedConfig):
             freeze_steps=self.scheduler_freeze_backbone_steps,
             num_warmup_steps=self.scheduler_warmup_steps,
             warmup_steps_heads=self.scheduler_warmup_steps_heads,
+            post_freeze_heads_scale=self.scheduler_post_freeze_heads_scale,
             decay_steps=self.scheduler_decay_steps,
             cooldown_steps=self.scheduler_cooldown_steps,
         )

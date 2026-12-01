@@ -21,7 +21,7 @@ import build_twin_envs as V1  # noqa: E402
 import tube_peg as TP  # noqa: E402
 
 TUBE_XY, HOLDER_XY = (0.30, 0.10), (0.34, -0.08)
-GRIPPER_DEG_OPEN, SLIDE_OPEN = -238.8, 0.05
+GRIPPER_DEG_OPEN, SLIDE_OPEN = -270.0, 0.033
 OPEN_DEG = -60.0  # the recordings open to -50..-65 deg around the tube
 M_PER_RAD = SLIDE_OPEN / np.deg2rad(-GRIPPER_DEG_OPEN)  # finger travel per motor radian
 TIP_Z = 0.005  # finger hull tips above the surface the tube stands on (pad face spans ~2..15 mm)

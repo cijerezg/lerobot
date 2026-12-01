@@ -23,6 +23,170 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _END_EPISODE = "end_episode"
+_REWARD_TERMS = ("progress", "time", "torque", "table", "drop")
+_TORQUE_THRESHOLD = np.array((1.5, 3.5, 2.5, 0.5, 0.5, 0.5), dtype=np.float64)
+_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw", "wrist_roll")
+_REWARD_PLACED = 2.0
+_WHITE, _GREY, _GREEN, _RED, _YELLOW, _CYAN = (
+    (255, 255, 255),
+    (170, 170, 170),
+    (80, 230, 80),
+    (255, 80, 80),
+    (255, 220, 80),
+    (80, 220, 255),
+)
+
+
+def _put_text(img: np.ndarray, text: str, y: int, color: tuple[int, int, int], scale: float = 0.50) -> None:
+    cv2.putText(img, text, (8, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.putText(img, text, (8, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
+
+
+def _resize_h(img: np.ndarray, h: int) -> np.ndarray:
+    return cv2.resize(img, (int(round(img.shape[1] * h / img.shape[0])), h), interpolation=cv2.INTER_AREA)
+
+
+def _decode_rgb(path: Path):
+    with av.open(str(path)) as container:
+        for frame in container.decode(video=0):
+            yield frame.to_ndarray(format="rgb24")
+
+
+def write_reward_video(
+    rows: list[dict],
+    top_path: Path,
+    wrist_path: Path,
+    out_path: Path,
+    fps: int,
+    title: str = "",
+    tile_h: int = 360,
+    curve_h: int = 120,
+) -> bool:
+    """Compose ``top | wrist`` with the live 5-term RL reward HUD, timeline strip, and scrolling curves."""
+    top_path, wrist_path, out_path = Path(top_path), Path(wrist_path), Path(out_path)
+    if not rows or not top_path.is_file() or not wrist_path.is_file():
+        return False
+    n_rows = len(rows)
+    sums = {k: np.cumsum([float(r[k]) for r in rows]) for k in (*_REWARD_TERMS, "reward")}
+    sums["cost"] = sums["time"] + sums["torque"] + sums["table"] + sums["drop"]
+    potentials = np.array([float(r["potential"]) for r in rows], dtype=np.float64)
+    peak_pot = np.maximum.accumulate(potentials)
+
+    writer: VideoWriter | None = None
+    timeline_base: np.ndarray | None = None
+    curves_base: np.ndarray | None = None
+    w = 0
+    text_h = 118
+    tl_h = 16
+
+    try:
+        for k, (top_rgb, wrist_rgb) in enumerate(zip(_decode_rgb(top_path), _decode_rgb(wrist_path))):
+            body_raw = np.concatenate([_resize_h(top_rgb, tile_h), _resize_h(wrist_rgb, tile_h)], axis=1)
+            if writer is None:
+                w = body_raw.shape[1] + body_raw.shape[1] % 2
+                total_h = text_h + tl_h + tile_h + curve_h
+                total_h += total_h % 2
+                timeline_base = np.zeros((tl_h, w, 3), dtype=np.uint8)
+                timeline_base[2:14, :] = (40, 40, 40)
+                for i, r in enumerate(rows):
+                    c = (
+                        (230, 200, 40)
+                        if r["drop"]
+                        else (220, 50, 50)
+                        if (r["torque"] or r["table"])
+                        else (60, 200, 60)
+                        if r["progress"] > 0.5 * _REWARD_PLACED
+                        else None
+                    )
+                    if c is not None:
+                        x0 = int(i / n_rows * (w - 1))
+                        x1 = max(int((i + 1) / n_rows * (w - 1)), x0 + 1)
+                        timeline_base[2:14, x0:x1] = c
+
+                curves_base = np.full((curve_h, w, 3), 20, dtype=np.uint8)
+                series = ((sums["reward"], _WHITE), (sums["progress"], _GREEN), (sums["cost"], _RED))
+                lo = min(float(s.min()) for s, _ in series)
+                hi = max(float(s.max()) for s, _ in series)
+                span = max(hi - lo, 1e-3)
+                lo, hi = lo - 0.06 * span, hi + 0.06 * span
+                y_of = lambda v: int(np.clip(round((curve_h - 1) * (1.0 - (v - lo) / (hi - lo))), 0, curve_h - 1))  # noqa: E731
+                curves_base[y_of(0.0), :] = (70, 70, 70)
+                xs = np.arange(n_rows) * (w - 1) / max(n_rows - 1, 1)
+                for s, color in series:
+                    pts = np.stack([xs, [y_of(float(v)) for v in s]], axis=1).astype(np.int32)
+                    cv2.polylines(curves_base, [pts], False, color, 2, cv2.LINE_AA)
+                _put_text(
+                    curves_base,
+                    f"{hi:+.2f}   white = RL return, green = progress (dPhi), red = costs",
+                    15,
+                    _GREY,
+                    0.42,
+                )
+                _put_text(curves_base, f"{lo:+.2f}", curve_h - 6, _GREY, 0.42)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                writer = VideoWriter(out_path, fps, w, total_h)
+
+            idx = min(k, n_rows - 1)
+            r = rows[idx]
+            objects = r.get("objects") or {}
+            placed = sum(bool(o["placed"]) for o in objects.values())
+            ratio_arr = np.abs(np.asarray(r["contact_torque"], dtype=np.float64)) / _TORQUE_THRESHOLD
+            worst_j = int(ratio_arr.argmax())
+            ratio, joint = float(ratio_arr[worst_j]), _JOINTS[worst_j]
+            lookback = max(fps, 1)
+            last_s = float(sums["reward"][idx] - (sums["reward"][idx - lookback] if idx >= lookback else 0.0))
+            cost_now = bool(r["torque"] or r["table"] or r["drop"])
+            subtask_str = f"   [{r['subtask']}]" if r.get("subtask") else ""
+            status_str = "   PLACED" if r.get("success") else ("   OFF DESK" if r.get("done") else "")
+            if objects:
+                obj_name, o = min(objects.items(), key=lambda kv: (bool(kv[1]["placed"]), float(kv[1]["d_tip_m"])))
+                obj_line = (
+                    f"{obj_name}: tip {o['d_tip_m'] * 100:.1f} cm   fingers {o['fingers']}/2   "
+                    f"lift {o['lift_m'] * 100:+.1f} cm   to place {o['d_goal_m'] * 100:.1f} cm   "
+                    f"placed {placed}/{len(objects)}"
+                )
+            else:
+                obj_line = "objects: -"
+
+            lines = [
+                ((title or out_path.stem) + subtask_str, _CYAN),
+                (
+                    f"t {r['t']:5.2f} s   return {sums['reward'][idx]:+.3f}   last 1s {last_s:+.3f}   "
+                    f"potential {r['potential']:.3f} (peak {peak_pot[idx]:.3f}){status_str}",
+                    _WHITE,
+                ),
+                (
+                    "   ".join(f"{name} {round(float(sums[name][idx]), 3) + 0.0:+.3f}" for name in _REWARD_TERMS),
+                    _RED if cost_now else _GREEN,
+                ),
+                (obj_line, _YELLOW),
+                (
+                    f"table {r['table_n']:.0f} N   contact torque {ratio:.1f}x thresh ({joint})   "
+                    f"touching: {', '.join(r['arm_touch']) or '-'}",
+                    _RED if cost_now else _GREY,
+                ),
+            ]
+            text_band = np.zeros((text_h, w, 3), dtype=np.uint8)
+            for j, (txt, col) in enumerate(lines):
+                _put_text(text_band, txt[:145], 20 + 22 * j, col, 0.50)
+
+            cx = int(round(idx / max(n_rows - 1, 1) * (w - 1)))
+            tl = timeline_base.copy()
+            tl[:, max(cx - 1, 0) : cx + 2] = (255, 255, 255)
+            cv_strip = curves_base.copy()
+            cv_strip[:, max(cx - 1, 0) : cx + 2] = (255, 255, 255)
+
+            body = np.zeros((tile_h, w, 3), dtype=np.uint8)
+            body[:, : body_raw.shape[1]] = body_raw
+            composed = np.concatenate([text_band, tl, body, cv_strip], axis=0)
+            if composed.shape[0] % 2:
+                composed = np.pad(composed, ((0, 1), (0, 0), (0, 0)))
+            writer.write(composed)
+    finally:
+        if writer is not None:
+            writer.close()
+            logger.info("[VIDEO] wrote %s (%d frames)", writer.path, writer.frames)
+    return writer is not None
 
 
 def colorize_depth(depth: np.ndarray) -> np.ndarray:
@@ -96,8 +260,8 @@ class EpisodeVideos:
         except queue.Full:
             self.dropped += 1
 
-    def end_episode(self) -> None:
-        self.queue.put(_END_EPISODE)
+    def end_episode(self, reward_rows: list[dict] | None = None, reward_title: str = "") -> None:
+        self.queue.put((_END_EPISODE, reward_rows, reward_title))
         if self.dropped:
             logger.warning("[VIDEO] episode %d: %d frames dropped (encoder behind)", self.episode, self.dropped)
         self.dropped = 0
@@ -112,8 +276,22 @@ class EpisodeVideos:
             if item is None:
                 self._close_writers()
                 return
-            if item == _END_EPISODE:
+            if item == _END_EPISODE or (isinstance(item, tuple) and item and item[0] == _END_EPISODE):
+                reward_rows, reward_title = (item[1], item[2]) if isinstance(item, tuple) else (None, "")
+                ep = self.episode
                 self._close_writers()
+                if reward_rows:
+                    try:
+                        write_reward_video(
+                            reward_rows,
+                            self.root / view_filename(ep, "top"),
+                            self.root / view_filename(ep, "wrist"),
+                            self.root / view_filename(ep, "reward"),
+                            self.fps,
+                            title=reward_title,
+                        )
+                    except Exception:
+                        logger.exception("[VIDEO] failed to write reward HUD video for episode %d", ep)
                 self.episode += 1
                 continue
             for view, frame in item.items():

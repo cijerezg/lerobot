@@ -30,14 +30,14 @@ const RULES={
   parse(key){const m=key.match(/^anchor\d+_ep(\d+)_fr(\d+)\.mp4$/);if(!m)return null;return {facets:{Episode:String(+m[1]),Frame:String(+m[2])}};}
  },
  sim:{
-  parse(key){const m=key.match(/^([^/]+)\/videos\/ep(\d+)_(top|wrist|wrist_depth)\.mp4$/);if(!m)return null;return {facets:{Scene:m[1],'Sim episode':m[2],Camera:m[3]}};},
-  order:{Camera:['top','wrist','wrist_depth']},
-  wall:{axis:'Camera',columns:3}
+  parse(key){const m=key.match(/^([^/]+)\/videos\/ep(\d+)_(reward|top|wrist|wrist_depth)\.mp4$/);if(!m)return null;return {facets:{Scene:m[1],'Sim episode':m[2],Camera:m[3]}};},
+  order:{Camera:['reward','top','wrist','wrist_depth']},
+  wall:{axis:'Camera',columns:2}
  },
  sim_nail:{
-  parse(key){const m=key.match(/^([^/]+)\/videos\/ep(\d+)_(top|wrist|wrist_depth)\.mp4$/);if(!m)return null;return {facets:{Scene:m[1],'Sim episode':m[2],Camera:m[3]}};},
-  order:{Camera:['top','wrist','wrist_depth']},
-  wall:{axis:'Camera',columns:3}
+  parse(key){const m=key.match(/^([^/]+)\/videos\/ep(\d+)_(reward|top|wrist|wrist_depth)\.mp4$/);if(!m)return null;return {facets:{Scene:m[1],'Sim episode':m[2],Camera:m[3]}};},
+  order:{Camera:['reward','top','wrist','wrist_depth']},
+  wall:{axis:'Camera',columns:2}
  },
  input_swap:{
   family:'Examples',
@@ -154,11 +154,15 @@ function sparkline(i,metric){
  return `<svg class="run-trace" viewBox="0 0 90 36" aria-label="${h(metric?.label||'')} through training"><path class="trace-floor" d="M2 33H88"/><path d="${d}"/>${sel?`<circle cx="${X(sel[0]).toFixed(1)}" cy="${Y(sel[1]).toFixed(1)}" r="2.6"/>`:''}</svg>`;
 }
 function renderRuns(){
- const host=document.getElementById('runs'),metric=L.metrics().find(m=>m.primary)||L.metrics()[0];
+ const host=document.getElementById('runs'),all=L.metrics(),cands=all.filter(m=>m.primary||m.trend),pool=cands.length?cands:all;
+ const hasAny=m=>m.cells.some(c=>finite(c?.value));
+ const metric=pool.find(m=>m.key===L.metric&&hasAny(m))||pool.find(m=>m.primary&&hasAny(m))||pool.find(hasAny)||pool[0];
  const common=L.data.runs.map(r=>r.steps.map(s=>s.step)).reduce((a,b)=>a.filter(s=>b.includes(s)));
  const probeAt=(i,s)=>L.data.runs[i].probes.some(p=>p.id===L.probeId&&p.panels[String(s)]!==undefined);
- host.innerHTML=`<div class="common-lane"><span>ALL RUNS AT</span><div>${common.map(s=>`<button data-all-step="${s}" class="${L.steps.every(x=>x===s)?'active':''}">${s.toLocaleString()}</button>`).join('')}</div><em>${metric?`trace: ${h(metric.label)}`:'no scalar metric for this probe'}</em></div>`+
+ const tracePicker=pool.length>1?`<label class="trace-picker">trace <select id="trace-metric">${pool.map(m=>`<option value="${h(m.key)}"${m.key===metric?.key?' selected':''}>${h(m.label)}</option>`).join('')}</select></label>`:`<em>${metric?`trace: ${h(metric.label)}`:'no scalar metric for this probe'}</em>`;
+ host.innerHTML=`<div class="common-lane"><span>ALL RUNS AT</span><div>${common.map(s=>`<button data-all-step="${s}" class="${L.steps.every(x=>x===s)?'active':''}">${s.toLocaleString()}</button>`).join('')}</div>${tracePicker}</div>`+
  `<div class="run-cards">${L.data.runs.map((r,i)=>`<div class="run-card" data-run="${i}"><div class="run-top"><span class="run-marker">${i+1}</span><div class="run-name"><small>RUN ${String(i+1).padStart(2,'0')}</small><strong>${h(r.run.label)}</strong></div>${sparkline(i,metric)}<div class="selected-step"><small>CHECKPOINT</small>${Number(L.step(i)).toLocaleString()}</div></div><div class="step-buttons">${r.steps.map(s=>`<button data-run-step="${i}:${s.step}" class="${String(s.step)===L.step(i)?'active':''}${probeAt(i,s.step)?'':' absent'}" title="${probeAt(i,s.step)?'':'Probe not recorded at this step'}">${s.step.toLocaleString()}</button>`).join('')}<button class="baseline${i===L.baseline?' active':''}" data-baseline="${i}">${i===L.baseline?'● Baseline':'Set baseline'}</button></div></div>`).join('')}</div>`;
+ const sel=host.querySelector('#trace-metric');if(sel)sel.onchange=e=>{L.metric=e.target.value;L.emit();};
  host.querySelectorAll('[data-all-step]').forEach(b=>b.onclick=()=>L.setSteps(L.data.runs.map(()=>Number(b.dataset.allStep))));
  host.querySelectorAll('[data-run-step]').forEach(b=>b.onclick=()=>{const [i,s]=b.dataset.runStep.split(':');L.setStep(Number(i),Number(s));});
  host.querySelectorAll('[data-baseline]').forEach(b=>b.onclick=()=>L.setBaseline(Number(b.dataset.baseline)));
@@ -230,13 +234,16 @@ const RADAR_AXES=[
  {probe:'objective',key:'collapse.val',label:'spread (collapse)',good:'high'},
  {probe:'objective',key:'depth_event_reference.close.val.captured',label:'close captured',good:'high'},
  {probe:'objective',key:'depth_event_reference.open.val.captured',label:'open captured',good:'high'},
+ {probe:'sim',key:'rl.mean.ret',label:'sim RL return',good:'high'},
+ {probe:'sim',key:'rl.mean.progress',label:'sim RL progress',good:'high'},
+ {probe:'sim',key:'reward.mean',label:'sim staged reward',good:'high'},
  {probe:'sim',key:'reward.easy',label:'sim reward (easy)',good:'high'},
  {probe:'sim',key:'reward.hard',label:'sim reward (hard)',good:'high'}
 ];
 const RADAR_WINDOWS=[1.25,1.5,2,4];
 const RADAR_MAX=8;
 const radarWindow=()=>RADAR_WINDOWS.includes(Number(hashParam('radar_r')))?Number(hashParam('radar_r')):2;
-const RADAR_DIFF_AXES=/captured$|^reward\./;
+const RADAR_DIFF_AXES=/captured$|^reward\.|^rl\./;
 // Within one run the polygons of different steps share the run's colour family. The dash is the
 // primary step cue (rank 0 solid, 1 dashed, 2 dotted, 3 dash-dot, ...), the marker shape the
 // secondary one, and the lightness steps toward white with the distance from the selected step,
@@ -460,10 +467,33 @@ function renderPairs(){
 }
 
 /* ---------- metrics ---------- */
+function declaredMetricGroups(){
+ const merged=new Map();
+ L.data.runs.forEach((_,i)=>{
+  const groups=L.probe(i)?.extra?.[L.step(i)]?.viewer?.metric_groups||[];
+  groups.forEach(g=>{
+   if(!g?.title||!Array.isArray(g.keys))return;
+   const row=merged.get(g.title)||{title:g.title,note:g.note||'',keys:[]};
+   if(!row.note&&g.note)row.note=g.note;
+   g.keys.forEach(k=>{if(!row.keys.includes(k))row.keys.push(k);});
+   merged.set(g.title,row);
+  });
+ });
+ return [...merged.values()];
+}
 function renderMetrics(){
- const host=document.getElementById('metrics'),all=L.metrics(),primary=all.filter(m=>m.primary),rows=L.allMetrics||!primary.length?all:primary;
- host.innerHTML=`<div class="metrics-heading"><h2>Metrics at the selected checkpoints <small>${rows.length} of ${all.length}</small></h2>${primary.length&&primary.length<all.length?`<button id="all-metrics" aria-pressed="${!!L.allMetrics}">${L.allMetrics?'Primary only':'All metrics'}</button>`:''}</div><div id="metric-table"></div>`;
- L.metricTable('#metric-table',rows);
+ const host=document.getElementById('metrics'),all=L.metrics(),byKey=new Map(all.map(m=>[m.key,m])),primary=all.filter(m=>m.primary);
+ const groups=declaredMetricGroups().map(g=>Object.assign({},g,{rows:g.keys.map(k=>byKey.get(k)).filter(Boolean)})).filter(g=>g.rows.length);
+ const groupedKeys=new Set(groups.flatMap(g=>g.rows.map(r=>r.key)));
+ const rest=all.filter(m=>!m.primary&&!groupedKeys.has(m.key));
+ const topRows=primary.length?primary:(groups.length?[]:all);
+ const toggleCount=groups.length?rest.length:(all.length-topRows.length);
+ host.innerHTML=`<div class="metrics-heading"><h2>Headline metrics at the selected checkpoints <small>${topRows.length} headline · ${all.length} total</small></h2>${toggleCount>0?`<button id="all-metrics" aria-pressed="${!!L.allMetrics}">${L.allMetrics?'Hide per-item metrics':'All metrics ('+all.length+')'}</button>`:''}</div><div id="metric-table"></div>`+
+  (groups.length?`<div class="metric-groups-compare">${groups.map((g,gi)=>`<details class="metric-group-card"${gi<2?' open':''}><summary><strong>${h(g.title)}</strong><span>${g.rows.length} metrics${g.note?' · '+h(g.note):''}</span></summary><div data-mg="${gi}"></div></details>`).join('')}</div>`:'')+
+  (L.allMetrics&&toggleCount>0?`<div class="metrics-heading metrics-subheading"><h2>${groups.length?'Per-layout & supporting metrics':'All metrics'} <small>${groups.length?rest.length:all.length}</small></h2></div><div id="metric-table-rest"></div>`:'');
+ if(topRows.length)L.metricTable('#metric-table',topRows);
+ groups.forEach((g,gi)=>L.metricTable(host.querySelector(`[data-mg="${gi}"]`),g.rows));
+ if(L.allMetrics&&toggleCount>0)L.metricTable('#metric-table-rest',groups.length?rest:all);
  const b=document.getElementById('all-metrics');if(b)b.onclick=()=>{L.allMetrics=!L.allMetrics;L.emit();};
 }
 

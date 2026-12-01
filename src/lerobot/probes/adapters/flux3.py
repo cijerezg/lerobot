@@ -31,6 +31,7 @@ from lerobot.datasets.diverse_actor_selection import CAMERA_ROLE_MAP
 from lerobot.policies.flux3 import make_flux3_pre_post_processors
 from lerobot.policies.flux3.f3 import VEC_DIM, packing
 from lerobot.policies.flux3.processor_flux3 import ObservationHistoryNormalizerProcessorStep
+from lerobot.policies.flux3.wrist_depth import wrist_depth_observation_key
 from lerobot.probes.base import AttentionCaptureResult, ProbablePolicy
 from lerobot.probes.utils import COMMAND_HISTORY_KEY, MOTOR_TORQUE_KEY, split_probe_complementary
 from lerobot.rl.flux3 import windows
@@ -119,6 +120,10 @@ class Flux3Adapter(ProbablePolicy):
             video = torch.cat([obs[f"history.{camera}"], obs[camera][:, None]], dim=1).float()
             resized = F_vision.resize(video.flatten(0, 1), list(cfg.image_storage_size))
             inputs[camera] = resized.unflatten(0, video.shape[:2])
+        if getattr(cfg, "use_wrist_depth", False):
+            depth_key = wrist_depth_observation_key(cfg)
+            if depth_key in obs:
+                inputs[depth_key] = obs[depth_key].float()
         return inputs
 
     def _noise_shapes(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -302,6 +307,9 @@ class Flux3Adapter(ProbablePolicy):
             action_timesteps=action_t,
             conditioning_noise_max=cfg.conditioning_noise_max if dropout else 0.0,
         )
+        if getattr(cfg, "use_wrist_depth", False):
+            depth_1 = self._policy._depth_conditioning(batch, [0], self._device, apply_dropout=dropout)
+            kwargs.update({key: val.expand(k, *val.shape[1:]).contiguous() for key, val in depth_1.items()})
         pred = self._policy.dit(**self._policy._cast_inputs(kwargs))
 
         sq_err = (pred[ak].float() - targets[ak].float()).square()  # [K, chunk_size, action_dim]
@@ -348,6 +356,9 @@ class Flux3Adapter(ProbablePolicy):
         for stream, length in lengths.items():
             layout[stream] = (start, start + length)
             start += length
+        if "x_depth_cond" in kwargs:
+            n_d = kwargs["x_depth_cond"].shape[1]
+            layout["depth_cond"] = (start, start + n_d)
         return layout
 
     def _run_pass(self, batch: dict, step: int, noise: Tensor, attach) -> None:
@@ -544,7 +555,17 @@ class Flux3Adapter(ProbablePolicy):
                 name = f"img_{camera.rsplit('.', 1)[-1]}_{age}"
                 patch_indices[name] = (spans["video_cond"][0] + self._camera_patches(s, c)).tolist()
                 image_tensors[name] = images[camera][s][None] * 2 - 1
-        names = {"video": "future_video", "video_cond": "snapshots", f"{modality}_cond": "state"}
+        if "depth_cond" in spans:
+            depth_indices = list(range(*spans["depth_cond"]))
+            columns["depth_+0s"] = depth_indices
+            patch_indices["depth_+0s"] = depth_indices
+            image_tensors["depth_+0s"] = images[cfg.wrist_depth_camera][-1][None] * 2 - 1
+        names = {
+            "video": "future_video",
+            "video_cond": "snapshots",
+            f"{modality}_cond": "state",
+            "depth_cond": "depth",
+        }
         return AttentionCaptureResult(
             cross_attn_by_layer=attention,
             self_attn_by_layer={layer: value[..., first:last] for layer, value in attention.items()},

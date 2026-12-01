@@ -158,6 +158,7 @@ class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
     num_warmup_steps: int = 2000  # trunk warmup, after the frozen phase
     freeze_steps: int = 1000
     warmup_steps_heads: int = 1000
+    post_freeze_heads_scale: float | None = None
     decay_steps: int = 0
     cooldown_steps: int = 0
 
@@ -170,20 +171,30 @@ class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
         total_steps: int = 0,
         *,
         heads: bool = False,
+        post_freeze_scale: float | None = None,
+        post_freeze_warmup: int = 0,
     ) -> Callable[[int], float]:
         """Factor for the zero-based training-loop microstep ``step``.
 
         Trunk (``heads=False``): zero through microstep ``frozen`` inclusive, then ``(step - frozen) / warmup``
         (the first non-zero factor is ``1 / warmup``), then one. Heads (``heads=True``): ``(step + 1) /
-        (warmup + 1)`` for the first ``warmup`` microsteps (never zero), then one. ``decay_steps`` decays
+        (warmup + 1)`` for the first ``warmup`` microsteps (never zero), then one; when
+        ``post_freeze_scale`` is set and ``step > frozen > 0``, dips and soft-warms over
+        ``post_freeze_warmup`` steps to ``post_freeze_scale`` alongside the trunk. ``decay_steps`` decays
         linearly from the end of the frozen phase; ``cooldown`` decays linearly to zero over the last
         ``cooldown`` of ``total_steps`` microsteps. Zero-length phases are skipped.
         """
 
         def f(step: int) -> float:
             if heads:
-                s = step
-                warm = min(1.0, (s + 1) / (warmup + 1)) if warmup > 0 else 1.0
+                if post_freeze_scale is not None and frozen > 0 and step > frozen:
+                    s = step - frozen
+                    warm = post_freeze_scale * (
+                        min(1.0, s / post_freeze_warmup) if post_freeze_warmup > 0 else 1.0
+                    )
+                else:
+                    s = step
+                    warm = min(1.0, (s + 1) / (warmup + 1)) if warmup > 0 else 1.0
             else:
                 if (frozen > 0 or warmup > 0) and step <= frozen:
                     return 0.0
@@ -208,9 +219,12 @@ class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
         heads = self.lr_lambda(
             self.warmup_steps_heads,
             self.decay_steps,
+            frozen=self.freeze_steps,
             cooldown=self.cooldown_steps,
             total_steps=num_training_steps,
             heads=True,
+            post_freeze_scale=self.post_freeze_heads_scale,
+            post_freeze_warmup=self.num_warmup_steps,
         )
         n_groups = len(optimizer.param_groups)
         lambdas = [trunk] + [heads] * (n_groups - 1) if n_groups > 1 else trunk

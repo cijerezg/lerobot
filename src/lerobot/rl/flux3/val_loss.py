@@ -27,9 +27,11 @@ import torchvision.transforms.functional as F_vision
 
 from lerobot.datasets.video_utils import decode_video_frames
 from lerobot.policies.flux3.f3 import VEC_DIM, packing
+from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_GRID
 from lerobot.probes.objective import flow_timestep_grid
 from lerobot.rl.flux3 import windows
 from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS, render_caption
+from lerobot.rl.flux3.wrist_depth_data import load_or_build_root_depth_cache
 from lerobot.rl.offline_dataset_utils import (
     _idx_to_subtask_name,
     _subtask_indices_from_windows,
@@ -183,6 +185,10 @@ class ValLoss:
         episodes_col = sched["episode_index"].to_numpy(dtype=np.int64)
         video_backend = getattr(getattr(cfg, "dataset", None), "video_backend", None)
         has_videos = bool(getattr(getattr(val_dataset, "meta", None), "video_keys", None))
+        val_depth_grids: torch.Tensor | None = None
+        if getattr(policy_cfg, "use_wrist_depth", False):
+            depth_table, frame_to_row = load_or_build_root_depth_cache(root, policy_cfg, device=self._device)
+            val_depth_grids = depth_table[torch.from_numpy(frame_to_row[sample_indices]).long()]
 
         was_training = policy.training
         policy.eval()
@@ -219,6 +225,8 @@ class ValLoss:
                         ACTION: torch.as_tensor(command_windows[idxs]),
                         **cam_videos,
                     }
+                    if val_depth_grids is not None:
+                        raw_batch[WRIST_DEPTH_GRID] = val_depth_grids[start:end]
                     batch = preprocessor(raw_batch)
                     cams = policy._cameras(batch)
                     state, past_actions = policy._conditioning_inputs(batch)
@@ -271,6 +279,14 @@ class ValLoss:
                             action_timesteps=batch_action_t[group_idxs].cpu(),
                             conditioning_noise_max=0.0,
                         )
+                        if getattr(policy_cfg, "use_wrist_depth", False):
+                            depth_packed = {
+                                k: v.detach().cpu()
+                                for k, v in policy._depth_conditioning(
+                                    batch, group_idxs, self._device, apply_dropout=False
+                                ).items()
+                            }
+                            kwargs_cpu.update(depth_packed)
                         group_caps = [selected_captions[i] for i in group_idxs]
                         self._batches.append((kwargs_cpu, targets_cpu, group_caps, len(group_idxs)))
         finally:

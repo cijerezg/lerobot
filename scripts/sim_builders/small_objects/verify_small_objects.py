@@ -27,6 +27,7 @@ import verify_tube_peg as VT  # noqa: E402
 V1 = VT.V1
 CAP_N = 10.0
 CLOSE_DEG = 0.0
+OPEN_DEG = -85.0  # clears the 16 mm die under the 66 mm (-270 deg) gripper calibration; matches recorded die approaches (-80 deg)
 CARRY_Z = 0.060
 VIA_M = 0.07  # a place higher than CARRY_Z (the cup) is reached through a point this far before it, already at its height
 # per object: tip height at the grasp (the pads' lower edge is 0.4 mm above the tip point, so the thin objects are taken with the
@@ -179,10 +180,10 @@ def run(folder, moves, cap=CAP_N, miss_mm=0.0, grasp_miss_mm=0.0, frames=None, p
         close0, close1 = plan
         pinch.last = None
         bias[:] = 0.0
-        reach(xy0, CARRY_Z, close0, VT.OPEN_DEG, 2.0, f"over {mv['body']}")
-        fix(xy0, CARRY_Z, close0, VT.OPEN_DEG)
+        reach(xy0, CARRY_Z, close0, OPEN_DEG, 2.0, f"over {mv['body']}")
+        fix(xy0, CARRY_Z, close0, OPEN_DEG)
         grasp_z = kind["grasp_z"] + grasp_z_mm * 1e-3
-        reach(xy0, grasp_z, close0, VT.OPEN_DEG, 1.0)
+        reach(xy0, grasp_z, close0, OPEN_DEG, 1.0)
         reach(xy0, grasp_z, close0, CLOSE_DEG, 0.7)
         k0 = len(force)
         reach(xy0, grasp_z, close0, CLOSE_DEG, 0.5, f"closed on {mv['body']}")
@@ -194,7 +195,7 @@ def run(folder, moves, cap=CAP_N, miss_mm=0.0, grasp_miss_mm=0.0, frames=None, p
         if let_go:
             half = (xy0 + via_xy) / 2
             reach(half, kind["carry_z"], close1, grip, 1.0)
-            grip = VT.OPEN_DEG
+            grip = OPEN_DEG
             reach(half, kind["carry_z"], close1, grip, 0.4)
         reach(via_xy, kind["carry_z"], close1, grip, 1.0 if let_go else 2.0)
         reach(goal_xy, kind["carry_z"], close1, grip, 1.5)
@@ -206,9 +207,9 @@ def run(folder, moves, cap=CAP_N, miss_mm=0.0, grasp_miss_mm=0.0, frames=None, p
         for z in np.linspace(kind["carry_z"], release_z, 5)[1:]:
             reach(tip_xy, z, close1, grip, 0.4)
         reach(tip_xy, release_z, close1, grip, 0.3, f"{mv['body']} lowered")
-        reach(tip_xy, release_z, close1, VT.OPEN_DEG, 0.7)
-        reach(tip_xy, kind["carry_z"], close1, VT.OPEN_DEG, 1.0)
-        reach(tip_xy, kind["carry_z"], close1, VT.OPEN_DEG, 1.0, f"{mv['body']} released")
+        reach(tip_xy, release_z, close1, OPEN_DEG, 0.7)
+        reach(tip_xy, kind["carry_z"], close1, OPEN_DEG, 1.0)
+        reach(tip_xy, kind["carry_z"], close1, OPEN_DEG, 1.0, f"{mv['body']} released")
         rel = d.xmat[place].reshape(3, 3).T @ (d.xpos[body] - d.xpos[place])
         rows.append(dict(body=mv["body"], place=mv["place"], cap=cap, miss_mm=miss_mm, grasp_miss_mm=grasp_miss_mm, lift_mm=round(lift * 1e3, 1), hold_deg=round(hold_deg, 1), hold_force_N=round(hold_force, 1),
                          in_grasp_mm=(off * 1e3).round(1).tolist(), rel_mm=(rel * 1e3).round(1).tolist(), goal_mm=[round(v * 1e3, 1) for v in mv["at"]],

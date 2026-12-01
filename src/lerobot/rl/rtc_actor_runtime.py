@@ -212,8 +212,12 @@ def _return_to_rest(online_env, teleop_device, fps: float, leader_torqued: bool,
 
 
 def _reads_depth(cfg) -> bool:
-    """The policy reads raw depth at inference: point-map tokens, or the tip adapter's wrist depth points."""
-    return getattr(cfg.policy, "pointmap_config", None) is not None or getattr(cfg.policy, "tip_target", False)
+    """The policy reads raw depth at inference: point-map tokens, tip adapter, or FLUX 3 wrist depth."""
+    return (
+        getattr(cfg.policy, "pointmap_config", None) is not None
+        or getattr(cfg.policy, "tip_target", False)
+        or bool(getattr(cfg.policy, "use_wrist_depth", False))
+    )
 
 
 def _obs_with_depth(policy_obs: dict, env_obs: dict, cfg) -> dict:
@@ -1095,10 +1099,13 @@ def rtc_env_worker(
     rerun_queue=None,
     recorder: OnlineEpisodeRecorder | None = None,
     auto_subtasks=None,
+    step_reward=None,
     videos: EpisodeVideos | None = None,
 ) -> None:
     """Environment interaction worker copied from the tested PI05 RTC path."""
     _ = postprocessor  # queued actions are already postprocessed in rtc_inference_worker
+    if step_reward is None:
+        step_reward = getattr(getattr(online_env, "robot", None), "step_reward", None)
     leader_torqued = False  # our own enable/release bookkeeping; the leader unloads itself on faults
     try:
         logger.info("[RTC_ENV] Thread started.")
@@ -1504,6 +1511,9 @@ def rtc_env_worker(
             transition = new_transition
             interaction_step += 1
             shared_state.current_step = interaction_step
+            if step_reward is not None and not frozen:
+                rl_row = step_reward.step()
+                rl_row["subtask"] = subtask_name_now or ""
             if auto_subtasks is not None:  # sim: the body poses walk the subtask script (robots/rebot_b601_sim/tasks.py scorer)
                 want = auto_subtasks.poll()
                 if want != shared_state.subtask_cursor:
@@ -1519,10 +1529,19 @@ def rtc_env_worker(
                     interaction_step, sum_reward_episode, done, truncated, info_success, info_terminate,
                 )
                 shared_state.set_episode_active(False)
+                rl_rows_snapshot = list(step_reward.rows) if step_reward is not None else None
+                rl_summary = step_reward.episode_summary() if step_reward is not None else None
                 if auto_subtasks is not None:
                     # Snapshot before the park: the sim's park resets the scene and with it the scorer.
-                    episode_record = dict(episode=shared_state.episode_counter, success=bool(info_success), reward=auto_subtasks.reward, stage=auto_subtasks.stage_name, events=list(auto_subtasks.events),
-                                          **(auto_subtasks.episode_extra() if hasattr(auto_subtasks, "episode_extra") else {}))  # twin_tasks: reward_dense, timeline, drop
+                    episode_record = dict(
+                        episode=shared_state.episode_counter,
+                        success=bool(info_success),
+                        reward=auto_subtasks.reward,
+                        stage=auto_subtasks.stage_name,
+                        events=list(auto_subtasks.events),
+                        **(auto_subtasks.episode_extra() if hasattr(auto_subtasks, "episode_extra") else {}),
+                        **({"rl": rl_summary} if rl_summary else {}),
+                    )
                 record_park = None
                 if info_success and (recorder is not None or videos is not None):
                     # Key 1 ends the episode at the rest pose: the park's frames ride along, each one
@@ -1545,7 +1564,23 @@ def rtc_env_worker(
                 if recorder is not None:
                     recorder.save_episode()
                 if videos is not None:
-                    videos.end_episode()
+                    scene_label = getattr(getattr(cfg.env, "robot", None), "scene", None) or getattr(cfg, "job_name", "sim")
+                    ep_num = shared_state.episode_counter
+                    reward_title = (
+                        f"{scene_label} ep{ep_num}: return {rl_summary['ret']:+.3f} "
+                        f"(prog {rl_summary['progress']:+.3f}, cost {rl_summary['cost']:+.3f})"
+                        if rl_summary
+                        else f"{scene_label} ep{ep_num}"
+                    )
+                    videos.end_episode(reward_rows=rl_rows_snapshot, reward_title=reward_title)
+                if rl_rows_snapshot:
+                    rl_path = Path(cfg.output_dir) / f"rl_rewards_ep{shared_state.episode_counter}.json"
+                    rl_path.write_text(
+                        json.dumps(
+                            rl_rows_snapshot,
+                            default=lambda o: o.item() if isinstance(o, np.generic) else o.tolist(),
+                        )
+                    )
                 if auto_subtasks is not None:
                     events_path = Path(cfg.output_dir) / "subtask_events.json"
                     past = json.loads(events_path.read_text()) if events_path.exists() else []
@@ -2051,6 +2086,7 @@ def act_with_policy_rtc_inference(
                 "rerun_queue": rerun_queue,
                 "recorder": recorder,
                 "auto_subtasks": auto_subtasks,
+                "step_reward": getattr(online_env.robot, "step_reward", None),
                 "videos": videos,
             },
             daemon=True,

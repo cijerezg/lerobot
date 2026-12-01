@@ -328,16 +328,61 @@ def test_tube_start_levels_registered():
     assert tasks.eval_layouts(tasks.TUBE_LAYOUTS) == [f"tube_peg_{n}_p1" for n in ("left", "right", "two", "three", "left_half", "left_near", "right_half", "right_near")]
 
 
-def test_small_layouts_registered():
-    assert not set(tasks.SMALL_LAYOUTS) & set(LAYOUTS) and len(tasks.eval_layouts(tasks.SMALL_LAYOUTS)) == 48
+def test_small_layouts_registered(tmp_path):
+    assert not set(tasks.SMALL_LAYOUTS) & set(LAYOUTS)
+    assert len(tasks.eval_layouts(tasks.SMALL_LAYOUTS)) == 36
+    assert len(tasks.eval_layouts(tasks.SMALL_ALL_LAYOUTS)) == 48
+    assert not any(n.endswith(("_two", "_three", "_two_near", "_two_turned", "_three_near", "_three_turned")) for n in tasks.SMALL_LAYOUTS)
     assert tasks.eval_layouts(tasks.SMALL_LAYOUTS)[:3] == ["die_cup_left_p1", "die_cup_left_near_p1", "die_cup_left_turned_p1"]
-    turned = task_for("nut_peg_across_turned_p1")
-    assert turned.tier == "small_turned" and task_for("nut_peg_across_near_p1").tier == "small_near" and turned.overrides() == task_for("nut_peg_across_p1").overrides()
+    nut_park = task_for("nut_peg_across_p1")
+    nut_near = task_for("nut_peg_across_near_p1")
+    nut_turned = task_for("nut_peg_across_turned_p1")
+    assert nut_park.tier == "small" and nut_park.time_s == 35.0
+    assert nut_near.tier == "small_near" and nut_turned.tier == "small_turned"
+    assert nut_near.time_s == 20.0 and nut_turned.overrides() == nut_near.overrides()
+    die_park = task_for("die_cup_left_p1")
+    die_near = task_for("die_cup_left_near_p1")
+    assert die_park.time_s == 25.0 and die_near.time_s == 15.0
     three = task_for("plug_box_three_p1")
-    assert three.tier == "small" and three.time_s == 90.0 and len(three.eval_subtasks) == 13
+    assert three.tier == "small" and three.time_s == 75.0 and len(three.eval_subtasks) == 13
+    assert task_for("plug_box_three_near_p1").time_s == 65.0
     assert three.eval_subtasks[2] == "move yellow plug with the other yellow plugs" and three.stages[-1] == ("plug_blue_inside", 1.0, 12)
     assert task_for("nut_peg_two_p1").stages[-1] == ("inserted_2", 1.0, 8)
-    flags = task_for("die_cup_left_p1").overrides()
+    flags = die_park.overrides()
     assert "--policy.task=tidy up the table" in flags and "--env.robot.gripper_force_cap=10.0" in flags
+    assert "--env.processor.reset.control_time_s=25.0" in flags
+    assert "--env.processor.reset.control_time_s=15.0" in die_near.overrides()
     assert '--policy.eval_subtasks=["approach die", "grasp die", "move die to cup", "release die", "return home"]' in flags
+    sim_cfg = tmp_path / "sim.yaml"
+    sim_cfg.write_text("env:\n  robot:\n    scene: die_cup_left_p1\n")
+    assert tasks.config_layouts(str(sim_cfg)) == tasks.eval_layouts(tasks.SMALL_LAYOUTS)
+    sim_cfg.write_text("env:\n  robot:\n    scene: twin_l1_bit_single_p1\n")
+    assert tasks.config_layouts(str(sim_cfg)) == tasks.eval_layouts(tasks.LAYOUTS)
+
+
+def test_gripper_stroke_and_wrist_camera_calibration():
+    from lerobot.probes import action_trace_sim
+    from lerobot.robots.rebot_b601_sim.rebot_b601_sim import (
+        GRIPPER_DEG_OPEN,
+        GRIPPER_SLIDE_OPEN,
+        from_qpos,
+        scene_path,
+        to_qpos,
+        twin_spec,
+    )
+
+    assert GRIPPER_DEG_OPEN == -270.0 and GRIPPER_SLIDE_OPEN == 0.033
+    assert action_trace_sim.GRIPPER_DEG_OPEN == GRIPPER_DEG_OPEN
+    assert action_trace_sim.GRIPPER_SLIDE_OPEN == GRIPPER_SLIDE_OPEN
+
+    sample = np.array([10.0, -45.0, -90.0, 30.0, -15.0, 20.0, -270.0])
+    q = to_qpos(sample)
+    assert np.allclose(q[6:], [0.033, 0.033])
+    assert np.allclose(from_qpos(q), sample)
+
+    model = twin_spec(scene_path("die_cup_left_p1")).compile()
+    cid = model.camera("wrist").id
+    assert np.allclose(model.cam_pos[cid], [-0.07219, 0.01598, 0.05494], atol=1e-4)
+    assert model.cam_fovy[cid] == pytest.approx(62.778, abs=1e-2)
+
 

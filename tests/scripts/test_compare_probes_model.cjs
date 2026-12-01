@@ -101,3 +101,21 @@ test('simulation shortcut opens playable aligned evidence and archive is opt-in'
   assert.equal(model.probeId, 'sim');
   assert.equal(model.panelKey, 'ep0/videos/ep0_top.mp4');
 });
+
+test('primary metrics preserve probe declaration order', () => {
+  const { model } = viewer('', true);
+  model.data.runs.forEach(r => {
+    const sim = r.probes.find(p => p.id === 'sim');
+    sim.metrics = [
+      { key: 'rl.mean.ret', label: 'RL return', primary: true, values: { 400: -0.5, 800: 0.2 } },
+      { key: 'rl.mean.min_d_tip_cm', label: 'Closest fingertip distance', primary: true, values: { 400: 12.0, 800: 3.5 } },
+      { key: 'z_support', label: 'Z support', primary: false, values: { 400: 1, 800: 2 } },
+      { key: 'a_support', label: 'A support', primary: false, values: { 400: 3, 800: 4 } },
+    ];
+  });
+  model.setProbe('sim');
+  assert.deepEqual(
+    values(model.metrics('sim').map(m => m.key)),
+    ['rl.mean.ret', 'rl.mean.min_d_tip_cm', 'a_support', 'z_support']
+  );
+});

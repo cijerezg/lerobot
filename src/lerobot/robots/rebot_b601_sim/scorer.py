@@ -26,7 +26,7 @@ class TaskScorer:
     STAGES: list[tuple[str, float, int]] = []  # (predicate name, cumulative reward, subtask cursor it justifies)
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, gripper_deg) -> None:
-        """``gripper_deg()`` returns the present gripper reading in dataset units (0 closed, -238.8 open)."""
+        """``gripper_deg()`` returns the present gripper reading in dataset units (0 closed, -270.0 open)."""
         self.model, self.data, self.gripper_deg = model, data, gripper_deg
         self.tips = [model.body("gripper_left").id, model.body("gripper_right").id]
         self.gripper = {model.body(n).id for n in GRIPPER_BODIES}

@@ -64,10 +64,10 @@ FLOOR_GEOM = "floor"
 ARM_BODY_RE = r'(<body name="(?:link[1-6]|gripper_(?:end|left|right))")'
 GRIPPER_IDX = 6
 
-# Dataset gripper units are degrees in [-238.8, 0] with 0 = closed; the MJCF drives two
-# coupled slide joints in [0, 0.05] m, 0 = closed (same mapping as mouse_teleop_sim.py).
-GRIPPER_DEG_OPEN = -238.8
-GRIPPER_SLIDE_OPEN = 0.05
+# Dataset gripper units are follower degrees in [-270.0, 0] with 0 = closed; mapped onto the two
+# coupled slide joints in [0, 0.033] m, 0 = closed (matching rebot_b601_sim).
+GRIPPER_DEG_OPEN = -270.0
+GRIPPER_SLIDE_OPEN = 0.033
 
 # The MJCF ranges are the RobStride arm's. The DM arm is driven past them in the data
 # (elbow to -196 deg against the model's -180), so joint and actuator ranges are widened

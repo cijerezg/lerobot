@@ -13,9 +13,11 @@ import torchvision.transforms.functional as F_vision
 from torch import nn
 
 from lerobot.policies.flux3 import Flux3Policy, make_flux3_pre_post_processors
+from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_GRID, wrist_depth_observation_key
 from lerobot.rl.flux3 import windows
 from lerobot.rl.flux3.inference import COMMAND_HISTORY, Flux3RuntimePolicy, chunk_postprocessor, state_window
 from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS, render_caption
+from lerobot.rl.flux3.wrist_depth_data import load_or_build_root_depth_cache
 from lerobot.rl.offline_dataset_utils import (
     _idx_to_subtask_name,
     _install_buffer_column,
@@ -31,9 +33,15 @@ STATE_WINDOW = "flux3_state_window"  # [n_obs_steps, 21]
 COMMAND_WINDOW = "flux3_command_window"  # [n_obs_steps + chunk_size, 7], absolute commands
 MISTAKE = "flux3_mistake"
 SPEED = "flux3_speed"
+WRIST_DEPTH_ROW = "flux3_wrist_depth_row"  # int32 row into Flux3Trainer._depth_grid_table
 
 
 class Flux3Trainer(Trainer):
+    def __init__(self) -> None:
+        super().__init__()
+        self._depth_chunks: list[torch.Tensor] = []
+        self._depth_grid_table: torch.Tensor | None = None
+        self._depth_row_offset: int = 0
     def make_policy(self, cfg) -> nn.Module:
         if cfg.policy.pretrained_path:
             saved = json.loads((Path(cfg.policy.pretrained_path) / "config.json").read_text())
@@ -88,6 +96,13 @@ class Flux3Trainer(Trainer):
         _install_buffer_column(buffer, COMMAND_WINDOW, torch.as_tensor(command_window), fill_value=0)
         _install_buffer_column(buffer, MISTAKE, torch.as_tensor(windows.mistakes(root, n)), fill_value=False)
         _install_buffer_column(buffer, SPEED, torch.as_tensor(speed))
+        if getattr(policy_cfg, "use_wrist_depth", False):
+            grids, frame_to_row = load_or_build_root_depth_cache(root, policy_cfg, device=policy_cfg.device)
+            global_rows = torch.from_numpy(frame_to_row.astype(np.int32)) + int(self._depth_row_offset)
+            self._depth_row_offset += int(len(grids))
+            self._depth_chunks.append(grids)
+            self._depth_grid_table = torch.cat(self._depth_chunks, dim=0)
+            _install_buffer_column(buffer, WRIST_DEPTH_ROW, global_rows, fill_value=-1)
         buffer.use_drq = False
         # the future frames the video target keeps: +1, +1 + stride, ...
         future = [1 + k for k in range(0, policy_cfg.chunk_size, policy_cfg.future_video_stride)]
@@ -121,6 +136,11 @@ class Flux3Trainer(Trainer):
                 dim=1,
             )
             batch[camera] = video.float() / 255
+        if getattr(cfg.policy, "use_wrist_depth", False):
+            if self._depth_grid_table is None:
+                raise RuntimeError("use_wrist_depth=True but Flux3Trainer._depth_grid_table was not prepared")
+            rows = info[WRIST_DEPTH_ROW].long().cpu()
+            batch[WRIST_DEPTH_GRID] = self._depth_grid_table[rows].to(info[WRIST_DEPTH_ROW].device)
         batch = preprocessor(batch)
         # a window that reaches past the end of its episode is left out of the loss
         batch["action_is_pad"] = ~info["future_visual_valid"]
@@ -233,6 +253,14 @@ class Flux3Trainer(Trainer):
             video = torch.cat([observation[f"history.{camera}"], observation[camera][:, None]], dim=1)
             # the buffer's resize (ReplayBuffer._prepare_image_for_storage)
             batch[camera] = F_vision.resize(video[0].float(), list(policy_cfg.image_storage_size))[None]
+        if getattr(policy_cfg, "use_wrist_depth", False):
+            depth_key = wrist_depth_observation_key(policy_cfg)
+            if depth_key not in observation:
+                raise KeyError(f"use_wrist_depth=True requires {depth_key!r} in runtime observation")
+            raw_d = torch.as_tensor(observation[depth_key], dtype=torch.float32)
+            if raw_d.ndim == 2:
+                raw_d = raw_d.unsqueeze(0)
+            batch[depth_key] = raw_d
         return context["preprocessor"](batch)
 
     def critic_value_for_logging(self, policy, transition, device, cfg) -> float | None:

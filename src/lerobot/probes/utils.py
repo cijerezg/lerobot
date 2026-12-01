@@ -735,6 +735,16 @@ def probe_frame_inputs(
         obs[f"probe_complementary.{VELOCITY_KEY}"] = state_window[None, :, n_joints : 2 * n_joints]
         obs[f"probe_complementary.{MOTOR_TORQUE_KEY}"] = state_window[None, :, 2 * n_joints :]
         obs[f"probe_complementary.{COMMAND_HISTORY_KEY}"] = commands[None]
+        if with_depth and getattr(cfg.policy, "use_wrist_depth", False) and depth_present:
+            from lerobot.policies.flux3.wrist_depth import wrist_depth_observation_key
+            from lerobot.rl.flux3.wrist_depth_data import load_causal_wrist_depth_png, wrist_depth_role
+
+            depth = load_causal_wrist_depth_png(
+                dataset.root, episode_idx, frame_idx, depth_role=wrist_depth_role(cfg.policy)
+            )
+            obs[wrist_depth_observation_key(cfg.policy)] = torch.from_numpy(
+                depth.astype(np.float32)
+            ).reshape(1, 1, *depth.shape)
 
     result = {
         "obs": obs,

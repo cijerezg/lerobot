@@ -27,6 +27,7 @@ from lerobot.utils.decorators import check_if_already_connected, check_if_not_co
 from ..rebot_b601_follower.config_rebot_b601_follower import park_ramp
 from ..robot import Robot
 from .config_rebot_b601_sim import RebotB601SimRobotConfig
+from .rewards import StepReward
 from .scorer import TaskScorer
 from .tasks import task_for
 
@@ -46,10 +47,10 @@ def scene_path(scene: str) -> Path:
 ARM_DOF = 6
 GRIPPER_IDX = 6
 NQ_ROBOT = 8
-# Dataset gripper units: degrees in [-238.8, 0], 0 = closed; the MJCF drives two coupled slides in
-# [0, 0.05] m, 0 = closed (probes/action_trace_sim.py).
-GRIPPER_DEG_OPEN = -238.8
-GRIPPER_SLIDE_OPEN = 0.05
+# Dataset gripper units: follower degrees in [-270.0, 0], 0 = closed; mapped onto the two coupled
+# finger slides in [0, 0.033] m (66 mm max opening, calibrated to real wrist silhouettes and object widths).
+GRIPPER_DEG_OPEN = -270.0
+GRIPPER_SLIDE_OPEN = 0.033
 # Finger travel per motor radian: the two finger forces (N) times this, halved, are the motor torque (N*m).
 GRIPPER_M_PER_RAD = GRIPPER_SLIDE_OPEN / math.radians(-GRIPPER_DEG_OPEN)
 ARM_BODIES = ("link1", "link2", "link3", "link4", "link5", "link6", "gripper_end", "gripper_left", "gripper_right")
@@ -124,6 +125,7 @@ class RebotB601Sim(Robot):
         self._frames: dict[str, np.ndarray] = {}
         self.episodes_done = 0
         self.subtask_scorer: TaskScorer | None = None
+        self.step_reward: StepReward | None = None
         self._start_deg: np.ndarray | None = None
         self._start_vel: np.ndarray | None = None
         self._backgrounds: dict[str, np.ndarray] = {}
@@ -184,6 +186,9 @@ class RebotB601Sim(Robot):
         always = {self.model.body(n).id for c in self.config.cameras.values() for n in (c.render_always or [])}
         self._lazy_bodies = [b for b in free if b not in always] if always else []
         self.subtask_scorer = task_for(self.config.scene).scorer(self.model, self.data, lambda: float(self._present_deg()[GRIPPER_IDX])) if self.config.auto_subtasks else None
+        if self.config.auto_subtasks:
+            sr = StepReward(self.model, self.data, self.config.fps)
+            self.step_reward = sr if sr.objects else None
         self._reset_scene()
         logger.info(f"{self} loaded {scene} (timestep {self.model.opt.timestep * 1e3:.2f} ms).")
 
@@ -227,6 +232,8 @@ class RebotB601Sim(Robot):
         self._start_xpos = self.data.xpos.copy(); self._start_xquat = self.data.xquat.copy()
         if self.subtask_scorer is not None:
             self.subtask_scorer.reset()
+        if self.step_reward is not None:
+            self.step_reward.reset()
 
     def _qpos_robot(self) -> np.ndarray:
         return self.data.qpos[self._q0 : self._q0 + NQ_ROBOT]

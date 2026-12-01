@@ -25,9 +25,11 @@ from einops import rearrange
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.policies.flux3 import Flux3Policy, make_flux3_pre_post_processors
 from lerobot.policies.flux3.f3 import packing, sampling
+from lerobot.policies.flux3.wrist_depth import wrist_depth_observation_key
 from lerobot.rl.flux3 import windows
 from lerobot.rl.flux3.inference import COMMAND_HISTORY
 from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS, render_caption
+from lerobot.rl.flux3.wrist_depth_data import load_causal_wrist_depth_png, wrist_depth_role
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 ap = argparse.ArgumentParser()
@@ -85,6 +87,11 @@ for index in args.frames:
     batch[OBS_STATE] = torch.as_tensor(states[index])[None]
     batch[COMMAND_HISTORY] = torch.as_tensor(commands[index])[None]
     batch["task"] = [caption]
+    if config.use_wrist_depth:
+        ep_idx = int(table.episode_index.iloc[index])
+        fr_idx = int(item["frame_index"])
+        raw_d = load_causal_wrist_depth_png(args.data, ep_idx, fr_idx, depth_role=wrist_depth_role(config))
+        batch[wrist_depth_observation_key(config)] = torch.from_numpy(raw_d.astype(np.float32))[None]
     t0 = time.perf_counter()
     with torch.no_grad():
         h, w = config.future_latent_hw

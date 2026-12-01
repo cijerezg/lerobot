@@ -42,7 +42,7 @@ Small objects set (2026-11-26, scenes {die_cup,plug_box,screwdriver_case,nut_peg
 the four families of the small-objects recordings on the twin desk, four configurations each (three with one object, one with
 several), tier ``small``. Start levels (scenes <layout>_{near,turned}_p1, tiers ``small_near`` / ``small_turned``,
 build_small_starts.py): the same scenes with the arm starting near the first object (on top of it, close or midway to its left or right) and moving toward it, and so with the wrist turned 45 deg;
-``small_layouts`` = all 48 scenes. Not in LAYOUTS (run with LAYOUTS="$(... small_layouts)"). Task string as recorded ("tidy up the table"),
+``small_layouts`` = the 36 single-object scenes (12 base x 3 starts; ``small_all_layouts`` = all 48 including multi-object). Selected automatically by ``config_layouts`` when the sim config's scene is in ``small*``. Task string as recorded ("tidy up the table"),
 subtask strings in the wording of annotation/rubrics/annotation_rubric.md ("approach die", "grasp die", "move die to cup",
 "release die", ..., "return home"). Die, plug and screwdriver = the pick-and-place ladder with the place given by a marker box of
 the container (the cup's inside, the plug's colour compartment, the case tray); the nut = the tube ladder on the holder's pin.
@@ -55,6 +55,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 from .choice_tasks import choice_scorer
 from .easy_tasks import BottleBasketScorer, CloseLidScorer, LiftBottleScorer
 from .nail_task import NailTaskScorer
@@ -64,7 +66,7 @@ from .twin_tasks import FoldKitScorer, pick_place_scorer, sequence_scorer
 
 TIERS = ("easy", "hard", "twin_l1", "twin_l2", "twin_l3", "twin_l4", "tube", "choice", "tube_half", "tube_near", "small", "small_near", "small_turned")
 TWIN_TIERS = TIERS[2:6]
-TIER_TIME_S = {"twin_l1": 30.0, "twin_l2": 45.0, "twin_l3": 90.0, "twin_l4": 120.0, "tube": 45.0, "choice": 30.0, "small": 30.0}  # episode budget per twin tier (user 2026-10-30);
+TIER_TIME_S = {"twin_l1": 30.0, "twin_l2": 45.0, "twin_l3": 90.0, "twin_l4": 120.0, "tube": 45.0, "choice": 30.0, "small": 25.0, "small_near": 15.0, "small_turned": 15.0}  # episode budget per tier; small/nut overridden in _small_task
 # res600 run at 60 s: L1 successes finished by 25 s, L2 by 50 s (one), L4 sequences cannot finish in 60 s. Old tiers keep the config's value.
 SCENES_DIR = Path(__file__).resolve().parent / "scenes"
 
@@ -257,23 +259,28 @@ _SMALL = {
 
 
 def _small_task(*objects: str, tier: str = "small") -> Task:
-    """``objects`` = the family of each object in script order (one family, or plugs of several colours). 30 s per object, 45 s per
-    nut. Identical objects are taken in any order; the nuts stack on the one pin."""
+    """``objects`` = the family of each object in script order (one family, or plugs of several colours).
+    From park (``small``): 25 s per die/plug/screwdriver, 35 s per nut. Near/turned starts (``small_near``, ``small_turned``):
+    15 s (20 s for nut) on the first object since the approach is already done, plus full budget per extra object.
+    Identical objects are taken in any order; the nuts stack on the one pin."""
     n = len(objects)
+    is_nut = objects[0] == "nut"
+    full_s = 35.0 if is_nut else 25.0
+    first_s = (20.0 if is_nut else 15.0) if tier != "small" else full_s
     steps = tuple(step for o in objects for noun, place, _ in [_SMALL[o]]
                   for step in (f"approach {noun}", f"grasp {noun}", f"move {noun} {place}", f"release {noun}")) + ("return home",)
     bodies = tuple(o if o.startswith("plug") or i == 0 else f"{o}_{i + 1}" for i, o in enumerate(objects))
     cursors = tuple(tuple(4 * i + c for c in (1, 1, 2, 2, 3, 4)) for i in range(n))  # approach, contact, lifted, transport, over, inside
     regions = tuple(_SMALL[o][2] for o in objects)
-    if objects[0] == "nut":
+    if is_nut:
         scorer = tube_peg_scorer(n, tube="nut", holder="nut_holder", bore_r=0.0022, one_holder=True)  # bore = small_objects.NUT_HOLE_R
     elif n == 1:
         scorer = pick_place_scorer(bodies[0], cursors[0], region=regions[0])
     else:
         scorer = sequence_scorer(bodies, cursors, any_order=len(set(objects)) == 1, regions=regions)
     return Task(tier=tier, task="tidy up the table", sheet_id=None, eval_subtasks=steps, eval_subtask_precisions=(3, 3, 3, 3) * n + (1,),
-                eval_subtask_contacts=("na", "top-pinch", "na", "insert" if objects[0] == "nut" else "drop") * n + ("na",), scorer=scorer,
-                time_s=(45.0 if objects[0] == "nut" else 30.0) * n, robot=_SMALL_ROBOT)
+                eval_subtask_contacts=("na", "top-pinch", "na", "insert" if is_nut else "drop") * n + ("na",), scorer=scorer,
+                time_s=first_s + (n - 1) * full_s, robot=_SMALL_ROBOT)
 
 
 _SMALL_LAYOUTS = {
@@ -284,9 +291,10 @@ _SMALL_LAYOUTS = {
 }
 # Start levels (2026-11-26, scripts/sim_builders/small_objects/build_small_starts.py): every layout also with the arm starting near
 # its first object (on top of it, or close / midway to one side) and moving toward it (tier ``small_near``), and so with the wrist turned 45 deg (``small_turned``); the scene file carries the
-# start pose (``start_deg``). SMALL_LAYOUTS = the 16 layouts x 3 starts, a layout's three starts together.
+# start pose (``start_deg``). SMALL_LAYOUTS = the 12 single-object layouts x 3 starts (36 scenes, ~60 min on Spark); SMALL_ALL_LAYOUTS = all 48 including multi-object.
 TASKS.update({name + level: _small_task(*objects, tier="small" + level) for name, objects in _SMALL_LAYOUTS.items() for level in ("", "_near", "_turned")})
-SMALL_LAYOUTS = tuple(name for name, task in TASKS.items() if task.tier.startswith("small"))
+SMALL_ALL_LAYOUTS = tuple(name for name, task in TASKS.items() if task.tier.startswith("small"))
+SMALL_LAYOUTS = tuple(name + level for name, objects in _SMALL_LAYOUTS.items() if len(objects) == 1 for level in ("", "_near", "_turned"))
 
 
 def _choice_task(asked: str, other: str) -> Task:
@@ -326,17 +334,37 @@ def task_for(scene: str) -> Task:
     return TASKS[layout_name(scene)]
 
 
+def config_layouts(config_path: str) -> list[str]:
+    """Resolve default eval layouts from ``env.robot.scene`` in a sim config YAML (small -> SMALL_LAYOUTS, tube -> TUBE_LAYOUTS,
+    choice -> CHOICE_LAYOUTS, otherwise LAYOUTS)."""
+    cfg = yaml.safe_load(Path(config_path).read_text()) or {}
+    scene = str(((cfg.get("env") or {}).get("robot") or {}).get("scene") or "")
+    base = layout_name(scene) if scene else ""
+    tier = TASKS[base].tier if base in TASKS else ""
+    if tier.startswith("small"):
+        return eval_layouts(SMALL_LAYOUTS)
+    if tier.startswith("tube"):
+        return eval_layouts(TUBE_LAYOUTS)
+    if tier == "choice":
+        return eval_layouts(CHOICE_LAYOUTS)
+    return eval_layouts(LAYOUTS)
+
+
 def main() -> None:
-    """``layouts`` -> the eval set (placements in place of their layout); ``overrides <scene>`` -> policy CLI flags,
-    one per line (run_sim_eval.sh)."""
+    """``layouts`` -> the eval set (placements in place of their layout); ``config_layouts <yaml>`` -> eval set matching the config's
+    scene family; ``overrides <scene>`` -> policy CLI flags, one per line (run_sim_eval.sh)."""
     if sys.argv[1] == "layouts":
         print(" ".join(eval_layouts()))
+    elif sys.argv[1] == "config_layouts":
+        print(" ".join(config_layouts(sys.argv[2])))
     elif sys.argv[1] == "tube_layouts":
         print(" ".join(eval_layouts(TUBE_LAYOUTS)))
     elif sys.argv[1] == "tube_start_layouts":
         print(" ".join(eval_layouts(TUBE_START_LAYOUTS)))
     elif sys.argv[1] == "small_layouts":
         print(" ".join(eval_layouts(SMALL_LAYOUTS)))
+    elif sys.argv[1] == "small_all_layouts":
+        print(" ".join(eval_layouts(SMALL_ALL_LAYOUTS)))
     elif sys.argv[1] == "choice_layouts":
         print(" ".join(eval_layouts(CHOICE_LAYOUTS)))
     elif sys.argv[1] == "overrides":

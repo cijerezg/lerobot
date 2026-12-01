@@ -18,7 +18,7 @@ FX, FY, CX, CY = 394.9832, 394.9832, 322.5604, 238.6966   # config_rl.yaml rebot
 UNITS_M = 1e-4
 W, H = 640, 480
 Z_MIN, Z_MAX = 0.07, 0.45
-GRIPPER_DEG_OPEN, GRIPPER_SLIDE_OPEN = -238.8, 0.05       # action_trace_sim.to_qpos
+GRIPPER_DEG_OPEN, GRIPPER_SLIDE_OPEN = -270.0, 0.033      # action_trace_sim.to_qpos
 ROBOT_BODIES = ("base_link", "link1", "link2", "link3", "link4", "link5", "link6", "gripper_end", "gripper_left", "gripper_right")
 
 

@@ -150,6 +150,14 @@ a{color:inherit}h1,h2,p{margin:0}h1{font-size:30px;font-weight:550;letter-spacin
 
 /* metrics */
 .metrics-section{margin-top:26px;overflow:auto}.metrics-heading{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.metrics-heading h2{font-size:13px;font-weight:500}.metrics-heading h2 small{font:9px var(--mono);color:#8a94a0;margin-left:8px;letter-spacing:1px}.metrics-heading button{font-size:10px;color:#aab2bb}
+.metrics-subheading{margin-top:18px}
+.trace-picker{margin-left:auto;font-size:10px;color:#8c95a0;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.trace-picker select{font:10px var(--mono);background:#1b242f;color:var(--ink);border:1px solid #ffffff1a;border-radius:6px;padding:3px 7px;max-width:260px}
+.metric-groups-compare{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+.metric-group-card{border:1px solid #ffffff14;border-radius:11px;background:#222b36;overflow:hidden}
+.metric-group-card>summary{cursor:pointer;padding:10px 14px;display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;background:#ffffff04;user-select:none}
+.metric-group-card>summary strong{font-size:12px;font-weight:550;color:var(--ink)}
+.metric-group-card>summary span{font-size:10px;color:#8d959e}
+.metric-group-card[open]>summary{border-bottom:1px solid var(--line)}
 .evidence-metrics th,.evidence-metrics td{padding:10px 12px}.evidence-metrics th:first-child{font-weight:normal}.evidence-metrics tbody tr:hover{background:#ffffff03}
 #compare-toast{font-family:inherit}
 @media(max-width:1200px){.mast-note{display:none}.workspace{grid-template-columns:190px minmax(0,1fr)}.work{padding:22px 18px}.run-trace{display:none}}

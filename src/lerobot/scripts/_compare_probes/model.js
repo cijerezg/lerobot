@@ -39,11 +39,12 @@ L.panels=function(id=L.probeId,all=false){
 };
 L.metrics=function(id=L.probeId){
  const map=new Map();if(!L.data)return [];
+ let seq=0;
  L.data.runs.forEach((r,i)=>(L.probe(i,id)?.metrics||[]).forEach(m=>{
-  const row=map.get(m.key)||{key:m.key,label:m.label,note:m.note||'',good:m.good||'none',fmt:m.fmt??4,primary:false,refs:m.refs||[],cells:Array(L.data.runs.length).fill(null)};
-  row.primary||=!!m.primary;row.cells[i]={value:m.values[L.step(i)],status:m.statuses?.[L.step(i)]||'info',fmt:m.fmt??4};map.set(m.key,row);
+  const row=map.get(m.key)||{key:m.key,label:m.label,note:m.note||'',good:m.good||'none',fmt:m.fmt??4,primary:false,trend:false,order:seq++,refs:m.refs||[],cells:Array(L.data.runs.length).fill(null)};
+  row.primary||=!!m.primary;row.trend||=!!m.trend;row.cells[i]={value:m.values[L.step(i)],status:m.statuses?.[L.step(i)]||'info',fmt:m.fmt??4};map.set(m.key,row);
  }));
- return [...map.values()].sort((a,b)=>Number(b.primary)-Number(a.primary)||natural(a.label,b.label));
+ return [...map.values()].sort((a,b)=>Number(b.primary)-Number(a.primary)||(a.primary?a.order-b.order:natural(a.label,b.label)));
 };
 L.format=function(v,n=4){if(!finite(v))return '—';n=Number.isInteger(n)?Math.max(0,Math.min(10,n)):4;return n===0?String(Math.round(v)):v!==0&&Math.abs(v)<10**(-n)?v.toExponential(2):v.toFixed(n);};
 L.thumb=function(row,id=L.probeId){const key=typeof row==='string'?row:row?.key;return L.data?.runs.map((_,i)=>L.panel(i,key,id)).find(p=>p?.kind==='image')||null;};

@@ -42,6 +42,8 @@ from safetensors import safe_open
 from torch import nn
 
 from ..utils import default_dtype
+from ..wrist_depth import WristDepthHead
+from .packing import VEC_DIM
 from .transformer import JointSingleSeq, JointSingleSeqParams, LastLayer
 
 SHARED_ACTION_MODE = "action_prediction"
@@ -74,6 +76,7 @@ def action_dit_params(
     channels: int,
     attn_mode: str | None = None,
     conditioning_channels: int | None = None,
+    depth_cond_in_dim: int | None = None,
 ) -> JointSingleSeqParams:
     """``base`` plus the ``<modality>`` and ``<modality>_cond`` content streams."""
     in_channels = dict(base.in_channels)
@@ -82,7 +85,12 @@ def action_dit_params(
     sequence = dict(base.sequence)
     sequence[f"x_{modality}"] = modality
     sequence[f"x_{modality}_cond"] = f"{modality}_cond"
-    params = replace(base, in_channels=in_channels, sequence=sequence)
+    params = replace(
+        base,
+        in_channels=in_channels,
+        sequence=sequence,
+        depth_cond_in_dim=depth_cond_in_dim,
+    )
     if attn_mode is not None:
         params = replace(params, attn_mode=attn_mode)
     return params
@@ -124,8 +132,11 @@ def detect_content_streams(ckpt_path: str) -> list[str]:
     return found
 
 
-def fresh_module_names(modality: str) -> list[str]:
-    return [f"{kind}.{m}" for kind in HEAD_KINDS for m in (modality, f"{modality}_cond")]
+def fresh_module_names(modality: str, *, has_depth_head: bool = False) -> list[str]:
+    names = [f"{kind}.{m}" for kind in HEAD_KINDS for m in (modality, f"{modality}_cond")]
+    if has_depth_head:
+        names.append("depth_head")
+    return names
 
 
 def remap_shared_action_keys(state_dict: dict[str, torch.Tensor], modality: str) -> dict[str, torch.Tensor]:
@@ -181,6 +192,27 @@ def fresh_head_state_dict(
     return out
 
 
+def fresh_depth_head_state_dict(in_dim: int, hidden_size: int, seed: int = 0) -> dict[str, torch.Tensor]:
+    """Fresh state dict for ``depth_head`` (Xavier input layer, zero output layer, neutral modulation)."""
+    head = WristDepthHead(in_dim, hidden_size, seed=seed)
+    return {f"depth_head.{k}": v for k, v in head.state_dict().items()}
+
+
+@torch.no_grad()
+def calibrate_depth_head_modulation(model: JointSingleSeq) -> None:
+    """Initialize ``depth_head.mod`` from ``single_stream_modulations['video_cond']`` at flow t=0, vector=0."""
+    if model.depth_head is None or "video_cond" not in model.single_stream_modulations:
+        return
+    dev = model.depth_head.mod.device
+    dt = model.depth_head.mod.dtype
+    vec0 = model.embed_timesteps(torch.zeros(1, device=dev), dt).reshape(1, 1, -1)
+    if not isinstance(model.vector_in, nn.Identity):
+        vec_dim = int(model.params.vec_in_dim or VEC_DIM)
+        vec0 = vec0 + model.vector_in(torch.zeros(1, vec_dim, device=dev, dtype=dt))[:, None, :]
+    mod0, _ = model.single_stream_modulations["video_cond"](vec0)
+    model.depth_head.mod.copy_(torch.cat(mod0, dim=0).squeeze(1).to(dt))
+
+
 def missing_shared_keys(model: nn.Module, sd: dict[str, torch.Tensor], modality: str) -> list[str]:
     pat = re.compile(rf"^({'|'.join(SHARED_KINDS)})\.({re.escape(modality)}|{re.escape(modality)}_cond)\.")
     return [k for k in model.state_dict() if pat.match(k) and k not in sd]
@@ -202,12 +234,15 @@ def load_action_checkpoint(
     builds the same heads whatever its own RNG state.
     """
     dtype = next(model.parameters()).dtype
+    has_depth = model.depth_head is not None
     # Filter before materializing tensors, so full checkpoints do not allocate the unused streams.
     with safe_open(ckpt_path, framework="pt", device="cpu") as f:
         sd = {k: f.get_tensor(k) for k in f.keys() if not unused_content_key(k, model.in_channels)}  # noqa: SIM118
+    if not has_depth:
+        sd = {k: v for k, v in sd.items() if not k.startswith("depth_head.")}
     sd = remap_shared_action_keys(sd, modality)
     expected = model.state_dict()
-    fresh_prefixes = tuple(n + "." for n in fresh_module_names(modality))
+    fresh_prefixes = tuple(n + "." for n in fresh_module_names(modality, has_depth_head=has_depth))
     if strict_heads:
         missing_heads = [k for k in expected if k.startswith(fresh_prefixes) and k not in sd]
         if missing_heads:
@@ -222,11 +257,18 @@ def load_action_checkpoint(
     if unexpected:
         raise ValueError(f"checkpoint has unexpected keys, e.g. {sorted(unexpected)[:6]}")
     fresh_missing = [k for k in expected.keys() - sd.keys() if k.startswith(fresh_prefixes)]
+    depth_mod_was_fresh = "depth_head.mod" in fresh_missing
     if fresh_missing:
         emb, emb_cond = model.emb_in[modality].weight, model.emb_in[f"{modality}_cond"].weight
         fresh = fresh_head_state_dict(emb.shape[0], modality, emb.shape[1], head_seed, emb_cond.shape[1])
+        if has_depth and model.depth_head is not None:
+            fresh.update(
+                fresh_depth_head_state_dict(model.depth_head.in_dim, emb.shape[0], seed=head_seed + 1)
+            )
         sd.update({k: fresh[k] for k in fresh_missing})
     model.load_state_dict({k: v.to(dtype) for k, v in sd.items()}, strict=True)
+    if depth_mod_was_fresh:
+        calibrate_depth_head_modulation(model)
 
 
 def build_action_dit(

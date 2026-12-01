@@ -95,3 +95,107 @@ def test_compare_probes_aligns_sim_videos_across_runs(tmp_path: Path) -> None:
         assert urlopen(f"{base}/asset/1/step_00001200/sim/ep0/videos/ep0_top.mp4").read() == b"ep0-0-top"
     finally:
         server.shutdown()
+
+
+def test_sim_summary_rl_card_and_reward_hud_video(tmp_path: Path) -> None:
+    import av
+    import numpy as np
+
+    from lerobot.rl.inference_video import EpisodeVideos
+    from lerobot.robots.rebot_b601_sim.config_rebot_b601_sim import RebotB601SimRobotConfig
+    from lerobot.robots.rebot_b601_sim.rebot_b601_sim import RebotB601Sim
+
+    sim_dir = tmp_path / "run" / "validation" / "step_00000600" / "sim"
+    for layout in ("die_cup_left_p1", "die_cup_left_near_p1"):
+        layout_dir = sim_dir / layout
+        layout_dir.mkdir(parents=True)
+        robot = RebotB601Sim(
+            RebotB601SimRobotConfig(
+                scene=layout,
+                fps=30,
+                substeps=4,
+                auto_subtasks=True,
+                cameras={},
+            )
+        )
+        robot.connect()
+        try:
+            assert robot.step_reward is not None
+            videos = EpisodeVideos(layout_dir / "videos", ["top", "wrist"], fps=30, block=True)
+            for k in range(12):
+                rgb = np.full((120, 160, 3), 40 + k * 5, dtype=np.uint8)
+                videos.put({"pixels": {"top": rgb, "wrist": rgb}})
+                action = {f"{m}.pos": 0.0 for m in robot.motor_names}
+                robot.send_action(action)
+                row = robot.step_reward.step()
+                row["subtask"] = "approach die"
+                robot.subtask_scorer.poll()
+            rl_summary = robot.step_reward.episode_summary()
+            rows_snapshot = list(robot.step_reward.rows)
+            videos.end_episode(
+                reward_rows=rows_snapshot,
+                reward_title=f"{layout} ep0: return {rl_summary['ret']:+.3f}",
+            )
+            videos.close()
+            (layout_dir / "rl_rewards_ep0.json").write_text(json.dumps(rows_snapshot))
+            events = [
+                {
+                    "episode": 0,
+                    "success": False,
+                    "reward": robot.subtask_scorer.reward,
+                    "stage": robot.subtask_scorer.stage_name,
+                    "events": list(robot.subtask_scorer.events),
+                    **robot.subtask_scorer.episode_extra(),
+                    "rl": rl_summary,
+                }
+            ]
+            (layout_dir / "subtask_events.json").write_text(json.dumps(events))
+        finally:
+            robot.disconnect()
+
+    index = _run_summary(sim_dir)
+    assert (sim_dir / "rl_card.png").is_file()
+    reward_vid = sim_dir / "die_cup_left_p1" / "videos" / "ep0_reward.mp4"
+    assert reward_vid.is_file()
+    with av.open(str(reward_vid)) as container:
+        decoded = list(container.decode(video=0))
+    assert len(decoded) == 12
+    assert decoded[0].width % 2 == 0 and decoded[0].height % 2 == 0
+
+    values = {m["key"]: m["value"] for m in index["metrics"]}
+    assert values["rl.mean.ret"] is not None
+    assert values["rl.mean.progress"] is not None
+    assert values["rl.mean.cost"] < 0.0
+    assert values["rl.mean.min_d_tip_cm"] > 0.0
+    assert values["rl.tiers.small.ret"] is not None
+    assert values["rl.tiers.small_near.ret"] is not None
+    # Near start begins much closer to the die than park start
+    assert values["rl.tiers.small_near.min_d_tip_cm"] < values["rl.tiers.small.min_d_tip_cm"]
+
+    primary_keys = [m["key"] for m in index["metrics"] if m["primary"]]
+    assert primary_keys[:5] == [
+        "rl.mean.ret",
+        "rl.mean.progress",
+        "rl.mean.peak_potential",
+        "rl.mean.cost",
+        "rl.mean.min_d_tip_cm",
+    ]
+    groups = index["extra"]["viewer"]["metric_groups"]
+    assert [g["title"] for g in groups] == [
+        "RL Reward Terms (mean of tiers)",
+        "Physical & Geometry Readouts (mean of tiers)",
+        "Tier: small",
+        "Tier: small_near",
+    ]
+    panel_files = [p["file"] for p in index["panels"]]
+    assert panel_files[0] == "rl_card.png"
+    assert "die_cup_left_p1/videos/ep0_reward.mp4" in panel_files
+    assert " RL Reward Card (by tier)" in (sim_dir / "summary.md").read_text()
+
+    # Verify both view_probes and compare_probes index old (no RL) + new (with RL) checkpoints cleanly
+    legacy = _write_sim_tree(tmp_path / "legacy", step=200)
+    _run_summary(legacy)
+    compare = build_compare_index(resolve_compare_sources([tmp_path / "legacy", tmp_path / "run"]))
+    assert len(compare["runs"]) == 2
+    new_sim = next(p for p in compare["runs"][1]["probes"] if p["id"] == "sim")
+    assert new_sim["extra"]["600"]["viewer"]["metric_groups"][0]["title"] == "RL Reward Terms (mean of tiers)"

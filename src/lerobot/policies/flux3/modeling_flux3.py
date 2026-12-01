@@ -51,6 +51,8 @@ from lerobot.policies.flux3.f3 import (
     batched_prc_audio,
     batched_prc_vid,
     build_action_dit,
+    calibrate_depth_head_modulation,
+    fresh_depth_head_state_dict,
     fresh_head_state_dict,
     fresh_module_names,
     load_text_encoder,
@@ -64,6 +66,14 @@ from lerobot.policies.flux3.f3 import (
     unused_content_key,
 )
 from lerobot.policies.flux3.processor_flux3 import PAST_ACTIONS
+from lerobot.policies.flux3.wrist_depth import (
+    WRIST_DEPTH_GRID,
+    fine_tool_grid,
+    fold_wrist_depth_tokens,
+    wrist_camera_grid,
+    wrist_depth_ids,
+    wrist_depth_observation_key,
+)
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION, OBS_STATE
 
@@ -175,6 +185,7 @@ class Flux3Policy(PreTrainedPolicy):
             config.action_dim,
             attn_mode=config.attn_mode,
             conditioning_channels=self.packer.conditioning_channels(config),
+            depth_cond_in_dim=config.wrist_depth_in_dim,
         )
 
     def _build_dit(self, config: Flux3Config) -> JointSingleSeq:
@@ -223,9 +234,12 @@ class Flux3Policy(PreTrainedPolicy):
         return self._compiled_dit
 
     # ------------------------------------------------------------------ lerobot contract
+    def _head_names(self) -> list[str]:
+        return fresh_module_names(self.modality, has_depth_head=bool(self.config.use_wrist_depth))
+
     def get_optim_params(self) -> list[dict[str, Any]]:
         """Two groups: the trunk (and LoRA adapters), and the fresh embodiment heads at their own rate."""
-        head_prefixes = tuple(f"{n}." for n in fresh_module_names(self.modality))
+        head_prefixes = tuple(f"{n}." for n in self._head_names())
         trunk: list[nn.Parameter] = []
         heads: list[nn.Parameter] = []
         for name, p in self.named_parameters():
@@ -241,7 +255,7 @@ class Flux3Policy(PreTrainedPolicy):
 
     def set_backbone_frozen(self, frozen: bool) -> None:
         """Toggle requires_grad on pretrained trunk params during head calibration so Adam moments stay clean."""
-        head_prefixes = tuple(f"{n}." for n in fresh_module_names(self.modality))
+        head_prefixes = tuple(f"{n}." for n in self._head_names())
         for name, p in self.dit.named_parameters():
             if any(name.startswith(prefix) for prefix in head_prefixes):
                 p.requires_grad_(True)
@@ -259,7 +273,7 @@ class Flux3Policy(PreTrainedPolicy):
         target_modules = r".*\.(q_proj|k_proj|v_proj|attn_out|mlp_in|mlp_out)"
         return {
             "target_modules": target_modules,
-            "modules_to_save": [f"dit.{n}" for n in fresh_module_names(self.modality)],
+            "modules_to_save": [f"dit.{n}" for n in self._head_names()],
         }
 
     def _validate_peft_config(self, peft_config) -> None:
@@ -281,14 +295,15 @@ class Flux3Policy(PreTrainedPolicy):
     ) -> Flux3Policy:
         """Strict restore after stream filtering; ``strict=False`` permits fresh embodiment heads only."""
         expected = model.state_dict()
-        head_prefixes = tuple(f"dit.{n}." for n in fresh_module_names(model.modality))
+        has_depth = model.dit.depth_head is not None
+        head_prefixes = tuple(f"dit.{n}." for n in model._head_names())
         built = set(model.dit.in_channels)
         state: dict[str, Tensor] = {}
         mismatched: list[str] = []
         foreign: list[str] = []
         # Stage checkpoints on CPU to avoid a second full copy in accelerator memory during restore.
         for key, tensor in checkpoint.tensors(device="cpu"):
-            if unused_content_key(key, built):
+            if unused_content_key(key, built) or (not has_depth and key.startswith("dit.depth_head.")):
                 foreign.append(key)
                 continue
             if key in expected and tuple(expected[key].shape) != tuple(tensor.shape):
@@ -321,6 +336,7 @@ class Flux3Policy(PreTrainedPolicy):
                 f"flux3 checkpoint has {len(unexpected)} unexpected keys, e.g. {sorted(unexpected)[:6]}"
             )
         fresh_missing = expected.keys() - state.keys()
+        depth_mod_was_fresh = "dit.depth_head.mod" in fresh_missing
         if fresh_missing:
             emb, emb_cond = (
                 model.dit.emb_in[model.modality].weight,
@@ -329,8 +345,18 @@ class Flux3Policy(PreTrainedPolicy):
             fresh = fresh_head_state_dict(
                 emb.shape[0], model.modality, emb.shape[1], model.config.head_init_seed, emb_cond.shape[1]
             )
+            if has_depth and model.dit.depth_head is not None:
+                fresh.update(
+                    fresh_depth_head_state_dict(
+                        model.dit.depth_head.in_dim,
+                        emb.shape[0],
+                        seed=model.config.head_init_seed + 1,
+                    )
+                )
             state.update({k: fresh[k.removeprefix("dit.")] for k in fresh_missing})
         model.load_state_dict(state, strict=True)
+        if depth_mod_was_fresh:
+            calibrate_depth_head_modulation(model.dit)
         return model.to(map_location)
 
     # ------------------------------------------------------------------ batch helpers
@@ -425,6 +451,49 @@ class Flux3Policy(PreTrainedPolicy):
             self._ctx_cache[caption] = (ctx.to(self.dtype_), packing.pack_text(ctx, VEC_DIM)["ctx_ids"])
         return self._ctx_cache[caption]
 
+    def _depth_conditioning(
+        self,
+        batch: dict[str, Any],
+        idxs: list[int],
+        device: torch.device,
+        *,
+        apply_dropout: bool = True,
+    ) -> dict[str, Tensor]:
+        """Fold near-field wrist depth into ``(len(idxs), H_w * W_w, D_depth)`` tokens + 4D RoPE ids."""
+        cfg = self.config
+        if not cfg.use_wrist_depth:
+            return {}
+        ch, cw, _ = wrist_camera_grid(cfg)
+        coarse_hw = (ch, cw)
+        if WRIST_DEPTH_GRID in batch:
+            grid = batch[WRIST_DEPTH_GRID][idxs].to(device=device)
+        else:
+            obs_key = wrist_depth_observation_key(cfg)
+            if obs_key not in batch:
+                have = sorted(k for k in batch if isinstance(k, str) and "depth" in k)
+                raise KeyError(
+                    f"use_wrist_depth=True requires {WRIST_DEPTH_GRID!r} or {obs_key!r} in batch; depth keys: {have}"
+                )
+            raw = torch.as_tensor(batch[obs_key])[idxs].to(device=device)
+            grid = fine_tool_grid(
+                raw,
+                coarse_hw=coarse_hw,
+                subgrid=cfg.wrist_depth_subgrid,
+                z_min_m=cfg.wrist_depth_z_min_m,
+                z_max_m=cfg.wrist_depth_z_max_m,
+                intrinsics=cfg.wrist_depth_intrinsics,
+                cam_to_tool_r=cfg.wrist_depth_cam_to_tool_r,
+                cam_to_tool_t=cfg.wrist_depth_cam_to_tool_t,
+            )
+        tokens = fold_wrist_depth_tokens(grid, coarse_hw=coarse_hw, subgrid=cfg.wrist_depth_subgrid)
+        if apply_dropout and self.training and cfg.wrist_depth_dropout > 0.0:
+            keep = (torch.rand((len(idxs), 1, 1), device=device) >= cfg.wrist_depth_dropout).to(tokens.dtype)
+            tokens = tokens * keep
+        return {
+            "x_depth_cond": tokens,
+            "x_depth_cond_ids": wrist_depth_ids(cfg, len(idxs), device),
+        }
+
     def _cast_inputs(self, kwargs: dict[str, Tensor]) -> dict[str, Tensor]:
         """Streams, context and vector in the DiT dtype; timesteps stay fp32 (bf16 collapses t near 1); ids stay int."""
         out = {}
@@ -512,13 +581,14 @@ class Flux3Policy(PreTrainedPolicy):
                 action_timesteps=action_timesteps,
                 conditioning_noise_max=cfg.conditioning_noise_max if self.training else 0.0,
             )
+            kwargs.update(self._depth_conditioning(batch, idxs, device, apply_dropout=True))
             pred = self.dit(**self._cast_inputs(kwargs))
             losses = packing.flow_loss(
                 pred,
                 targets,
                 self.modality,
                 cfg.action_loss_weight,
-                0.0 if self._backbone_frozen else cfg.video_loss_weight,
+                cfg.video_loss_weight,
                 reduction=cfg.loss_reduction,
                 channel_weights=cfg.action_channel_weights,
             )
@@ -577,6 +647,9 @@ class Flux3Policy(PreTrainedPolicy):
             f"{ck}_timesteps": torch.zeros(1, cond[ck].shape[1], device=device),
             "vector": torch.zeros(1, VEC_DIM, device=device, dtype=mdt),
         }
+        if "x_depth_cond" in cond:
+            fixed["x_depth_cond"] = cond["x_depth_cond"].to(device, mdt)
+            fixed["x_depth_cond_ids"] = cond["x_depth_cond_ids"].to(device)
         guidance = {
             "x_video": cfg.guidance_scale,
             ak: cfg.guidance_scale if cfg.guidance_scale_action is None else cfg.guidance_scale_action,
@@ -654,6 +727,7 @@ class Flux3Policy(PreTrainedPolicy):
                 targets=False,
             )
             cond.update(action)
+            cond.update(self._depth_conditioning(batch, [i], states.device, apply_dropout=False))
             chunks.append(
                 self._sample(
                     cond,
