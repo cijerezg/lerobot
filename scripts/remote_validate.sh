@@ -190,6 +190,9 @@ print("\n".join([policy["video_vae_id"], policy["molmo_dir"], *(source["root"] f
     diverse_root="$(sed -n '/^diverse:/,/^[^[:space:]#]/{s/^[[:space:]]+root:[[:space:]]*([^[:space:]#]+).*/\1/p}' -E "$CONFIG" | head -1)"
     mapfile -t ASSETS < <(printf '%s\n' "${ASSETS[@]}" | grep -vxF "$diverse_root")
   fi
+  # A dataset root with a depth/ folder here needs it there too (2026-12-01: the roots were on
+  # the DGX without depth/, so every probe failed after the checkpoint upload).
+  for p in "${ASSETS[@]}"; do [[ -d "$WS/$p/depth" ]] && ASSETS+=("$p/depth"); done
   missing=""
   (( DRY )) || missing="$(sshx "cd '$WS' 2>/dev/null || { echo '__NOWS__'; exit 0; }
                    [ -x '$VENV/bin/python' ] || echo 'venv: $VENV'
