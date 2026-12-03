@@ -530,6 +530,17 @@ def _factorial_shares(cells: np.ndarray, cube: Cube) -> dict[str, float]:
     return shares
 
 
+def _effect_shares(shares: dict[str, float], cube: Cube) -> dict[str, float]:
+    """The variance shares without the square: $\\|\\beta_S\\|$ over the sum of the $\\|\\beta_S\\|$, so the bands add to 1.
+
+    An interaction band is the root of its order's summed squares.
+    """
+    keys = (*cube.factors, *cube.interaction_keys)
+    roots = {key: float(np.sqrt(shares[key])) for key in keys}
+    total = sum(roots.values())
+    return {key: roots[key] / total if total > 0 else 0.0 for key in keys}
+
+
 def _main_effects(cells: np.ndarray, cube: Cube) -> dict[str, float]:
     """Mean over the cell pairs differing only in the switch of $\\|a_{c \\cup f} - a_c\\|$."""
     out = {}
@@ -646,6 +657,10 @@ def _summarize(rows: list[dict], horizon: int, cube: Cube, donor_kinds: tuple[st
             "variance_share": {
                 key: _quartiles([r["shares"][key] for r in (rows_t if key in t_share_keys else rows_k)])
                 for key in cube.share_keys
+            },
+            "effect_share": {
+                key: _quartiles([_effect_shares(r["shares"], cube)[key] for r in (rows_t if key in t_share_keys else rows_k)])
+                for key in (*cube.factors, *cube.interaction_keys)
             },
             "per_joint_single_in": {
                 factor: _median_curve([r["per_joint"][cube.single_in(i)] for r in rows_for_factor(factor)], n_joints)
@@ -843,14 +858,14 @@ def _render_per_joint(summary: dict, joint_names: list[str], output_path: str, c
     plt.close(fig)
 
 
-def _render_shares(summary: dict, output_path: str, cube: Cube) -> None:
+def _render_shares(summary: dict, output_path: str, cube: Cube, squared: bool = True) -> None:
     kinds = summary["donor_kinds"]
     keys = (*cube.factors, *cube.interaction_keys)
     labels = {**{f: f"{f} (main effect)" for f in cube.factors}, **{k: f"{k.replace('_', '-')} interactions" for k in cube.interaction_keys}}
     colors = [*(FACTOR_COLORS[f] for f in cube.factors), *INTERACTION_COLORS[: len(cube.interaction_keys)]]
     fig, ax = plt.subplots(figsize=(8.5, 4.8))
     for x, kind in enumerate(kinds):
-        block = summary["kinds"][kind]["variance_share"]
+        block = summary["kinds"][kind]["variance_share" if squared else "effect_share"]
         values = np.array([block[k]["median"] or 0.0 for k in keys])
         values = values / values.sum() if values.sum() > 0 else values
         bottom = 0.0
@@ -860,15 +875,23 @@ def _render_shares(summary: dict, output_path: str, cube: Cube) -> None:
                 ax.text(x, bottom + value / 2, f"{value:.2f}", ha="center", va="center", fontsize=7.5,
                         color="white" if key in cube.factors else "black")
             bottom += value
-        ax.text(x, 1.02, f"spread {_fmt(block['spread']['median'], 3)}", ha="center", fontsize=7.5)
+        spread = summary["kinds"][kind]["variance_share"]["spread"]["median"]
+        ax.text(x, 1.02, f"spread {_fmt(spread, 3)}", ha="center", fontsize=7.5)
     ax.set_xticks(range(len(kinds)))
     ax.set_xticklabels([_kind_label(k).replace(", ", ",\n") for k in kinds], fontsize=8.5)
     ax.set_ylim(0, 1.08)
-    ax.set_ylabel(f"share of the {cube.n_cells} chunks' variance (median over anchors)", fontsize=8.5)
+    ax.set_ylabel(
+        f"share of the {cube.n_cells} chunks' {'variance' if squared else 'change, not squared'} (median over anchors)", fontsize=8.5
+    )
     ax.legend(fontsize=7.5, loc="upper left", bbox_to_anchor=(1.01, 1.0))
-    ax.set_title(f"Which switch the {cube.n_cells} cells vary with", fontsize=10)
+    ax.set_title(f"Which switch the {cube.n_cells} cells vary with" + ("" if squared else " (not squared)"), fontsize=10)
+    first = (
+        f"For one anchor and one donor the {cube.n_cells} chunks differ; their total variance splits exactly into what each switch"
+        if squared
+        else "The same split as the variance shares, with the root taken of each band before it is renormalized: what each switch"
+    )
     panel_caption(ax, [
-        f"For one anchor and one donor the {cube.n_cells} chunks differ; their total variance splits exactly into what each switch",
+        first,
         "does on its own (colours) and what only appears when switches flip together (greys). Bars are medians over",
         "anchors, renormalized to 1"
         + ("; the subtask and interaction shares over the pairs whose subtask texts differ" if cube.has_text else "")
@@ -1406,6 +1429,7 @@ def _write_manifest(output_dir: str, summary: dict, example_files: list[tuple[st
             primary=True,
         ),
         Panel("variance_shares.png", "Which switch the cube varies with", how="Stacked main-effect shares per donor kind; the greys are interactions.", primary=True),
+        Panel("effect_shares.png", "Which switch the cube varies with (not squared)", how="The same bands with the root taken before renormalizing to 1, so a switch with a third of the effect shows as a third of the band.", primary=True),
         Panel("per_joint.png", "Where a single switch's displacement lands", how="Per joint and per chunk step, median over anchors, one switch flipped to the donor."),
         Panel("demo_gap.png", "Policy displacement against the demonstrations' own gap", how="Diagonal: the policy varies between the two frames as much as the humans did.", primary=True),
         *([Panel("state_follow.png", "S only, in degrees", how="Ratio of the chunk's absolute shift to the state shift per step: 1 is a delta riding on the state.")] if "state" in cube.factors else []),
@@ -1656,6 +1680,7 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
         _render_distributions(rows, summary, os.path.join(output_dir, "input_swap.png"), cube)
         _render_per_joint(summary, joint_names, os.path.join(output_dir, "per_joint.png"), cube)
         _render_shares(summary, os.path.join(output_dir, "variance_shares.png"), cube)
+        _render_shares(summary, os.path.join(output_dir, "effect_shares.png"), cube, squared=False)
         _render_anchors(rows, episode_lengths, fps, os.path.join(output_dir, "anchors.png"))
         _render_demo_gap(rows, summary, os.path.join(output_dir, "demo_gap.png"), cube)
         if "state" in cube.factors:

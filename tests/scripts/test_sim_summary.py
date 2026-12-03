@@ -193,6 +193,15 @@ def test_sim_summary_rl_card_and_reward_hud_video(tmp_path: Path) -> None:
     panel_files = [p["file"] for p in index["panels"]]
     assert panel_files[0] == "rl_card.png"
     assert "die_cup_left_p1/videos/ep0_reward.mp4" in panel_files
+    # every layout row of the card is a clickable region that opens that layout's first reward video
+    hotspots = index["extra"]["viewer"]["hotspots"]["rl_card.png"]
+    assert {h["label"]: h["file"] for h in hotspots} == {
+        "die_cup_left": "die_cup_left_p1/videos/ep0_reward.mp4",
+        "die_cup_left_near": "die_cup_left_near_p1/videos/ep0_reward.mp4",
+    }
+    for h in hotspots:
+        x0, y0, x1, y1 = h["rect"]
+        assert 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0
     assert " RL Reward Card (by tier)" in (sim_dir / "summary.md").read_text()
 
     # Verify both view_probes and compare_probes index old (no RL) + new (with RL) checkpoints cleanly

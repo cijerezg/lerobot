@@ -134,17 +134,18 @@ def _plot_rl_card(
     tiers_rl: dict[str, dict],
     per_layout: dict[str, dict],
     rl_mean: dict | None = None,
-) -> bool:
+) -> list[tuple[str, list[float]]]:
+    """Draw the card; return ``(base layout, [x0, y0, x1, y1])`` per layout row, as image fractions from the top left."""
     bases = [(name, v) for name, v in per_layout.items() if name == v["base"] and v.get("rl")]
     if not bases:
-        return False
+        return []
 
     tier_order = [t for t in TIERS if any(v["tier"] == t for _, v in bases)]
     for _, v in bases:
         if v["tier"] not in tier_order:
             tier_order.append(v["tier"])
     if not tier_order:
-        return False
+        return []
 
     neg_palette = [
         ("time", "#8795a1", "time (-1/s)"),
@@ -261,6 +262,7 @@ def _plot_rl_card(
         prev = budget_group_xlims.get(b_key)
         budget_group_xlims[b_key] = (min(prev[0], xl), max(prev[1], xr)) if prev else (xl, xr)
 
+    row_axes = []
     for r_idx, blk in enumerate(tier_blocks):
         tier = blk["tier"]
         items = blk["items"]
@@ -272,6 +274,7 @@ def _plot_rl_card(
         _style_card_axis(ax_tier)
         _style_card_axis(ax_scene)
         _style_card_axis(ax_tip)
+        row_axes.append((ax_tier, ax_scene, ax_tip, blk))
 
         budgets = sorted({it[2] for it in items})
         budget_str = " / ".join(f"{b}s" for b in budgets if b > 0)
@@ -609,9 +612,19 @@ def _plot_rl_card(
         columnspacing=0.95,
     )
     fig.subplots_adjust(left=0.032, right=0.986, top=grid_top, bottom=bot_margin)
+    # one clickable rectangle per layout row (label + decomposition + position columns), for the viewers
+    row_rects = []
+    to_fig = fig.transFigure.inverted()
+    for ax_tier, ax_scene, ax_tip, blk in row_axes:
+        x0 = ax_tier.get_position().x1 + 0.004
+        x1 = ax_tip.get_position().x1
+        for (name, *_), y in zip(blk["items"], blk["ys"], strict=True):
+            top = to_fig.transform(ax_scene.transData.transform((0.0, y - 0.5)))[1]
+            bottom = to_fig.transform(ax_scene.transData.transform((0.0, y + 0.5)))[1]
+            row_rects.append((name, [round(float(v), 5) for v in (x0, 1.0 - top, x1, 1.0 - bottom)]))
     fig.savefig(out_path, dpi=135)
     plt.close(fig)
-    return True
+    return row_rects
 
 
 ap = argparse.ArgumentParser()
@@ -778,7 +791,7 @@ if reward_dense:
     summary["reward_dense"] = reward_dense
 if has_rl:
     summary["rl"] = dict(mean=rl_mean, tiers=rl_tiers, layouts=rl_layouts)
-    _plot_rl_card(args.sim_dir / "rl_card.png", rl_tiers, per_layout, rl_mean=rl_mean)
+    card_rows = _plot_rl_card(args.sim_dir / "rl_card.png", rl_tiers, per_layout, rl_mean=rl_mean)
 
 (args.sim_dir / "summary.json").write_text(json.dumps(summary, indent=1))
 
@@ -1092,7 +1105,19 @@ if has_rl:
             for tier in rl_tiers
         ],
     ]
-    extra = {"viewer": {"metric_groups": metric_groups}}
+    # clicking a layout row of the card opens that layout's first recorded episode (reward video when there is one)
+    hotspots = []
+    for name, rect in card_rows:
+        dirs = sorted((p for p in layouts if layout_name(p.name) == name), key=lambda p: (p.name != name, p.name))
+        videos = [
+            v
+            for d in dirs
+            for view in ("reward", "top")
+            for v in sorted(d.glob(f"videos/ep*_{view}.mp4"), key=lambda v: int(re.match(r"ep(\d+)_", v.name)[1]))
+        ]
+        if videos:
+            hotspots.append(dict(rect=rect, label=name, file=videos[0].relative_to(args.sim_dir).as_posix()))
+    extra = {"viewer": {"metric_groups": metric_groups, "hotspots": {"rl_card.png": hotspots}}}
 
 write_index(
     str(args.sim_dir),

@@ -165,14 +165,19 @@ L.evidence=function(host,options={}){
  `<div class="evidence-grid" style="--evidence-runs:${runs.length}">${runs.map((ri,position)=>{
   const p=rows[position],r=L.data.runs[ri];let media='';
   if(!p)media='<div class="evidence-empty">Not recorded for this run / checkpoint.</div>';
-  else if(p.kind==='image')media=`<div class="evidence-media"><img src="${h(p.url)}" alt="${h(p.caption||p.file)}" loading="lazy"></div>`;
+  else if(p.kind==='image'){
+   // clickable regions from the run's index.json extra.viewer.hotspots[file]: rect in image fractions, opens that panel in every column
+   const keys=new Set(L.panels(id,true).map(x=>x.key)),spots=(L.probe(ri,id)?.extra?.[L.step(ri)]?.viewer?.hotspots?.[p.file]||[]).filter(s=>keys.has(s.file));
+   media=`<div class="evidence-media"><span class="evidence-hotwrap"><img src="${h(p.url)}" alt="${h(p.caption||p.file)}" loading="lazy">${spots.map(s=>`<button class="evidence-hot" data-ev-hot="${h(s.file)}" title="${h(s.label+' — open '+s.file)}" style="left:${s.rect[0]*100}%;top:${s.rect[1]*100}%;width:${(s.rect[2]-s.rect[0])*100}%;height:${(s.rect[3]-s.rect[1])*100}%"></button>`).join('')}</span></div>`;
+  }
   else if(p.kind==='video')media=`<div class="evidence-media"><video controls playsinline muted preload="metadata" src="${h(p.url)}"></video></div>`;
   else if(p.kind==='html')media=`<div class="evidence-media"><iframe src="${h(p.url)}" title="${h(p.caption||p.file)}" loading="lazy" data-ev-frame="${position}"></iframe></div>`;
   else media=`<div class="evidence-empty"><a href="${h(p.url)}" target="_blank" rel="noopener">Open ${h(p.file)} ↗</a></div>`;
   const nav=p?.samples?.length&&!common.length?`<div class="evidence-individual"><button data-ev-prev="${position}">←</button><span data-ev-label="${position}">${h(p.samples[memory.indices[position]||0]?.label)}</span><button data-ev-next-sample="${position}">→</button></div>`:'';
   return `<article class="evidence-card" data-ev-run="${ri}"><header class="evidence-head"><strong>${h(r.run.label)}</strong><span>step ${L.step(ri)}${ri===L.baseline?' · baseline':''}</span></header>${nav}${media}<footer class="evidence-foot"><span title="${h(p?.file||key)}">${h(p?.file||key)}</span>${p?.kind==='image'?'<button data-ev-zoom aria-pressed="false">1:1</button><button data-ev-expand>Expand ↗</button>':''}${p?`<a href="${h(p.url)}" target="_blank" rel="noopener">Raw ↗</a>`:''}</footer></article>`;
  }).join('')}</div>`;
- host.querySelectorAll('[data-ev-zoom]').forEach(b=>b.onclick=()=>{const img=b.closest('article').querySelector('img'),native=b.getAttribute('aria-pressed')!=='true';b.setAttribute('aria-pressed',native);b.textContent=native?'Fit':'1:1';img.style.width=native?'auto':'100%';img.style.maxWidth=native?'none':'100%';});
+ host.querySelectorAll('[data-ev-zoom]').forEach(b=>b.onclick=()=>{const img=b.closest('article').querySelector('img'),native=b.getAttribute('aria-pressed')!=='true';b.setAttribute('aria-pressed',native);b.textContent=native?'Fit':'1:1';img.style.width=native?'auto':'100%';img.style.maxWidth=native?'none':'100%';img.parentElement.style.width=native?'max-content':'';});
+ host.querySelectorAll('[data-ev-hot]').forEach(b=>b.onclick=()=>{if(id!==L.probeId)L.setProbe(id);L.setPanel(b.dataset.evHot);});
  host.querySelectorAll('[data-ev-expand]').forEach(b=>b.onclick=()=>{const img=b.closest('article').querySelector('img');openImage(img.src,img.alt);});
  host.querySelectorAll('.evidence-media img').forEach(img=>img.ondblclick=()=>openImage(img.src,img.alt));
  function applySamples(){

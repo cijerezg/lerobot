@@ -542,6 +542,9 @@ table.trend{border-collapse:collapse;font-size:12px;min-width:100%}
 .figview{overflow:auto;background:var(--panel);border-radius:6px;max-height:78vh;cursor:grab}
 .figview.dragging{cursor:grabbing}
 .figview img{display:block}
+.hotwrap{position:relative;display:inline-block;vertical-align:top}
+.hot{position:absolute;padding:0;border:0;border-radius:3px;background:transparent;cursor:pointer}
+.hot:hover{background:rgba(37,99,201,.13);outline:1.5px solid var(--accent)}
 /* Natural size, never upscaled: the attention overlays are 756px wide and stretching
    them across a wide window is both blurry and enormous. */
 .figview video{display:block;width:auto;max-width:100%;height:auto;margin:0 auto}
@@ -1117,10 +1120,19 @@ function figureSelect(plan){
   </select></label>`;
 }
 
+// Clickable regions of a figure, from index.json `extra.viewer.hotspots[file]`: each is
+// {rect:[x0,y0,x1,y1] in image fractions from the top left, label, file} and opens that figure.
+function hotspotsHtml(pn){
+  const spots = (viewerOptions(probe()).hotspots || {})[pn.file] || [];
+  const files = new Set(allPanels().map(x => x.file));
+  return spots.filter(s => files.has(s.file)).map(s => `<button type="button" class="hot"
+    style="left:${s.rect[0]*100}%;top:${s.rect[1]*100}%;width:${(s.rect[2]-s.rect[0])*100}%;height:${(s.rect[3]-s.rect[1])*100}%"
+    title="${attr(s.label + " — open " + s.file)}" onclick="setPick('${attr(s.file)}')"></button>`).join("");
+}
 function figureHtml(pn){
   if(pn.kind === "image")
-    return `<div class="figview" data-pan="1"><img src="${pn.url}" alt="${esc(pn.caption)}"
-      onload="fitImage(this)" ondblclick="light('${pn.url}')"></div>`;
+    return `<div class="figview" data-pan="1"><span class="hotwrap"><img src="${pn.url}" alt="${esc(pn.caption)}"
+      onload="fitImage(this)" ondblclick="light('${pn.url}')">${hotspotsHtml(pn)}</span></div>`;
   if(pn.kind === "video")
     return `<div class="figview"><video controls preload="metadata" playsinline src="${pn.url}"></video></div>`;
   if(pn.kind === "html")
@@ -1274,6 +1286,7 @@ function wirePanning(){
   document.querySelectorAll('.figview[data-pan]').forEach(view => {
     let down = false, x0 = 0, y0 = 0, l0 = 0, t0 = 0;
     view.addEventListener("pointerdown", e => {
+      if(e.target.closest(".hot")) return;
       down = true; x0 = e.clientX; y0 = e.clientY; l0 = view.scrollLeft; t0 = view.scrollTop;
       view.classList.add("dragging"); view.setPointerCapture(e.pointerId);
     });
