@@ -77,6 +77,7 @@ def action_dit_params(
     attn_mode: str | None = None,
     conditioning_channels: int | None = None,
     depth_cond_in_dim: int | None = None,
+    split_cond_groups: int = 1,
 ) -> JointSingleSeqParams:
     """``base`` plus the ``<modality>`` and ``<modality>_cond`` content streams."""
     in_channels = dict(base.in_channels)
@@ -85,11 +86,15 @@ def action_dit_params(
     sequence = dict(base.sequence)
     sequence[f"x_{modality}"] = modality
     sequence[f"x_{modality}_cond"] = f"{modality}_cond"
+    split_map = dict(base.split_cond_groups)
+    if split_cond_groups > 1:
+        split_map[f"{modality}_cond"] = int(split_cond_groups)
     params = replace(
         base,
         in_channels=in_channels,
         sequence=sequence,
         depth_cond_in_dim=depth_cond_in_dim,
+        split_cond_groups=split_map,
     )
     if attn_mode is not None:
         params = replace(params, attn_mode=attn_mode)
@@ -168,7 +173,13 @@ def remap_shared_action_keys(state_dict: dict[str, torch.Tensor], modality: str)
 
 
 def fresh_head_state_dict(
-    hidden_size: int, modality: str, channels: int, seed: int = 0, cond_channels: int | None = None
+    hidden_size: int,
+    modality: str,
+    channels: int,
+    seed: int = 0,
+    cond_channels: int | None = None,
+    *,
+    split_cond_groups: int = 1,
 ) -> dict[str, torch.Tensor]:
     """Tensors for fresh embodiment heads with the reference model's initialization.
 
@@ -177,14 +188,22 @@ def fresh_head_state_dict(
     projection moves at the first update. The released action trunk carries untrained embodiment heads
     in exactly this state. ``seed`` drives the xavier draw of the input projections through a local
     generator (the global RNG is untouched); ``cond_channels`` sizes the conditioning head when it
-    differs from the action width (the SO-101 history token).
+    differs from the action width (the SO-101 history token). When ``split_cond_groups > 1``, each
+    conditioning token group (e.g. pos / vel / torque) receives its own Xavier weight + zero bias.
     """
     generator = torch.Generator().manual_seed(seed)
     out: dict[str, torch.Tensor] = {}
     for m, width in ((modality, channels), (f"{modality}_cond", cond_channels or channels)):
-        weight = torch.empty(hidden_size, width)
-        nn.init.xavier_uniform_(weight, generator=generator)
-        out[f"emb_in.{m}.weight"] = weight
+        if m == f"{modality}_cond" and split_cond_groups > 1:
+            for g in range(split_cond_groups):
+                weight = torch.empty(hidden_size, width)
+                nn.init.xavier_uniform_(weight, generator=generator)
+                out[f"emb_in.{m}.projs.{g}.weight"] = weight
+                out[f"emb_in.{m}.projs.{g}.bias"] = torch.zeros(hidden_size)
+        else:
+            weight = torch.empty(hidden_size, width)
+            nn.init.xavier_uniform_(weight, generator=generator)
+            out[f"emb_in.{m}.weight"] = weight
         with torch.random.fork_rng(devices=[]):
             layer_state = LastLayer(hidden_size, width).state_dict()
         for k, v in layer_state.items():
@@ -259,8 +278,13 @@ def load_action_checkpoint(
     fresh_missing = [k for k in expected.keys() - sd.keys() if k.startswith(fresh_prefixes)]
     depth_mod_was_fresh = "depth_head.mod" in fresh_missing
     if fresh_missing:
-        emb, emb_cond = model.emb_in[modality].weight, model.emb_in[f"{modality}_cond"].weight
-        fresh = fresh_head_state_dict(emb.shape[0], modality, emb.shape[1], head_seed, emb_cond.shape[1])
+        emb = model.emb_in[modality].weight
+        emb_cond_mod = model.emb_in[f"{modality}_cond"]
+        cond_in = int(getattr(emb_cond_mod, "in_features", None) or emb_cond_mod.weight.shape[1])
+        cond_groups = int(getattr(emb_cond_mod, "num_groups", 1))
+        fresh = fresh_head_state_dict(
+            emb.shape[0], modality, emb.shape[1], head_seed, cond_in, split_cond_groups=cond_groups
+        )
         if has_depth and model.depth_head is not None:
             fresh.update(
                 fresh_depth_head_state_dict(model.depth_head.in_dim, emb.shape[0], seed=head_seed + 1)

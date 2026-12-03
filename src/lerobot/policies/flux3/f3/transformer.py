@@ -75,6 +75,7 @@ class JointSingleSeqParams:
     gate_type: str | None = None
     attn_mode: str = field(default_factory=_default_attn_mode)
     depth_cond_in_dim: int | None = None
+    split_cond_groups: dict[str, int] = field(default_factory=dict)
 
 
 def rope(pos: Tensor, dim: int, theta: int) -> Tensor:
@@ -183,6 +184,28 @@ class MLPEmbedder(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         return self.out_layer(self.silu(self.in_layer(x)))
+
+
+class SplitCondEmbedder(nn.Module):
+    """Independent Linear(in_dim, hidden_size, bias=True) projections per interleaved token group."""
+
+    def __init__(self, in_dim: int, hidden_size: int, num_groups: int):
+        super().__init__()
+        if num_groups < 2:
+            raise ValueError(f"SplitCondEmbedder requires num_groups >= 2, got {num_groups}")
+        self.in_features = in_dim
+        self.out_features = hidden_size
+        self.num_groups = num_groups
+        self.projs = nn.ModuleList([nn.Linear(in_dim, hidden_size, bias=True) for _ in range(num_groups)])
+
+    def forward(self, x: Tensor) -> Tensor:
+        b, n, d = x.shape
+        if n % self.num_groups != 0:
+            raise ValueError(f"SplitCondEmbedder expected token count divisible by {self.num_groups}, got {n}")
+        steps = n // self.num_groups
+        grouped = x.reshape(b, steps, self.num_groups, d)
+        projected = [proj(grouped[:, :, g, :]) for g, proj in enumerate(self.projs)]
+        return torch.stack(projected, dim=2).reshape(b, n, self.out_features)
 
 
 class RMSNorm(nn.Module):
@@ -440,7 +463,14 @@ class JointSingleSeq(nn.Module):
         self.pe_embedder = EmbedND(dim=pe_dim, theta=params.theta, axes_dim=params.axes_dim)
 
         self.emb_in = nn.ModuleDict(
-            {m: nn.Linear(c, params.hidden_size, bias=False) for m, c in params.in_channels.items()}
+            {
+                m: (
+                    SplitCondEmbedder(c, params.hidden_size, int(params.split_cond_groups[m]))
+                    if params.split_cond_groups.get(m, 1) > 1
+                    else nn.Linear(c, params.hidden_size, bias=False)
+                )
+                for m, c in params.in_channels.items()
+            }
         )
         self.txt_in = nn.Linear(params.context_in_dim, params.hidden_size, bias=False)
         self.depth_head: nn.Module | None = None
@@ -630,15 +660,16 @@ class JointSingleSeq(nn.Module):
                 ids_by_mod[k] = torch.cat(ids_by_mod[k], 1)
                 ts_by_mod[k] = torch.cat(ts_by_mod[k], 1)
             else:
+                mod_dummy_len = dummy_len * int(getattr(self.emb_in[k], "num_groups", 1))
                 x_by_mod[k] = torch.zeros(
                     batch_size,
-                    dummy_len,
+                    mod_dummy_len,
                     self.in_channels[k],
                     device=device,
                     dtype=dtype,
                 )
-                ids_by_mod[k] = torch.zeros(batch_size, dummy_len, 4, device=device, dtype=torch.int64)
-                ts_by_mod[k] = torch.zeros(batch_size, dummy_len, device=device, dtype=dtype)
+                ids_by_mod[k] = torch.zeros(batch_size, mod_dummy_len, 4, device=device, dtype=torch.int64)
+                ts_by_mod[k] = torch.zeros(batch_size, mod_dummy_len, device=device, dtype=dtype)
 
         vec_by_mod: dict[str, Tensor] = {}
         for k in all_mods:

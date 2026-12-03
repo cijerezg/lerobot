@@ -26,10 +26,18 @@ import torch
 import torchvision.transforms.functional as F_vision
 
 from lerobot.datasets.video_utils import decode_video_frames
-from lerobot.policies.flux3.f3 import VEC_DIM, packing
+from lerobot.policies.flux3.f3 import (
+    VEC_DIM,
+    batched_prc_audio,
+    batched_prc_vid,
+    packing,
+    sampling,
+    times_to_ids,
+)
 from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_GRID
 from lerobot.probes.objective import flow_timestep_grid
 from lerobot.rl.flux3 import windows
+from lerobot.rl.flux3.inference import COMMAND_HISTORY
 from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS, render_caption
 from lerobot.rl.flux3.wrist_depth_data import load_or_build_root_depth_cache
 from lerobot.rl.offline_dataset_utils import (
@@ -70,6 +78,77 @@ def _prepare_storage_images(frames: torch.Tensor, policy_cfg) -> torch.Tensor:
     return frames
 
 
+_SWAP_FACTORS_ORDER = ("image", "depth", "state", "velocity", "torque")
+
+
+def _parse_targeted_swap_pairs(
+    spec: str,
+    n_frames: int,
+    stride: int,
+    *,
+    use_wrist_depth: bool,
+    state_dim: int,
+    action_dim: int,
+    enabled_factors: set[str],
+) -> list[tuple[int, int, str]]:
+    """Parse ``group=anchor:donor,...`` into targeted single-factor ``(anchor, donor, factor)`` contrasts."""
+    grid = np.arange(0, n_frames, max(int(stride), 1), dtype=np.int64)
+    if len(grid) == 0:
+        return []
+
+    def snap(idx: int) -> int:
+        pos = int(np.searchsorted(grid, idx))
+        if pos <= 0:
+            return int(grid[0])
+        if pos >= len(grid):
+            return int(grid[-1])
+        before, after = int(grid[pos - 1]), int(grid[pos])
+        return before if abs(idx - before) <= abs(after - idx) else after
+
+    def factor_supported(f: str) -> bool:
+        if enabled_factors and f not in enabled_factors:
+            return False
+        if f == "depth":
+            return bool(use_wrist_depth)
+        if f == "velocity":
+            return state_dim >= 2 * action_dim
+        if f == "torque":
+            return state_dim >= 3 * action_dim
+        return f in ("image", "state")
+
+    raw_pairs: list[tuple[int, int, str]] = []
+    skipped_oob = 0
+    for raw in spec.split(","):
+        item = raw.strip()
+        if not item or ":" not in item:
+            continue
+        if "=" in item:
+            group, pair_s = item.split("=", 1)
+            group = group.strip()
+        else:
+            group, pair_s = "image", item
+        a_s, d_s = pair_s.strip().split(":", 1)
+        a_i, d_i = int(a_s), int(d_s)
+        if not (0 <= a_i < n_frames and 0 <= d_i < n_frames):
+            skipped_oob += 1
+            continue
+        raw_pairs.append((snap(a_i), snap(d_i), group))
+
+    if skipped_oob:
+        logging.warning(
+            f"[VAL_SWAP] Skipped {skipped_oob} input_swap_pairs outside val dataset range [0, {n_frames})"
+        )
+
+    has_explicit_depth = any(g == "depth" for _, _, g in raw_pairs)
+    contrasts: list[tuple[int, int, str]] = []
+    for anchor, donor, group in raw_pairs:
+        if factor_supported(group):
+            contrasts.append((anchor, donor, group))
+        if group == "image" and not has_explicit_depth and factor_supported("depth"):
+            contrasts.append((anchor, donor, "depth"))
+    return contrasts
+
+
 class ValLoss:
     """Fixed held-out FLUX 3 sample, VAE/text-packed once, re-scored on demand."""
 
@@ -87,6 +166,13 @@ class ValLoss:
         self._policy_cfg = cfg.policy
         self._batches: list[tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], list[str], int]] = []
         self._contexts: dict[str, torch.Tensor] = {}
+        self._swap_batches: list[tuple[dict[str, torch.Tensor], list[str], list[int]]] = []
+        self._swap_factor_rows: dict[str, list[tuple[int, int]]] = {}
+        self._swap_num_rows: int = 0
+        self._swap_video_0: torch.Tensor | None = None
+        self._swap_video_ids: torch.Tensor | None = None
+        self._swap_action_0: torch.Tensor | None = None
+        self._swap_action_ids: torch.Tensor | None = None
 
         policy_cfg = cfg.policy
         batch_size = int(batch_size or cfg.batch_size)
@@ -129,7 +215,7 @@ class ValLoss:
 
         if policy_cfg.conditioning == "history":
             future_offsets = [1 + k for k in range(0, policy_cfg.chunk_size, policy_cfg.future_video_stride)]
-            image_offsets = list(policy_cfg.obs_offsets) + future_offsets
+            image_offsets = list(policy_cfg.image_obs_offsets) + future_offsets
         else:
             future_offsets = list(range(1, policy_cfg.window_frames))
             image_offsets = list(range(policy_cfg.window_frames))
@@ -289,13 +375,282 @@ class ValLoss:
                             kwargs_cpu.update(depth_packed)
                         group_caps = [selected_captions[i] for i in group_idxs]
                         self._batches.append((kwargs_cpu, targets_cpu, group_caps, len(group_idxs)))
+
+                self._init_quick_input_swap(
+                    val_dataset=val_dataset,
+                    root=root,
+                    policy=policy,
+                    preprocessor=preprocessor,
+                    cfg=cfg,
+                    probe_cfg=probe_cfg,
+                    batch_size=batch_size,
+                    n=n,
+                    first=first,
+                    last=last,
+                    sched=sched,
+                    subtask_idx=subtask_idx,
+                    subtask_names=subtask_names,
+                    state_windows=state_windows,
+                    command_windows=command_windows,
+                    depth_table=depth_table if getattr(policy_cfg, "use_wrist_depth", False) else None,
+                    frame_to_row=frame_to_row if getattr(policy_cfg, "use_wrist_depth", False) else None,
+                    episodes_col=episodes_col,
+                    timestamps_col=timestamps_col,
+                    video_backend=video_backend,
+                    has_videos=has_videos,
+                )
         finally:
+            if hasattr(preprocessor, "reset"):
+                preprocessor.reset()
             policy.train(was_training)
 
         self._total = sum(count for _, _, _, count in self._batches)
         logging.info(
             f"[VAL_LOSS] {self._total} frames over {n_episodes} episode(s), "
             f"{len(self._batches)} forwards of <={batch_size} ({len(self._contexts)} unique captions)"
+        )
+
+    def _init_quick_input_swap(
+        self,
+        *,
+        val_dataset,
+        root: Path,
+        policy,
+        preprocessor,
+        cfg,
+        probe_cfg,
+        batch_size: int,
+        n: int,
+        first: np.ndarray,
+        last: np.ndarray,
+        sched: pd.DataFrame,
+        subtask_idx: torch.Tensor,
+        subtask_names: dict[int, str],
+        state_windows: np.ndarray,
+        command_windows: np.ndarray,
+        depth_table: torch.Tensor | None,
+        frame_to_row: np.ndarray | None,
+        episodes_col: np.ndarray,
+        timestamps_col: np.ndarray,
+        video_backend: str | None,
+        has_videos: bool,
+    ) -> None:
+        if probe_cfg is None or not bool(getattr(probe_cfg, "enable_input_swap", False)):
+            return
+        pairs_spec = str(getattr(probe_cfg, "input_swap_pairs", "") or "").strip()
+        if not pairs_spec:
+            return
+
+        policy_cfg = self._policy_cfg
+        factors_raw = str(getattr(probe_cfg, "input_swap_factors", "") or "")
+        enabled_factors = {f.strip() for f in factors_raw.split(",") if f.strip()}
+        contrasts = _parse_targeted_swap_pairs(
+            pairs_spec,
+            n,
+            int(getattr(policy_cfg, "image_stride", 1)),
+            use_wrist_depth=bool(getattr(policy_cfg, "use_wrist_depth", False)),
+            state_dim=int(policy_cfg.state_dim),
+            action_dim=int(policy_cfg.action_dim),
+            enabled_factors=enabled_factors,
+        )
+        if not contrasts:
+            return
+
+        unique_idxs = np.array(sorted({idx for a, d, _ in contrasts for idx in (a, d)}), dtype=np.int64)
+        idx_to_local = {int(g): i for i, g in enumerate(unique_idxs.tolist())}
+        m = len(unique_idxs)
+
+        obs_img_offsets = [0] if policy_cfg.conditioning == "frame" else list(policy_cfg.image_obs_offsets)
+        obs_frame_grid = np.clip(
+            unique_idxs[:, None] + np.asarray(obs_img_offsets, dtype=np.int64)[None, :],
+            first[unique_idxs, None],
+            last[unique_idxs, None],
+        )
+        unique_vid_frames, inv_vid = np.unique(obs_frame_grid, return_inverse=True)
+        cam_obs_videos = self._decode_camera_windows(
+            val_dataset,
+            root,
+            unique_vid_frames,
+            inv_vid.reshape(obs_frame_grid.shape),
+            episodes_col,
+            timestamps_col,
+            video_backend,
+            has_videos,
+        )
+
+        swap_task_idx = torch.as_tensor(sched["task_index"].to_numpy()[unique_idxs], dtype=torch.long)
+        swap_tasks = resolve_task_strings(
+            {"complementary_info": {"task_index": swap_task_idx}},
+            val_dataset,
+            getattr(policy_cfg, "task", ""),
+            m,
+        )
+        eval_speed = str(getattr(policy_cfg, "eval_speed", "fast"))
+        eval_captions = [
+            render_caption(task, subtask_names[int(subtask_idx[idx])], False, eval_speed)
+            for task, idx in zip(swap_tasks, unique_idxs.tolist(), strict=True)
+        ]
+
+        state_slice = (
+            state_windows[unique_idxs, 0] if policy_cfg.conditioning == "frame" else state_windows[unique_idxs]
+        )
+        raw_obs_batch: dict[str, object] = {
+            "task": eval_captions,
+            OBS_STATE: torch.as_tensor(state_slice),
+            **cam_obs_videos,
+        }
+        if policy_cfg.conditioning == "history":
+            raw_obs_batch[COMMAND_HISTORY] = torch.as_tensor(
+                command_windows[unique_idxs, : policy_cfg.n_obs_steps]
+            )
+        if depth_table is not None and frame_to_row is not None:
+            raw_obs_batch[WRIST_DEPTH_GRID] = depth_table[torch.from_numpy(frame_to_row[unique_idxs]).long()]
+
+        obs_batch = preprocessor(raw_obs_batch)
+        cams_m = policy._cameras(obs_batch)
+        if policy_cfg.conditioning == "frame":
+            cams_m = cams_m[:, :, :1]
+        states_m, past_m = policy._conditioning_inputs(obs_batch)
+        states_cpu = states_m.detach().cpu()
+        past_cpu = past_m.detach().cpu() if past_m is not None else None
+        selected_eval_caps = policy._captions(obs_batch, m, training=False)
+
+        for cap in selected_eval_caps:
+            if cap not in self._contexts:
+                self._contexts[cap] = policy._context(cap, self._device)[0].detach().cpu()
+        guidance_v = float(policy_cfg.guidance_scale)
+        guidance_a = (
+            guidance_v if policy_cfg.guidance_scale_action is None else float(policy_cfg.guidance_scale_action)
+        )
+        if (guidance_v != 1.0 or guidance_a != 1.0) and "" not in self._contexts:
+            self._contexts[""] = policy._context("", self._device)[0].detach().cpu()
+
+        vid_cond_parts: list[dict[str, torch.Tensor]] = []
+        for s in range(0, m, batch_size):
+            e = min(s + batch_size, m)
+            vids = torch.stack(
+                [
+                    packing.materialize_video(
+                        cams_m[i],
+                        None,
+                        self._device,
+                        layout=policy_cfg.camera_layout,
+                        canvas_hw=policy_cfg.canvas_hw,
+                    )
+                    for i in range(s, e)
+                ]
+            )
+            part = policy.packer.pack_video(policy_cfg, policy.frozen.video_vae, vids, targets=False)
+            vid_cond_parts.append({k: v.detach().cpu() for k, v in part.items()})
+        vid_cond_all = {
+            k: torch.cat([p[k] for p in vid_cond_parts], dim=0) for k in vid_cond_parts[0]
+        }
+
+        depth_cond_all: dict[str, torch.Tensor] | None = None
+        if getattr(policy_cfg, "use_wrist_depth", False):
+            d_part = policy._depth_conditioning(obs_batch, list(range(m)), self._device, apply_dropout=False)
+            depth_cond_all = {k: v.detach().cpu() for k, v in d_part.items()}
+
+        ck = f"x_{policy.modality}_cond"
+        d_act = int(policy_cfg.action_dim)
+        row_vids: list[torch.Tensor] = []
+        row_vid_ids: list[torch.Tensor] = []
+        row_acts: list[torch.Tensor] = []
+        row_act_ids: list[torch.Tensor] = []
+        row_depths: list[torch.Tensor] = []
+        row_depth_ids: list[torch.Tensor] = []
+        row_caps: list[str] = []
+
+        def append_row(v_loc: int, d_loc: int | None, st_1: torch.Tensor, pa_1: torch.Tensor | None, cap: str) -> int:
+            r_idx = len(row_caps)
+            row_vids.append(vid_cond_all["x_video_cond"][v_loc : v_loc + 1])
+            row_vid_ids.append(vid_cond_all["x_video_cond_ids"][v_loc : v_loc + 1])
+            act_p = policy.packer.pack_actions(
+                policy_cfg,
+                st_1.to(self._device),
+                pa_1.to(self._device) if pa_1 is not None else None,
+                targets=False,
+            )
+            row_acts.append(act_p[ck].detach().cpu())
+            row_act_ids.append(act_p[f"{ck}_ids"].detach().cpu())
+            if depth_cond_all is not None and d_loc is not None:
+                row_depths.append(depth_cond_all["x_depth_cond"][d_loc : d_loc + 1])
+                row_depth_ids.append(depth_cond_all["x_depth_cond_ids"][d_loc : d_loc + 1])
+            row_caps.append(cap)
+            return r_idx
+
+        anchor_row_map: dict[int, int] = {}
+        factor_rows: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for anchor, donor, factor in contrasts:
+            a_loc = idx_to_local[anchor]
+            d_loc = idx_to_local[donor]
+            if anchor not in anchor_row_map:
+                anchor_row_map[anchor] = append_row(
+                    a_loc,
+                    a_loc if depth_cond_all is not None else None,
+                    states_cpu[a_loc : a_loc + 1],
+                    past_cpu[a_loc : a_loc + 1] if past_cpu is not None else None,
+                    selected_eval_caps[a_loc],
+                )
+            anch_r = anchor_row_map[anchor]
+
+            v_src = d_loc if factor == "image" else a_loc
+            dep_src = (d_loc if factor == "depth" else a_loc) if depth_cond_all is not None else None
+            st_swap = states_cpu[a_loc : a_loc + 1].clone()
+            pa_swap = past_cpu[a_loc : a_loc + 1].clone() if past_cpu is not None else None
+            if factor == "state":
+                st_swap[:, :, :d_act] = states_cpu[d_loc : d_loc + 1, :, :d_act]
+                if pa_swap is not None and past_cpu is not None:
+                    pa_swap = past_cpu[d_loc : d_loc + 1].clone()
+            elif factor == "velocity":
+                st_swap[:, :, d_act : 2 * d_act] = states_cpu[d_loc : d_loc + 1, :, d_act : 2 * d_act]
+            elif factor == "torque":
+                st_swap[:, :, 2 * d_act : 3 * d_act] = states_cpu[d_loc : d_loc + 1, :, 2 * d_act : 3 * d_act]
+
+            swap_r = append_row(v_src, dep_src, st_swap, pa_swap, selected_eval_caps[a_loc])
+            factor_rows[factor].append((anch_r, swap_r))
+
+        cap_groups: dict[int, list[int]] = defaultdict(list)
+        for r_i, cap in enumerate(row_caps):
+            cap_groups[int(self._contexts[cap].shape[1])].append(r_i)
+
+        for r_idxs in cap_groups.values():
+            for s in range(0, len(r_idxs), batch_size):
+                sub = r_idxs[s : s + batch_size]
+                cond_cpu = {
+                    "x_video_cond": torch.cat([row_vids[i] for i in sub], dim=0),
+                    "x_video_cond_ids": torch.cat([row_vid_ids[i] for i in sub], dim=0),
+                    ck: torch.cat([row_acts[i] for i in sub], dim=0),
+                    f"{ck}_ids": torch.cat([row_act_ids[i] for i in sub], dim=0),
+                }
+                if row_depths:
+                    cond_cpu["x_depth_cond"] = torch.cat([row_depths[i] for i in sub], dim=0)
+                    cond_cpu["x_depth_cond_ids"] = torch.cat([row_depth_ids[i] for i in sub], dim=0)
+                self._swap_batches.append((cond_cpu, [row_caps[i] for i in sub], sub))
+
+        n_pred = policy.packer.predicted_latent_frames(policy_cfg)
+        noise_rng = torch.Generator().manual_seed(int(policy_cfg.inference_seed))
+        drawn_video = torch.randn(
+            1, packing.LATENT_CHANNELS, n_pred, *policy_cfg.future_latent_hw, generator=noise_rng
+        )
+        drawn_action = torch.randn(1, policy_cfg.action_dim, policy_cfg.chunk_size, generator=noise_rng)
+        x_video_0, x_video_ids = batched_prc_vid(drawn_video, policy.packer.predicted_video_times(policy_cfg, 1))
+        x_video_ids = packing.future_grid_ids(policy_cfg, x_video_ids)
+        x_action_0, x_action_ids = batched_prc_audio(
+            drawn_action, times_to_ids(policy.packer.action_times(policy_cfg, 1))
+        )
+
+        self._swap_video_0 = x_video_0.float().cpu()
+        self._swap_video_ids = x_video_ids.cpu()
+        self._swap_action_0 = x_action_0.float().cpu()
+        self._swap_action_ids = x_action_ids.cpu()
+        self._swap_factor_rows = {f: factor_rows[f] for f in _SWAP_FACTORS_ORDER if factor_rows.get(f)}
+        self._swap_num_rows = len(row_caps)
+
+        counts_str = ", ".join(f"{f}={len(pairs)}" for f, pairs in self._swap_factor_rows.items())
+        logging.info(
+            f"[VAL_SWAP] Pre-packed Option-A input swap: {len(contrasts)} contrasts ({counts_str}), "
+            f"{self._swap_num_rows} rows across {len(self._swap_batches)} batches of <={batch_size}"
         )
 
     def _decode_camera_windows(
@@ -383,6 +738,7 @@ class ValLoss:
                 loss_actor_sum += float(losses["loss"].item()) * w
                 action_mse_sum += float(losses["action_mse"].item()) * w
                 video_mse_sum += float(losses["video_mse"].item()) * w
+            swap_metrics = self._eval_quick_input_swap(policy)
         finally:
             policy.train(was_training)
 
@@ -390,4 +746,106 @@ class ValLoss:
             "val_loss_actor": loss_actor_sum,
             "val_action_mse": action_mse_sum,
             "val_video_mse": video_mse_sum,
+            **swap_metrics,
         }
+
+    def _eval_quick_input_swap(self, policy) -> dict[str, float]:
+        if (
+            not self._swap_batches
+            or self._swap_video_0 is None
+            or self._swap_video_ids is None
+            or self._swap_action_0 is None
+            or self._swap_action_ids is None
+        ):
+            return {}
+
+        policy_cfg = self._policy_cfg
+        dev = self._device
+        mdt = policy.dtype_
+        m = policy.modality
+        ak, ck = f"x_{m}", f"x_{m}_cond"
+        guidance = {
+            "x_video": float(policy_cfg.guidance_scale),
+            ak: (
+                float(policy_cfg.guidance_scale)
+                if policy_cfg.guidance_scale_action is None
+                else float(policy_cfg.guidance_scale_action)
+            ),
+        }
+        use_cfg = any(g != 1.0 for g in guidance.values())
+
+        all_chunks = torch.empty(
+            (self._swap_num_rows, policy_cfg.chunk_size, policy_cfg.action_dim), dtype=torch.float32
+        )
+        for cond_cpu, group_caps, row_idxs in self._swap_batches:
+            b = len(row_idxs)
+            flow = {
+                "x_video": self._swap_video_0.expand(b, -1, -1).clone().to(dev),
+                ak: self._swap_action_0.expand(b, -1, -1).clone().to(dev),
+            }
+            fixed: dict[str, torch.Tensor] = {
+                "x_video_ids": self._swap_video_ids.expand(b, -1, -1).to(dev),
+                f"{ak}_ids": self._swap_action_ids.expand(b, -1, -1).to(dev),
+                "x_video_cond": cond_cpu["x_video_cond"].to(dev, mdt),
+                "x_video_cond_ids": cond_cpu["x_video_cond_ids"].to(dev),
+                "x_video_cond_timesteps": torch.zeros(b, cond_cpu["x_video_cond"].shape[1], device=dev),
+                ck: cond_cpu[ck].to(dev, mdt),
+                f"{ck}_ids": cond_cpu[f"{ck}_ids"].to(dev),
+                f"{ck}_timesteps": torch.zeros(b, cond_cpu[ck].shape[1], device=dev),
+                "vector": torch.zeros(b, VEC_DIM, device=dev, dtype=mdt),
+            }
+            if "x_depth_cond" in cond_cpu:
+                fixed["x_depth_cond"] = cond_cpu["x_depth_cond"].to(dev, mdt)
+                fixed["x_depth_cond_ids"] = cond_cpu["x_depth_cond_ids"].to(dev)
+
+            ctx = torch.cat([self._contexts[c] for c in group_caps], dim=0).to(dev, mdt)
+            ctx_ids = packing.pack_text(ctx, VEC_DIM)["ctx_ids"]
+            ctx_c = (ctx, ctx_ids)
+            if use_cfg:
+                uc = self._contexts[""].expand(b, -1, -1).contiguous().to(dev, mdt)
+                uc_ids = packing.pack_text(uc, VEC_DIM)["ctx_ids"]
+                ctx_uc = (uc, uc_ids)
+            else:
+                ctx_uc = None
+
+            def predict(samples: dict[str, torch.Tensor], t) -> dict[str, torch.Tensor]:
+                t_f = float(t) / 1000.0 if isinstance(t, torch.Tensor) and not t.is_floating_point() else float(t)
+                timesteps = {
+                    "x_video_timesteps": torch.full((b, samples["x_video"].shape[1]), t_f, device=dev),
+                    f"{ak}_timesteps": torch.full((b, policy_cfg.chunk_size), t_f, device=dev),
+                }
+                model_in = {k: v.to(mdt) for k, v in samples.items()}
+                if ctx_uc is None:
+                    pred = policy.dit(
+                        **model_in,
+                        **fixed,
+                        **timesteps,
+                        ctx=ctx_c[0],
+                        ctx_ids=ctx_c[1],
+                        timesteps_ctx=torch.zeros(ctx_c[0].shape[:2], device=dev),
+                    )
+                    pred = {k: pred[k] for k in model_in}
+                else:
+                    pred = sampling.cfg_two_pass(policy.dit, model_in, fixed, timesteps, ctx_uc, ctx_c, guidance)
+                return {k: v.float() for k, v in pred.items()}
+
+            if policy_cfg.sampler == "cosmos_unipc":
+                out = sampling.cosmos_unipc_order2(
+                    flow, predict, n_steps=policy_cfg.num_inference_steps, shift=policy_cfg.sampler_shift
+                )
+            else:
+                out = sampling.euler(
+                    flow, predict, n_steps=policy_cfg.num_inference_steps, alpha=policy_cfg.sampler_shift
+                )
+
+            chunks = policy._flip(out[ak].float() / policy_cfg.action_scale).cpu()
+            all_chunks[torch.tensor(row_idxs, dtype=torch.long)] = chunks
+
+        metrics: dict[str, float] = {}
+        for factor, row_pairs in self._swap_factor_rows.items():
+            rms_vals = [
+                float((all_chunks[swap_r] - all_chunks[anch_r]).square().mean().sqrt().item())
+                for anch_r, swap_r in row_pairs
+            ]
+            metrics[f"val_swap_{factor}"] = float(np.mean(rms_vals))
+        return metrics

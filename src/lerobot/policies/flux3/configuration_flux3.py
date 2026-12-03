@@ -132,11 +132,18 @@ class Flux3Config(PreTrainedConfig):
     video_position_fps: float | None = 24.0
     history_snapshots: int = 1
     # History only (fork): the future clip keeps every k-th frame and is encoded on its own canvas
-    # (None = canvas_hw). Its spatial ids stay in snapshot-grid units.
+    # (None = canvas_hw, or the single camera's slice when future_cameras selects one camera).
     future_video_stride: int = 1
     future_canvas_hw: tuple[int, int] | None = None
-    # History only (fork): frames between the n_obs_steps observations (snapshot + state token each).
+    future_cameras: list[str] | None = None
+    # History only (fork): frames between the n_obs_steps observations, or explicit non-uniform frame
+    # offsets relative to 0 (e.g. [-120, -60, -30, -12, -4, 0]), plus optional per-camera snapshot offsets.
     obs_stride: int = 1
+    obs_offsets_frames: list[int] | None = None
+    camera_snapshot_offsets_frames: dict[str, list[int]] | None = None
+    # History only (fork): project [pos, vel, torque] as 3 separate conditioning tokens per timestamp
+    # (l = -1, -2, -3) with independent Linear(action_dim, hidden_size, bias=True) heads.
+    split_state_tokens: bool = False
     # Optional bootstrap statistics for exporting processors; never read by the model.
     # Action quantiles may be per-channel [D] or per-timestep [chunk_size, D] (anchor deltas).
     normalization_stats: dict[str, dict[str, list[float] | list[list[float]]]] | None = None
@@ -280,11 +287,58 @@ class Flux3Config(PreTrainedConfig):
             raise ValueError("training timestep width and shift must be positive")
         if self.video_logit_std <= 0 or self.normalization_clip <= 0:
             raise ValueError("video_logit_std and normalization_clip must be positive")
+        if self.obs_offsets_frames is not None:
+            self.obs_offsets_frames = [int(o) for o in self.obs_offsets_frames]
+            if (
+                not self.obs_offsets_frames
+                or self.obs_offsets_frames[-1] != 0
+                or any(a >= b for a, b in zip(self.obs_offsets_frames, self.obs_offsets_frames[1:], strict=False))
+            ):
+                raise ValueError(
+                    f"obs_offsets_frames must be strictly ascending integers ending at 0, got {self.obs_offsets_frames!r}"
+                )
+            if len(self.obs_offsets_frames) != self.n_obs_steps:
+                raise ValueError(
+                    f"len(obs_offsets_frames) ({len(self.obs_offsets_frames)}) must equal n_obs_steps ({self.n_obs_steps})"
+                )
+        if self.camera_snapshot_offsets_frames is not None:
+            self.camera_snapshot_offsets_frames = {
+                str(cam): [int(o) for o in offs] for cam, offs in self.camera_snapshot_offsets_frames.items()
+            }
+            for cam, offs in self.camera_snapshot_offsets_frames.items():
+                if (
+                    not offs
+                    or offs[-1] > 0
+                    or any(a >= b for a, b in zip(offs, offs[1:], strict=False))
+                ):
+                    raise ValueError(
+                        f"camera_snapshot_offsets_frames[{cam!r}] must be non-empty strictly ascending non-positive ints, got {offs!r}"
+                    )
+            union_img = sorted({o for offs in self.camera_snapshot_offsets_frames.values() for o in offs})
+            if not union_img or union_img[-1] != 0:
+                raise ValueError(
+                    f"camera_snapshot_offsets_frames union must include current frame 0, got {union_img!r}"
+                )
+        if self.future_cameras is not None:
+            self.future_cameras = [str(c) for c in self.future_cameras]
+            if not self.future_cameras or len(set(self.future_cameras)) != len(self.future_cameras):
+                raise ValueError(f"future_cameras must be a non-empty list of distinct camera keys, got {self.future_cameras!r}")
         if self.conditioning == "history":
-            if not 1 <= self.history_snapshots <= self.n_obs_steps:
+            if self.camera_snapshot_offsets_frames is None and not 1 <= self.history_snapshots <= self.n_obs_steps:
                 raise ValueError("History conditioning requires 1 <= history_snapshots <= n_obs_steps")
-            if self.chunk_size < 17:
+            own_future = (
+                self.future_video_stride != 1
+                or self.future_canvas_hw is not None
+                or self.future_cameras is not None
+            )
+            if not own_future and self.chunk_size < 17:
                 raise ValueError("Independent future-video encoding needs at least 17 frames")
+            kept_future = len(range(0, self.chunk_size, self.future_video_stride))
+            if own_future and not (kept_future == 1 or kept_future >= 9):
+                raise ValueError(
+                    f"Future video VAE encode_task requires 1 or >= 9 strided frames, got {kept_future} "
+                    f"(chunk_size={self.chunk_size}, future_video_stride={self.future_video_stride})"
+                )
             if self.use_relative_actions or self.gripper_flip_dims:
                 raise ValueError(
                     "History processors own the action representation; do not combine with state-relative actions or gripper flips"
@@ -293,6 +347,17 @@ class Flux3Config(PreTrainedConfig):
                 raise ValueError(
                     "History processors own range normalization; processor mapping must be IDENTITY"
                 )
+        elif (
+            self.obs_offsets_frames is not None
+            or self.camera_snapshot_offsets_frames is not None
+            or self.future_cameras is not None
+            or self.split_state_tokens
+        ):
+            raise ValueError(
+                "obs_offsets_frames, camera_snapshot_offsets_frames, future_cameras, and split_state_tokens require history conditioning"
+            )
+        if self.split_state_tokens and self.condition_on_past_actions:
+            raise ValueError("split_state_tokens cannot be combined with condition_on_past_actions")
         if self.conditioning == "frame" and self.n_obs_steps != 1:
             raise ValueError("flux3 conditions on a single observation frame: n_obs_steps must be 1")
         if self.chunk_size < 1 or not 1 <= self.n_action_steps <= self.chunk_size:
@@ -331,13 +396,26 @@ class Flux3Config(PreTrainedConfig):
 
     @property
     def obs_offsets(self) -> list[int]:
-        """Frames of the observations relative to the current one, e.g. [-60, -30, 0]."""
+        """Frames of the proprioceptive observations relative to the current one, e.g. [-120, -60, -30, -12, -4, 0]."""
+        if self.obs_offsets_frames is not None:
+            return list(self.obs_offsets_frames)
         return [(i - (self.n_obs_steps - 1)) * self.obs_stride for i in range(self.n_obs_steps)]
 
     @property
+    def image_obs_offsets(self) -> list[int]:
+        """Sorted frame offsets of the gathered image observations relative to the current one."""
+        if self.camera_snapshot_offsets_frames is not None:
+            return sorted({int(o) for offs in self.camera_snapshot_offsets_frames.values() for o in offs})
+        return self.obs_offsets
+
+    @property
+    def n_image_obs_steps(self) -> int:
+        return len(self.image_obs_offsets) if self.conditioning == "history" else 1
+
+    @property
     def window_frames(self) -> int:
-        """Frame: one observed frame + targets. History: observations + independently encoded future."""
-        return self.chunk_size + (self.n_obs_steps if self.conditioning == "history" else 1)
+        """Frame: one observed frame + targets. History: image observations + independently encoded future."""
+        return self.chunk_size + (self.n_image_obs_steps if self.conditioning == "history" else 1)
 
     @property
     def content_hw(self) -> tuple[int, int]:
@@ -352,10 +430,17 @@ class Flux3Config(PreTrainedConfig):
         return packing.latent_hw(self.content_hw)
 
     @property
+    def future_camera_order(self) -> list[str]:
+        return list(self.future_cameras) if self.future_cameras is not None else self.camera_order
+
+    @property
     def future_latent_hw(self) -> tuple[int, int]:
-        if self.future_canvas_hw is None:
-            return self.latent_hw
-        return packing.latent_hw(tuple(self.future_canvas_hw))
+        if self.future_canvas_hw is not None:
+            return packing.latent_hw(tuple(self.future_canvas_hw))
+        if self.future_cameras is not None and len(self.future_cameras) < len(self.camera_order):
+            _, cam_lat_hw, _ = packing.camera_canvas_bounds(self, self.future_cameras[0])
+            return cam_lat_hw
+        return self.latent_hw
 
     @property
     def camera_order(self) -> list[str]:
@@ -466,6 +551,29 @@ class Flux3Config(PreTrainedConfig):
             if len(self.wrist_depth_cam_to_tool_t) != 3:
                 raise ValueError("wrist_depth_cam_to_tool_t must be a 3-vector")
             wrist_camera_grid(self)
+        if self.camera_snapshot_offsets_frames is not None:
+            if set(self.camera_snapshot_offsets_frames) != set(cams):
+                raise ValueError(
+                    f"camera_snapshot_offsets_frames keys {sorted(self.camera_snapshot_offsets_frames)} "
+                    f"must match camera_order {cams}"
+                )
+            for cam in cams:
+                packing.camera_canvas_bounds(self, cam)
+        if self.future_cameras is not None:
+            unknown_fut = [c for c in self.future_cameras if c not in cams]
+            if unknown_fut:
+                raise ValueError(f"future_cameras {unknown_fut} not in camera_order {cams}")
+            if len(self.future_cameras) != len(cams):
+                if len(self.future_cameras) != 1:
+                    raise ValueError(
+                        f"Partial future_cameras currently supports 1 camera or all cameras, got {self.future_cameras}"
+                    )
+                packing.camera_canvas_bounds(self, self.future_cameras[0])
+        if self.split_state_tokens and state_dim != 3 * self.action_dim:
+            raise ValueError(
+                f"split_state_tokens=True requires state_dim == 3 * action_dim ([pos, vel, torque]), "
+                f"got state_dim={state_dim}, action_dim={self.action_dim}"
+            )
 
     @property
     def wrist_depth_in_dim(self) -> int | None:
@@ -498,7 +606,7 @@ class Flux3Config(PreTrainedConfig):
     @property
     def image_observation_delta_indices(self) -> list[int]:
         return (
-            self.obs_offsets + list(range(1, self.chunk_size + 1))
+            self.image_obs_offsets + list(range(1, self.chunk_size + 1))
             if self.conditioning == "history"
             else list(range(self.window_frames))
         )

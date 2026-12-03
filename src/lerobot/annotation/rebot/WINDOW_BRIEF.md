@@ -30,6 +30,9 @@ Two points the earlier passes got wrong:
 | `signals.csv` | the same numbers per frame |
 | `labels_prev.json` | only in a repeat pass: the labels to start from |
 
+A root can have still stretches spliced out (the arm sat for 3 s or more; listed in the root's README): the frames
+jump a little there (a hand or an object can change between two frames). Label across such a point as one motion.
+
 Look at ALL sheets. The holds are a proposal for where an object is gripped; check each against the frames (a hold
 can be a failed grasp, a push with closed fingers, or two grasps merged). The list also misses holds: a nut pinched
 loosely at the fingertips shows no torque (the command equals the position), so fingers that stay nearly shut (around

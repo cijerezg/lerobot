@@ -812,11 +812,24 @@ def assemble_frame_history(
     out: dict[str, torch.Tensor] = {}
 
     if frame_keys:
-        slot_frames = [dataset[max(global_idx - o, ep_start)] for o in offsets]
+        per_key_offsets = {
+            key: (
+                memory_cfg.history_offsets_frames_for_key(key, fps)
+                if hasattr(memory_cfg, "history_offsets_frames_for_key")
+                else offsets
+            )
+            for key in frame_keys
+        }
+        unique_offsets = sorted({o for offs in per_key_offsets.values() for o in offs}, reverse=True)
+        frames_by_offset = {o: dataset[max(global_idx - o, ep_start)] for o in unique_offsets}
         for key in frame_keys:
+            key_offs = per_key_offsets[key]
+            if not key_offs:
+                continue
             # history_keys are canonical roles; the columns carry the camera's own name.
             column = dataset_camera_key(dataset, key)
-            if column not in slot_frames[0]:
+            first_frame = frames_by_offset[key_offs[0]]
+            if column not in first_frame:
                 # Once per key, not once per frame: a rig that simply lacks one of the
                 # run's cameras (ReBot has no external_1) would otherwise emit this for
                 # every sampled frame and bury the failure you are actually reading for.
@@ -828,7 +841,7 @@ def assemble_frame_history(
                         f"[probe] history key {key!r} is not a dataset column — window omitted."
                     )
                 continue
-            out[f"history.{key}"] = torch.stack([f[column] for f in slot_frames]).unsqueeze(0)
+            out[f"history.{key}"] = torch.stack([frames_by_offset[o][column] for o in key_offs]).unsqueeze(0)
 
     root = depth_root if depth_root is not None else dataset.root
     for key in depth_keys:

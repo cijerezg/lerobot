@@ -23,10 +23,9 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _END_EPISODE = "end_episode"
-_REWARD_TERMS = ("progress", "time", "torque", "table", "drop")
+_STAGE_TERMS = ("time", "reach", "contact", "lift", "move", "place")
 _TORQUE_THRESHOLD = np.array((1.5, 3.5, 2.5, 0.5, 0.5, 0.5), dtype=np.float64)
 _JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw", "wrist_roll")
-_REWARD_PLACED = 2.0
 _WHITE, _GREY, _GREEN, _RED, _YELLOW, _CYAN = (
     (255, 255, 255),
     (170, 170, 170),
@@ -62,13 +61,17 @@ def write_reward_video(
     tile_h: int = 360,
     curve_h: int = 120,
 ) -> bool:
-    """Compose ``top | wrist`` with the live 5-term RL reward HUD, timeline strip, and scrolling curves."""
+    """Compose ``top | wrist`` with the live staged RL reward HUD, timeline strip, and scrolling curves."""
     top_path, wrist_path, out_path = Path(top_path), Path(wrist_path), Path(out_path)
     if not rows or not top_path.is_file() or not wrist_path.is_file():
         return False
+    if "reach" not in rows[0] or "place" not in rows[0]:
+        from lerobot.robots.rebot_b601_sim.rewards import rescore_rows
+
+        rows = rescore_rows(rows, dt=1.0 / max(fps, 1))
     n_rows = len(rows)
-    sums = {k: np.cumsum([float(r[k]) for r in rows]) for k in (*_REWARD_TERMS, "reward")}
-    sums["cost"] = sums["time"] + sums["torque"] + sums["table"] + sums["drop"]
+    sums = {k: np.cumsum([float(r.get(k, 0.0)) for r in rows]) for k in (*_STAGE_TERMS, "reward")}
+    sums["bonus"] = sums["contact"] + sums["lift"] + sums["move"] + sums["place"]
     potentials = np.array([float(r["potential"]) for r in rows], dtype=np.float64)
     peak_pot = np.maximum.accumulate(potentials)
 
@@ -89,13 +92,16 @@ def write_reward_video(
                 timeline_base = np.zeros((tl_h, w, 3), dtype=np.uint8)
                 timeline_base[2:14, :] = (40, 40, 40)
                 for i, r in enumerate(rows):
+                    d_tip_i = r.get("d_tip_m")
                     c = (
-                        (230, 200, 40)
-                        if r["drop"]
-                        else (220, 50, 50)
-                        if (r["torque"] or r["table"])
-                        else (60, 200, 60)
-                        if r["progress"] > 0.5 * _REWARD_PLACED
+                        (255, 215, 60)
+                        if r.get("place", 0.0) > 0
+                        else (60, 220, 90)
+                        if r.get("lift", 0.0) > 0
+                        else (230, 200, 50)
+                        if r.get("contact", 0.0) > 0
+                        else (60, 175, 220)
+                        if (d_tip_i is not None and float(d_tip_i) <= 0.05)
                         else None
                     )
                     if c is not None:
@@ -104,7 +110,7 @@ def write_reward_video(
                         timeline_base[2:14, x0:x1] = c
 
                 curves_base = np.full((curve_h, w, 3), 20, dtype=np.uint8)
-                series = ((sums["reward"], _WHITE), (sums["progress"], _GREEN), (sums["cost"], _RED))
+                series = ((sums["reward"], _WHITE), (sums["reach"], _CYAN), (sums["bonus"], _GREEN))
                 lo = min(float(s.min()) for s, _ in series)
                 hi = max(float(s.max()) for s, _ in series)
                 span = max(hi - lo, 1e-3)
@@ -117,7 +123,7 @@ def write_reward_video(
                     cv2.polylines(curves_base, [pts], False, color, 2, cv2.LINE_AA)
                 _put_text(
                     curves_base,
-                    f"{hi:+.2f}   white = RL return, green = progress (dPhi), red = costs",
+                    f"{hi:+.2f}   white = RL return, cyan = reach (-d), green = stage bonus",
                     15,
                     _GREY,
                     0.42,
@@ -135,13 +141,14 @@ def write_reward_video(
             ratio, joint = float(ratio_arr[worst_j]), _JOINTS[worst_j]
             lookback = max(fps, 1)
             last_s = float(sums["reward"][idx] - (sums["reward"][idx - lookback] if idx >= lookback else 0.0))
-            cost_now = bool(r["torque"] or r["table"] or r["drop"])
+            bonus_now = float(r.get("bonus", 0.0)) > 0.0
             subtask_str = f"   [{r['subtask']}]" if r.get("subtask") else ""
             status_str = "   PLACED" if r.get("success") else ("   OFF DESK" if r.get("done") else "")
             if objects:
                 obj_name, o = min(objects.items(), key=lambda kv: (bool(kv[1]["placed"]), float(kv[1]["d_tip_m"])))
+                off_tbl_str = f"   off_tbl {bool(o['off_table'])}" if "off_table" in o else ""
                 obj_line = (
-                    f"{obj_name}: tip {o['d_tip_m'] * 100:.1f} cm   fingers {o['fingers']}/2   "
+                    f"{obj_name}: tip {o['d_tip_m'] * 100:.1f} cm   fingers {o['fingers']}/2{off_tbl_str}   "
                     f"lift {o['lift_m'] * 100:+.1f} cm   to place {o['d_goal_m'] * 100:.1f} cm   "
                     f"placed {placed}/{len(objects)}"
                 )
@@ -152,18 +159,18 @@ def write_reward_video(
                 ((title or out_path.stem) + subtask_str, _CYAN),
                 (
                     f"t {r['t']:5.2f} s   return {sums['reward'][idx]:+.3f}   last 1s {last_s:+.3f}   "
-                    f"potential {r['potential']:.3f} (peak {peak_pot[idx]:.3f}){status_str}",
+                    f"stage {r['potential']:.3f} (peak {peak_pot[idx]:.3f}){status_str}",
                     _WHITE,
                 ),
                 (
-                    "   ".join(f"{name} {round(float(sums[name][idx]), 3) + 0.0:+.3f}" for name in _REWARD_TERMS),
-                    _RED if cost_now else _GREEN,
+                    "   ".join(f"{name} {round(float(sums[name][idx]), 3) + 0.0:+.3f}" for name in _STAGE_TERMS),
+                    _GREEN if bonus_now else _WHITE,
                 ),
                 (obj_line, _YELLOW),
                 (
-                    f"table {r['table_n']:.0f} N   contact torque {ratio:.1f}x thresh ({joint})   "
+                    f"diag (0 cost): table {r['table_n']:.0f} N   contact trq {ratio:.1f}x ({joint})   "
                     f"touching: {', '.join(r['arm_touch']) or '-'}",
-                    _RED if cost_now else _GREY,
+                    _GREY,
                 ),
             ]
             text_band = np.zeros((text_h, w, 3), dtype=np.uint8)

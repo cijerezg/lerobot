@@ -33,7 +33,7 @@ Pipeline for one training window (``chunk + 1`` frames: 1 conditioning + ``chunk
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -489,14 +489,34 @@ def pack_history_actions(
     *,
     targets: bool = True,
     stride: int = 1,
+    obs_offsets: Sequence[int] | None = None,
+    split_state_tokens: bool = False,
 ) -> dict[str, Tensor]:
-    """Unscaled state history, optionally concatenated with past actions, on the conditioning layer."""
+    """Unscaled state history, optionally concatenated with past actions or split into [pos, vel, torque]."""
     b, history, _ = states.shape
-    values = states if past_actions is None else torch.cat([past_actions, states], -1)
-    times = ((torch.arange(history).float() - (history - 1)) * stride / fps).expand(b, -1)
-    cond, cond_ids = batched_prc_audio(
-        values.transpose(1, 2), times_to_ids(times), torch.full((b, 1), -1, dtype=torch.long)
-    )
+    if obs_offsets is not None:
+        if len(obs_offsets) != history:
+            raise ValueError(f"obs_offsets length {len(obs_offsets)} != state history length {history}")
+        times_1d = torch.tensor(obs_offsets, dtype=torch.float32, device=states.device) / fps
+    else:
+        times_1d = (torch.arange(history, device=states.device).float() - (history - 1)) * stride / fps
+    if split_state_tokens:
+        if past_actions is not None:
+            raise ValueError("split_state_tokens cannot be combined with past_actions")
+        if states.shape[-1] % 3 != 0:
+            raise ValueError(f"split_state_tokens requires state width divisible by 3, got {states.shape[-1]}")
+        d_group = states.shape[-1] // 3
+        cond = states.reshape(b, history, 3, d_group).reshape(b, history * 3, d_group)
+        t_ids = times_to_ids(times_1d).repeat_interleave(3)
+        l_ids = torch.tensor([-1, -2, -3], dtype=torch.int64, device=states.device).repeat(history)
+        zeros = torch.zeros_like(t_ids)
+        cond_ids = torch.stack([t_ids, zeros, zeros, l_ids], dim=-1).unsqueeze(0).expand(b, -1, -1).contiguous()
+    else:
+        values = states if past_actions is None else torch.cat([past_actions, states], -1)
+        times = times_1d.expand(b, -1)
+        cond, cond_ids = batched_prc_audio(
+            values.transpose(1, 2), times_to_ids(times), torch.full((b, 1), -1, dtype=torch.long)
+        )
     result = {f"x_{modality}_cond": cond, f"x_{modality}_cond_ids": cond_ids}
     if not targets:
         return result
@@ -606,7 +626,77 @@ def frame_pack_actions(
     )
 
 
+def camera_canvas_bounds(config: Flux3Config, camera_key: str) -> tuple[slice, tuple[int, int], int]:
+    """Return ``(pixel_w_slice, (lat_h, lat_w_cam), lat_w_offset)`` for ``camera_key`` on the canvas."""
+    cameras = config.camera_order
+    if camera_key not in cameras:
+        raise ValueError(f"camera {camera_key!r} not in camera_order {cameras}")
+    _, cw = config.canvas_hw
+    lat_h, lat_w = config.latent_hw
+    if config.camera_layout == "single":
+        return slice(0, cw), (lat_h, lat_w), 0
+    if config.camera_layout == "side_by_side":
+        n_cams = len(cameras)
+        cam_idx = cameras.index(camera_key)
+        if cw % n_cams != 0 or lat_w % n_cams != 0 or (cw // n_cams) % SPATIAL_DOWNSAMPLE != 0:
+            raise ValueError(
+                f"Per-camera packing requires canvas width {cw} divisible by {n_cams} * {SPATIAL_DOWNSAMPLE}"
+            )
+        px_w = cw // n_cams
+        cam_lat_w = lat_w // n_cams
+        return slice(cam_idx * px_w, (cam_idx + 1) * px_w), (lat_h, cam_lat_w), cam_idx * cam_lat_w
+    raise ValueError(
+        f"Per-camera packing supports 'single' or 'side_by_side' camera_layout, got {config.camera_layout!r}"
+    )
+
+
+def snapshot_segment_slices(config: Flux3Config) -> list[tuple[str, int, int, Tensor]]:
+    """Ordered ``(camera_key, image_slot_idx, offset_frames, token_indices)`` inside ``x_video_cond``."""
+    img_offsets = config.image_obs_offsets
+    cameras = config.camera_order
+    lat_h, lat_w = config.latent_hw
+    segments: list[tuple[str, int, int, Tensor]] = []
+    if config.camera_snapshot_offsets_frames is None:
+        history = len(img_offsets)
+        indices = (
+            [history - 1]
+            if config.history_snapshots == 1
+            else [round(j * (history - 1) / (config.history_snapshots - 1)) for j in range(config.history_snapshots)]
+        )
+        for s_pos, slot_idx in enumerate(indices):
+            base = s_pos * lat_h * lat_w
+            if config.camera_layout == "side_by_side":
+                w_cam = lat_w // len(cameras)
+                full_grid = torch.arange(lat_h * lat_w).reshape(lat_h, lat_w)
+                for c_idx, cam in enumerate(cameras):
+                    grid = base + full_grid[:, c_idx * w_cam : (c_idx + 1) * w_cam].reshape(-1)
+                    segments.append((cam, slot_idx, img_offsets[slot_idx], grid))
+            else:
+                segments.append((cameras[0], slot_idx, img_offsets[slot_idx], base + torch.arange(lat_h * lat_w)))
+        return segments
+
+    cursor = 0
+    for slot_idx, offset in enumerate(img_offsets):
+        active = [cam for cam in cameras if offset in config.camera_snapshot_offsets_frames[cam]]
+        if active == cameras:
+            full_grid = torch.arange(lat_h * lat_w).reshape(lat_h, lat_w)
+            for cam in cameras:
+                _, (_, cw_lat), w_off = camera_canvas_bounds(config, cam)
+                grid = cursor + full_grid[:, w_off : w_off + cw_lat].reshape(-1)
+                segments.append((cam, slot_idx, offset, grid))
+            cursor += lat_h * lat_w
+        else:
+            for cam in active:
+                _, (ch_lat, cw_lat), _ = camera_canvas_bounds(config, cam)
+                n_tok = ch_lat * cw_lat
+                segments.append((cam, slot_idx, offset, torch.arange(cursor, cursor + n_tok)))
+                cursor += n_tok
+    return segments
+
+
 def history_conditioning_channels(config: Flux3Config) -> int:
+    if config.split_state_tokens:
+        return config.action_dim
     return config.state_dim + (config.action_dim if config.condition_on_past_actions else 0)
 
 
@@ -621,7 +711,7 @@ def history_predicted_video_times(config: Flux3Config, batch: int) -> Tensor:
         return times_to_ids(repeat(frames.float() / config.fps, "t -> b t", b=batch))
     return video_time_ids(
         history_predicted_latent_frames(config),
-        latent_frames(config.n_obs_steps),
+        latent_frames(config.n_image_obs_steps),
         batch,
         fps=config.video_position_fps or config.fps,
     )
@@ -633,19 +723,80 @@ def history_action_times(config: Flux3Config, batch: int) -> Tensor:
 
 def future_grid_ids(config: Flux3Config, ids: Tensor) -> Tensor:
     """Spatial ids of the future clip in snapshot-grid units (cell centers): both grids cover one canvas."""
-    if config.future_canvas_hw is None:
+    if config.future_cameras is not None and len(config.future_cameras) == 1 and len(config.camera_order) > 1:
+        _, target_lat_hw, w_offset = camera_canvas_bounds(config, config.future_cameras[0])
+    else:
+        target_lat_hw, w_offset = config.latent_hw, 0
+    m_hw = config.future_latent_hw
+    if target_lat_hw == m_hw:
+        if w_offset == 0:
+            return ids
+        ids = ids.clone()
+        ids[..., 2] = ids[..., 2] + w_offset
         return ids
     ids = ids.double()
-    for axis, (n, m) in enumerate(zip(config.latent_hw, config.future_latent_hw, strict=True), start=1):
-        ids[..., axis] = (ids[..., axis] + 0.5) * n / m - 0.5
+    ids[..., 1] = (ids[..., 1] + 0.5) * target_lat_hw[0] / m_hw[0] - 0.5
+    ids[..., 2] = w_offset + (ids[..., 2] + 0.5) * target_lat_hw[1] / m_hw[1] - 0.5
     return ids
 
 
+@torch.no_grad()
+def pack_camera_snapshots(config: Flux3Config, vae: Any, videos: Tensor) -> dict[str, Tensor]:
+    """Encode non-uniform or per-camera history snapshots onto ``x_video_cond`` with real timestamps."""
+    b = videos.shape[0]
+    img_offsets = config.image_obs_offsets
+    cameras = config.camera_order
+    tokens, ids = [], []
+    if config.camera_snapshot_offsets_frames is None:
+        history = len(img_offsets)
+        indices = (
+            [history - 1]
+            if config.history_snapshots == 1
+            else [round(j * (history - 1) / (config.history_snapshots - 1)) for j in range(config.history_snapshots)]
+        )
+        for slot_idx in indices:
+            lat = torch.cat([vae.encode_task(v[None, :, slot_idx : slot_idx + 1].to(torch.bfloat16)).clone() for v in videos])
+            lat = lat[..., : config.latent_hw[0], : config.latent_hw[1]]
+            tok, pos = batched_prc_vid(lat, times_to_ids(torch.full((b, 1), img_offsets[slot_idx] / config.fps)))
+            tokens.append(tok)
+            ids.append(pos)
+    else:
+        for slot_idx, offset in enumerate(img_offsets):
+            active = [cam for cam in cameras if offset in config.camera_snapshot_offsets_frames[cam]]
+            t_id = times_to_ids(torch.full((b, 1), offset / config.fps))
+            if active == cameras:
+                lat = torch.cat([vae.encode_task(v[None, :, slot_idx : slot_idx + 1].to(torch.bfloat16)).clone() for v in videos])
+                lat = lat[..., : config.latent_hw[0], : config.latent_hw[1]]
+                tok, pos = batched_prc_vid(lat, t_id)
+                tokens.append(tok)
+                ids.append(pos)
+            else:
+                for cam in active:
+                    px_slice, cam_lat_hw, w_off = camera_canvas_bounds(config, cam)
+                    lat = torch.cat(
+                        [
+                            vae.encode_task(v[None, :, slot_idx : slot_idx + 1, :, px_slice].to(torch.bfloat16)).clone()
+                            for v in videos
+                        ]
+                    )
+                    lat = lat[..., : cam_lat_hw[0], : cam_lat_hw[1]]
+                    tok, pos = batched_prc_vid(lat, t_id)
+                    if w_off != 0:
+                        pos = pos.clone()
+                        pos[..., 2] = pos[..., 2] + w_off
+                    tokens.append(tok)
+                    ids.append(pos)
+    return {"x_video_cond": torch.cat(tokens, 1), "x_video_cond_ids": torch.cat(ids, 1)}
+
+
 def pack_future_video(config: Flux3Config, vae: Any, videos: Tensor) -> dict[str, Tensor]:
-    """Future clip at its own frame stride and canvas, encoded independently of the snapshots."""
-    clip = videos[:, :, config.n_obs_steps :]
+    """Future clip at its own frame stride, camera subset, and canvas, encoded independently of the snapshots."""
+    clip = videos[:, :, config.n_image_obs_steps :]
     if clip.shape[2] == config.chunk_size:  # the full window; otherwise the caller passed only the used frames
         clip = clip[:, :, :: config.future_video_stride]
+    if config.future_cameras is not None and len(config.future_cameras) == 1 and len(config.camera_order) > 1:
+        px_slice, _, _ = camera_canvas_bounds(config, config.future_cameras[0])
+        clip = clip[:, :, :, :, px_slice]
     b, c, t, h, w = clip.shape
     if config.future_canvas_hw is not None:
         frames = F.interpolate(
@@ -664,8 +815,36 @@ def pack_future_video(config: Flux3Config, vae: Any, videos: Tensor) -> dict[str
 
 @torch.no_grad()
 def history_pack_video(config: Flux3Config, vae: Any, videos: Tensor, *, targets: bool) -> dict[str, Tensor]:
-    own_future = config.future_video_stride != 1 or config.future_canvas_hw is not None
+    own_future = (
+        config.future_video_stride != 1
+        or config.future_canvas_hw is not None
+        or config.future_cameras is not None
+    )
+    custom_snapshots = (
+        config.camera_snapshot_offsets_frames is not None or config.obs_offsets_frames is not None
+    )
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=videos.device.type == "cuda"):
+        if custom_snapshots:
+            result = pack_camera_snapshots(config, vae, videos)
+            if targets:
+                if own_future:
+                    result.update(pack_future_video(config, vae, videos))
+                else:
+                    lat = torch.cat(
+                        [vae.encode_task(v[None, :, config.n_image_obs_steps :].to(torch.bfloat16)).clone() for v in videos]
+                    )
+                    lat = lat[..., : config.latent_hw[0], : config.latent_hw[1]]
+                    tok, pos = batched_prc_vid(
+                        lat,
+                        video_time_ids(
+                            lat.shape[2],
+                            latent_frames(config.n_image_obs_steps),
+                            videos.shape[0],
+                            fps=config.video_position_fps or config.fps,
+                        ),
+                    )
+                    result.update(x_video=tok, x_video_ids=pos)
+            return result
         result = pack_history_video(
             vae,
             videos,
@@ -698,6 +877,8 @@ def history_pack_actions(
         config.action_scale,
         targets=targets,
         stride=config.obs_stride,
+        obs_offsets=config.obs_offsets if config.obs_offsets_frames is not None else None,
+        split_state_tokens=config.split_state_tokens,
     )
 
 

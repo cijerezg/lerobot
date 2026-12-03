@@ -192,6 +192,7 @@ class Flux3Policy(PreTrainedPolicy):
             attn_mode=config.attn_mode,
             conditioning_channels=self.packer.conditioning_channels(config),
             depth_cond_in_dim=config.wrist_depth_in_dim,
+            split_cond_groups=3 if config.split_state_tokens else 1,
         )
 
     def _build_dit(self, config: Flux3Config) -> JointSingleSeq:
@@ -407,12 +408,17 @@ class Flux3Policy(PreTrainedPolicy):
         fresh_missing = expected.keys() - state.keys()
         depth_mod_was_fresh = "dit.depth_head.mod" in fresh_missing
         if fresh_missing:
-            emb, emb_cond = (
-                model.dit.emb_in[model.modality].weight,
-                model.dit.emb_in[f"{model.modality}_cond"].weight,
-            )
+            emb = model.dit.emb_in[model.modality].weight
+            emb_cond_mod = model.dit.emb_in[f"{model.modality}_cond"]
+            cond_in = int(getattr(emb_cond_mod, "in_features", None) or emb_cond_mod.weight.shape[1])
+            cond_groups = int(getattr(emb_cond_mod, "num_groups", 1))
             fresh = fresh_head_state_dict(
-                emb.shape[0], model.modality, emb.shape[1], model.config.head_init_seed, emb_cond.shape[1]
+                emb.shape[0],
+                model.modality,
+                emb.shape[1],
+                model.config.head_init_seed,
+                cond_in,
+                split_cond_groups=cond_groups,
             )
             if has_depth and model.dit.depth_head is not None:
                 fresh.update(
@@ -577,8 +583,8 @@ class Flux3Policy(PreTrainedPolicy):
         cfg = self.config
         cams = self._cameras(batch)  # (B, n_cams, T, 3, H, W)
         b, _, t = cams.shape[:3]
-        # fork: the caller may pass only the frames that are used (observations + every future_video_stride-th future frame)
-        used_frames = cfg.n_obs_steps + len(range(0, cfg.chunk_size, cfg.future_video_stride))
+        # fork: the caller may pass only the frames that are used (image observations + every future_video_stride-th future frame)
+        used_frames = cfg.n_image_obs_steps + len(range(0, cfg.chunk_size, cfg.future_video_stride))
         if t not in (cfg.window_frames, used_frames):
             raise ValueError(
                 f"training needs {cfg.window_frames} frames per camera (from observation_delta_indices) "
@@ -783,8 +789,8 @@ class Flux3Policy(PreTrainedPolicy):
         cams = self._cameras(batch)
         if cfg.conditioning == "frame":
             cams = cams[:, :, :1]  # frame checkpoints consume the current observation only
-        elif cams.shape[2] != cfg.n_obs_steps:
-            raise ValueError("History prediction needs exactly n_obs_steps image/state observations")
+        elif cams.shape[2] != cfg.n_image_obs_steps:
+            raise ValueError("History prediction needs exactly n_image_obs_steps image observations")
         states, past = self._conditioning_inputs(batch)
         captions = self._captions(batch, states.shape[0])
         chunks = []

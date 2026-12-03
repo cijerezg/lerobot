@@ -40,7 +40,7 @@ from lerobot.rl.flux3.rl_flux3 import render_caption
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.motor_velocity import VELOCITY_KEY
 
-_WINDOWS: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+_WINDOWS: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
 
 
 def frame_windows(dataset, policy_cfg, global_idx: int) -> tuple[Tensor, Tensor]:
@@ -48,15 +48,15 @@ def frame_windows(dataset, policy_cfg, global_idx: int) -> tuple[Tensor, Tensor]
 
     The columns the trainer installs in the buffer (``Flux3Trainer.prepare_buffer``), read once per root.
     """
-    root = str(dataset.root)
-    if root not in _WINDOWS:
+    cache_key = (str(dataset.root), tuple(policy_cfg.obs_offsets), int(policy_cfg.n_obs_steps))
+    if cache_key not in _WINDOWS:
         frames = windows.read_frames(dataset.root)
         commands = np.stack(frames[ACTION]).astype(np.float32)
-        _WINDOWS[root] = (
+        _WINDOWS[cache_key] = (
             windows.windows(windows.states(frames), frames, policy_cfg.obs_offsets),
             windows.windows(commands, frames, range(-policy_cfg.n_obs_steps, 0)),
         )
-    states, commands = _WINDOWS[root]
+    states, commands = _WINDOWS[cache_key]
     return torch.as_tensor(states[global_idx]), torch.as_tensor(commands[global_idx])
 
 
@@ -74,7 +74,10 @@ class Flux3Adapter(ProbablePolicy):
         policy_cfg = cfg.policy
         policy_cfg.device = device.type
         policy_cfg.compile_model = False  # the captures hook the DiT's blocks
-        assert policy_cfg.camera_layout == "side_by_side" and policy_cfg.history_snapshots == policy_cfg.n_obs_steps
+        assert policy_cfg.camera_layout == "side_by_side" and (
+            policy_cfg.camera_snapshot_offsets_frames is not None
+            or 1 <= policy_cfg.history_snapshots <= policy_cfg.n_obs_steps
+        )
         if policy_cfg.pretrained_path:
             # the quantiles of the training roots, saved with the checkpoint's config
             saved = json.loads((Path(policy_cfg.pretrained_path) / "config.json").read_text())
@@ -418,14 +421,25 @@ class Flux3Adapter(ProbablePolicy):
         cfg = self._cfg.policy
         modality = self._policy.modality
         now = cfg.n_obs_steps - 1
+        state_slice = (
+            slice(3 * now, 3 * (now + 1))
+            if getattr(cfg, "split_state_tokens", False)
+            else slice(now, now + 1)
+        )
         groups = {
             "action": (modality, slice(None)),
-            "state": (f"{modality}_cond", slice(now, now + 1)),
+            "state": (f"{modality}_cond", state_slice),
             "subtask": ("text", slice(None)),
         }
+        segments = packing.snapshot_segment_slices(cfg)
         for c, camera in enumerate(cfg.camera_order):
             role = CAMERA_ROLE_MAP["rebot"][camera.rsplit(".", 1)[-1]]
-            groups[f"img_{role}"] = ("video_cond", self._camera_patches(now, c))
+            current_seg = [grid for cam, _, offset, grid in segments if cam == camera and offset == 0]
+            groups[f"img_{role}"] = (
+                ("video_cond", current_seg[-1])
+                if current_seg
+                else ("video_cond", self._camera_patches(cfg.n_image_obs_steps - 1, c))
+            )
         return groups
 
     def capture_layer_representations(
@@ -541,20 +555,28 @@ class Flux3Adapter(ProbablePolicy):
         self._run_pass(self._preprocessor(inputs), step, self.flow_noise_like(1, cfg.inference_seed), attach)
 
         fps = float(self._cfg.env.fps)
-        ages = [f"{offset / fps:+g}s" for offset in cfg.obs_offsets]
+        state_ages = [f"{offset / fps:+g}s" for offset in cfg.obs_offsets]
         first, last = spans[modality]
         columns = {
             "text": list(range(*spans["text"])),
             "future_video": list(range(*spans["video"])),
             "action": list(range(first, last)),
         }
+        cond_base = spans[f"{modality}_cond"][0]
+        if getattr(cfg, "split_state_tokens", False):
+            for s, age in enumerate(state_ages):
+                columns[f"pos_{age}"] = [cond_base + 3 * s]
+                columns[f"vel_{age}"] = [cond_base + 3 * s + 1]
+                columns[f"torque_{age}"] = [cond_base + 3 * s + 2]
+        else:
+            for s, age in enumerate(state_ages):
+                columns[f"state_{age}"] = [cond_base + s]
         patch_indices, image_tensors = {}, {}
-        for s, age in enumerate(ages):
-            columns[f"state_{age}"] = [spans[f"{modality}_cond"][0] + s]
-            for c, camera in enumerate(cfg.camera_order):
-                name = f"img_{camera.rsplit('.', 1)[-1]}_{age}"
-                patch_indices[name] = (spans["video_cond"][0] + self._camera_patches(s, c)).tolist()
-                image_tensors[name] = images[camera][s][None] * 2 - 1
+        for camera, slot_idx, offset, grid in packing.snapshot_segment_slices(cfg):
+            age = f"{offset / fps:+g}s"
+            name = f"img_{camera.rsplit('.', 1)[-1]}_{age}"
+            patch_indices[name] = (spans["video_cond"][0] + grid).tolist()
+            image_tensors[name] = images[camera][slot_idx][None] * 2 - 1
         if "depth_cond" in spans:
             depth_indices = list(range(*spans["depth_cond"]))
             columns["depth_+0s"] = depth_indices

@@ -61,12 +61,10 @@ def main():
         traj, rows, summary = np.load(folder / "traj.npz"), json.loads((folder / "rewards.json").read_text()), json.loads((folder / "summary.json").read_text())
         n = len(traj["action"])
         raw = {k: np.array([row[k] or 0.0 for row in rows], dtype=np.float64).reshape(n, -1) for k in RAW}
-        terms = dict(zip(RW.TERMS, traj["terms"].astype(np.float64).T, strict=True))  # a run ends at done, so every tick is charged
-        terms["time"] = np.full(n, -RW.TIME_PER_S / FPS)
-        terms["torque"] = -RW.TORQUE_PER_S / FPS * np.clip((np.abs(raw["contact_torque"]) - RW.TORQUE_THRESHOLD) / RW.TORQUE_THRESHOLD, 0.0, RW.TORQUE_CLIP).sum(1)
-        terms["table"] = -RW.TABLE_PER_S / FPS * np.minimum(raw["table_n"][:, 0] / RW.TABLE_FORCE_N, RW.TABLE_CLIP)
+        rescored = RW.rescore_rows(rows, dt=1.0 / FPS)
+        terms = {k: np.array([float(r[k]) for r in rescored], dtype=np.float64) for k in RW.TERMS}
         reward = sum(terms.values())
-        placed, released = RW.unit_events(rows)
+        placed, released = RW.unit_events(rescored)
         videos = [imageio.get_reader(folder / f"{k}.mp4") for k in CAMERAS]
         for t, *images in zip(range(n), *videos, strict=False):
             last = t == n - 1

@@ -114,6 +114,15 @@ class Flux3Trainer(Trainer):
             self._depth_grid_table = torch.cat(self._depth_chunks, dim=0)
             _install_buffer_column(buffer, WRIST_DEPTH_ROW, global_rows, fill_value=-1)
         buffer.use_drq = False
+        if policy_cfg.conditioning == "history" and getattr(buffer, "history_offsets", None):
+            expected_img_back = [-o for o in policy_cfg.image_obs_offsets[:-1]]
+            for cam in policy_cfg.camera_order:
+                actual_back = buffer.history_offsets.get(cam)
+                if actual_back != expected_img_back:
+                    raise ValueError(
+                        f"Buffer history_offsets[{cam!r}]={actual_back} disagrees with "
+                        f"policy image_obs_offsets lookback {expected_img_back}; update memory.history_offsets_seconds."
+                    )
         # the future frames the video target keeps: +1, +1 + stride, ...
         future = [1 + k for k in range(0, policy_cfg.chunk_size, policy_cfg.future_video_stride)]
         buffer.configure_future_images(future, policy_cfg.camera_order)
@@ -225,6 +234,11 @@ class Flux3Trainer(Trainer):
         "val_action_mse",
         "video_mse",
         "val_video_mse",
+        "val_swap_image",
+        "val_swap_depth",
+        "val_swap_state",
+        "val_swap_velocity",
+        "val_swap_torque",
         "actor_grad_norm",
         "n_valid_windows",
     )

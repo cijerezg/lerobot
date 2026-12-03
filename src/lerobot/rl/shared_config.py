@@ -26,6 +26,7 @@ class MemoryConfig:
 
     history_keys: list[str] = field(default_factory=list)
     history_offsets_seconds: list[float] | None = None
+    history_key_offsets_seconds: dict[str, list[float]] | None = None
     history_window_seconds: float = 6.0
     history_num_samples: int = 3
     # Optional dropout on the whole consumption-side history block (training only).
@@ -52,6 +53,11 @@ class MemoryConfig:
             # history_num_samples (the prompt token budget) agrees with the slots.
             self.history_window_seconds = self.history_offsets_seconds[0]
             self.history_num_samples = len(self.history_offsets_seconds)
+        if self.history_key_offsets_seconds is not None:
+            self.history_key_offsets_seconds = {
+                str(k): self._normalize_offsets_seconds(v)
+                for k, v in self.history_key_offsets_seconds.items()
+            }
 
     @staticmethod
     def _normalize_offsets_seconds(offsets: list[float]) -> list[float]:
@@ -85,22 +91,32 @@ class MemoryConfig:
     def history_offsets_frames(self, fps: float) -> list[int]:
         """history_times_seconds converted to lookback distances in buffer steps,
         oldest → newest, e.g. 6/4/2 s @ 30 fps → [180, 120, 60]."""
-        offsets = [round(t * fps) for t in self.history_times_seconds()]
+        return self._seconds_to_frames(self.history_times_seconds(), fps)
+
+    @staticmethod
+    def _seconds_to_frames(times_s: list[float], fps: float) -> list[int]:
+        offsets = [round(t * fps) for t in times_s]
         if not offsets:
             return []
         if len(set(offsets)) != len(offsets) or min(offsets) <= 0:
             raise ValueError(
-                f"history offsets {self.history_times_seconds()} s collapse to {offsets} "
+                f"history offsets {times_s} s collapse to {offsets} "
                 f"steps at {fps} fps — slots must be distinct and at least one frame back."
             )
         return offsets
+
+    def history_offsets_frames_for_key(self, key: str, fps: float) -> list[int]:
+        """Lookback distances in buffer steps for ``key`` (per-key override if set, else shared)."""
+        if self.history_key_offsets_seconds and key in self.history_key_offsets_seconds:
+            return self._seconds_to_frames(self.history_key_offsets_seconds[key], fps)
+        return self.history_offsets_frames(fps)
 
     def history_offsets(self, fps: float) -> dict[str, list[int]] | None:
         """Per-key lookback distances in buffer steps, e.g. -6/-4/-2 s @ 30 fps →
         [180, 120, 60] (oldest → newest, as the buffer normalizes them)."""
         if not self.history_keys:
             return None
-        return dict.fromkeys(self.history_keys, self.history_offsets_frames(fps))
+        return {key: self.history_offsets_frames_for_key(key, fps) for key in self.history_keys}
 
 
 @dataclass

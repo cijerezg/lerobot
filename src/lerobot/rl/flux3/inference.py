@@ -172,8 +172,8 @@ class Flux3RuntimePolicy(Flux3Policy):
         cams = self._cameras(batch)
         if cfg.conditioning == "frame":
             cams = cams[:, :, :1]
-        elif cams.shape[2] != cfg.n_obs_steps:
-            raise ValueError("History prediction needs exactly n_obs_steps image/state observations")
+        elif cams.shape[2] != cfg.n_image_obs_steps:
+            raise ValueError("History prediction needs exactly n_image_obs_steps image observations")
         states, past = self._conditioning_inputs(batch)
         b = states.shape[0]
         captions = self._captions(batch, b)

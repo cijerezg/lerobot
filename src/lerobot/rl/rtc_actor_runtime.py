@@ -1568,7 +1568,7 @@ def rtc_env_worker(
                     ep_num = shared_state.episode_counter
                     reward_title = (
                         f"{scene_label} ep{ep_num}: return {rl_summary['ret']:+.3f} "
-                        f"(prog {rl_summary['progress']:+.3f}, cost {rl_summary['cost']:+.3f})"
+                        f"(reach {rl_summary['reach']:+.3f}, bonus {rl_summary['bonus']:+.3f}, tip {rl_summary['min_d_tip_cm']:.1f}cm)"
                         if rl_summary
                         else f"{scene_label} ep{ep_num}"
                     )

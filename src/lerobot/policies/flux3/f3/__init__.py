@@ -25,7 +25,7 @@ when ``load_video_vae`` is called, so the other components remain importable wit
 from . import packing, sampling
 from .positional import batched_prc_audio, batched_prc_vid, times_to_ids
 from .text_encoder import VEC_DIM, load_text_encoder, text_context
-from .transformer import JointSingleSeq, JointSingleSeqParams
+from .transformer import JointSingleSeq, JointSingleSeqParams, SplitCondEmbedder
 from .video_vae import load_video_vae
 from .wiring import (
     REQUIRED_CONTENT_STREAMS,
@@ -45,6 +45,7 @@ __all__ = [
     "VEC_DIM",
     "JointSingleSeq",
     "JointSingleSeqParams",
+    "SplitCondEmbedder",
     "action_dit_params",
     "batched_prc_audio",
     "batched_prc_vid",

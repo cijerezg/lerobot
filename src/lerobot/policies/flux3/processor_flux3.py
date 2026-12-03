@@ -117,6 +117,12 @@ def make_flux3_pre_post_processors(
             condition_on_past_actions=config.condition_on_past_actions,
             state_dim=config.state_dim,
             obs_stride=config.obs_stride,
+            obs_offsets=config.obs_offsets if config.obs_offsets_frames is not None else None,
+            image_obs_offsets=(
+                config.image_obs_offsets
+                if (config.camera_snapshot_offsets_frames is not None or config.obs_offsets_frames is not None)
+                else None
+            ),
         )
         action_normalizer = ActionTargetNormalizerProcessorStep(
             **shared, n_obs_steps=config.n_obs_steps, chunk_size=config.chunk_size
@@ -348,6 +354,8 @@ class ObservationHistoryNormalizerProcessorStep(_HistoryQuantiles, ObservationPr
         condition_on_past_actions=False,
         state_dim=None,
         obs_stride=1,
+        obs_offsets=None,
+        image_obs_offsets=None,
     ):
         super().__init__(action_dim, action_representation, absolute_dims, normalization_clip)
         self.n_obs_steps = n_obs_steps
@@ -357,19 +365,26 @@ class ObservationHistoryNormalizerProcessorStep(_HistoryQuantiles, ObservationPr
         # fork: the state may carry more channels than the action (joints first), observations obs_stride ticks apart
         self.state_dim = state_dim or action_dim
         self.obs_stride = obs_stride
+        self.obs_offsets = None if obs_offsets is None else [int(o) for o in obs_offsets]
+        self.image_obs_offsets = None if image_obs_offsets is None else [int(o) for o in image_obs_offsets]
         if n_obs_steps < 1 or chunk_size < 1:
             raise ValueError("Invalid history/chunk length")
         self.reset()
 
     def reset(self):
-        self.observations = deque(maxlen=(self.n_obs_steps - 1) * self.obs_stride + 1)
+        max_back = max(
+            (self.n_obs_steps - 1) * self.obs_stride,
+            abs(min(self.obs_offsets)) if self.obs_offsets else 0,
+            abs(min(self.image_obs_offsets)) if self.image_obs_offsets else 0,
+        )
+        self.observations = deque(maxlen=max_back + 1)
         self.commands = deque(maxlen=self.n_obs_steps)
         self.last_command = None
         self.output_anchor = None
         self.state_anchor = None
 
     def get_config(self):
-        return {
+        cfg = {
             **super().get_config(),
             "n_obs_steps": self.n_obs_steps,
             "chunk_size": self.chunk_size,
@@ -378,6 +393,11 @@ class ObservationHistoryNormalizerProcessorStep(_HistoryQuantiles, ObservationPr
             "state_dim": self.state_dim,
             "obs_stride": self.obs_stride,
         }
+        if self.obs_offsets is not None:
+            cfg["obs_offsets"] = list(self.obs_offsets)
+        if self.image_obs_offsets is not None:
+            cfg["image_obs_offsets"] = list(self.image_obs_offsets)
+        return cfg
 
     def _past(self, commands, state_anchor=None):
         if commands.ndim != 3 or commands.shape[1:] != (self.n_obs_steps, self.action_dim):
@@ -425,9 +445,17 @@ class ObservationHistoryNormalizerProcessorStep(_HistoryQuantiles, ObservationPr
                     self.observations.append(current)
                 for _ in range(self.n_obs_steps if first else 1):
                     self.commands.append(self.last_command.clone())
-                kept = list(self.observations)[:: self.obs_stride]
-                for key in current:
-                    obs[key] = torch.stack([item[key] for item in kept], 1)
+                buf = list(self.observations)
+                if self.obs_offsets is not None:
+                    obs[OBS_STATE] = torch.stack([buf[-1 + o][OBS_STATE] for o in self.obs_offsets], 1)
+                else:
+                    obs[OBS_STATE] = torch.stack([item[OBS_STATE] for item in buf[:: self.obs_stride]], 1)
+                img_offs = self.image_obs_offsets
+                for key in self.camera_keys:
+                    if img_offs is not None:
+                        obs[key] = torch.stack([buf[-1 + o][key] for o in img_offs], 1)
+                    else:
+                        obs[key] = torch.stack([item[key] for item in buf[:: self.obs_stride]], 1)
                 state = obs[OBS_STATE]
                 commands = torch.stack(list(self.commands), 1)
             if state.ndim != 3 or state.shape[1:] != (self.n_obs_steps, self.state_dim):
