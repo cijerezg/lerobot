@@ -771,3 +771,68 @@ def test_denoise_step_deterministic_with_same_inputs():
 
     # Should produce identical results
     assert torch.allclose(result1, result2)
+
+
+def test_get_prefix_weights_cosine_schedule_c1_endpoints():
+    """COSINE S-curve matches 1 on [0:start], smooth half-cosine on [start:end], 0 on [end:total]."""
+    config = RTCConfig(prefix_attention_schedule=RTCAttentionSchedule.COSINE)
+    processor = RTCProcessor(config)
+
+    weights = processor.get_prefix_weights(start=5, end=17, total=30)
+    assert weights.shape == (30,)
+    assert torch.all(weights[:5] == 1.0)
+    assert torch.all(weights[17:] == 0.0)
+    # Strictly decreasing, symmetric around 0.5, and gentler first-step drop than LINEAR
+    lin_processor = RTCProcessor(RTCConfig(prefix_attention_schedule=RTCAttentionSchedule.LINEAR))
+    lin_weights = lin_processor.get_prefix_weights(start=5, end=17, total=30)
+    assert (1.0 - weights[5]) < (1.0 - lin_weights[5])
+    assert weights[16] < lin_weights[16]
+    assert torch.allclose(weights[5:17] + weights[5:17].flip(0), torch.ones(12), atol=1e-6)
+
+
+def test_denoise_step_exact_x0_eliminates_overshoot_and_underpull():
+    """exact_x0 sets t * g(t) = 1.0 across t > 0.5 and t < 0.5 so x_t - t * v_guided == y on w=1."""
+    x_t = torch.full((1, 10, 2), 1.4)
+    prev_chunk = torch.full((1, 10, 2), -0.3)
+
+    def mock_denoiser(x):
+        return x * 0.8
+
+    exact_proc = RTCProcessor(
+        RTCConfig(
+            prefix_attention_schedule=RTCAttentionSchedule.COSINE,
+            guidance_mode="exact_x0",
+            max_guidance_weight=10.0,
+        )
+    )
+    legacy_proc = RTCProcessor(
+        RTCConfig(
+            prefix_attention_schedule=RTCAttentionSchedule.COSINE,
+            guidance_mode="legacy_pi",
+            max_guidance_weight=10.0,
+        )
+    )
+
+    for t_val in (0.624, 0.400, 0.250):
+        v_exact = exact_proc.denoise_step(
+            x_t=x_t,
+            prev_chunk_left_over=prev_chunk,
+            inference_delay=4,
+            time=t_val,
+            original_denoise_step_partial=mock_denoiser,
+            execution_horizon=8,
+        )
+        x0_exact = x_t - t_val * v_exact
+        # On locked prefix [:4] (w == 1.0), exact_x0 lands identically on prev_chunk!
+        assert torch.allclose(x0_exact[:, :4, :], prev_chunk[:, :4, :], atol=1e-5)
+
+        v_legacy = legacy_proc.denoise_step(
+            x_t=x_t,
+            prev_chunk_left_over=prev_chunk,
+            inference_delay=4,
+            time=t_val,
+            original_denoise_step_partial=mock_denoiser,
+            execution_horizon=8,
+        )
+        x0_legacy = x_t - t_val * v_legacy
+        assert not torch.allclose(x0_legacy[:, :4, :], prev_chunk[:, :4, :], atol=1e-2)

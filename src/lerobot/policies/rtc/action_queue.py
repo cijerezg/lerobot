@@ -145,6 +145,14 @@ class ActionQueue:
                 return None
             return self.queue[self.last_index :].clone()
 
+    def snapshot(self) -> tuple[int, Tensor | None, Tensor | None, Tensor | None]:
+        """Atomically read ``(last_index, orig_left_over, proc_left_over, anchor_state)``."""
+        with self.lock:
+            orig = self.original_queue[self.last_index :].clone() if self.original_queue is not None else None
+            proc = self.queue[self.last_index :].clone() if self.queue is not None else None
+            anc = self.anchor_state.clone() if self.anchor_state is not None else None
+            return self.last_index, orig, proc, anc
+
     def merge(
         self,
         original_actions: Tensor,

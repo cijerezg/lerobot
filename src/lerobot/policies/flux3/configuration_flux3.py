@@ -210,6 +210,7 @@ class Flux3Config(PreTrainedConfig):
     guidance_scale: float = 4.0
     guidance_scale_action: float | None = 1.0
     sampler_shift: float = 5.0
+    sampler_shift_action: float | None = None
     inference_seed: int = 0
     head_init_seed: int = 0
 
@@ -285,6 +286,8 @@ class Flux3Config(PreTrainedConfig):
             raise ValueError("conditioning_noise_max must be in [0, 1]")
         if self.train_timestep_width <= 0 or self.train_timestep_shift <= 0:
             raise ValueError("training timestep width and shift must be positive")
+        if self.sampler_shift <= 0 or (self.sampler_shift_action is not None and self.sampler_shift_action <= 0):
+            raise ValueError("sampler_shift and sampler_shift_action must be positive")
         if self.video_logit_std <= 0 or self.normalization_clip <= 0:
             raise ValueError("video_logit_std and normalization_clip must be positive")
         if self.obs_offsets_frames is not None:

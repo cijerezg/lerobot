@@ -698,6 +698,26 @@ def align_prev_actions(
     return normalizer._normalize_action(left_padded[None], inverse=False)[0][:n_left]
 
 
+def encode_processed_anchor_leftover(
+    proc_left_over: torch.Tensor,
+    anchor_now: torch.Tensor,
+    chunk_size: int,
+    normalizer,
+) -> torch.Tensor:
+    """Encode post-Butterworth robot-space leftover actions directly as anchor deltas from ``anchor_now``."""
+    n_left = min(proc_left_over.shape[0], chunk_size)
+    action_dim = proc_left_over.shape[1]
+    dev = proc_left_over.device
+    d_now = proc_left_over[:n_left].clone().to(dtype=torch.float32)
+    anc = anchor_now.squeeze(0).to(device=dev, dtype=torch.float32)
+    abs_dims = {d % action_dim for d in getattr(normalizer, "absolute_dims", [])}
+    rel_dims = [d for d in range(action_dim) if d not in abs_dims]
+    d_now[:, rel_dims] -= anc[None, rel_dims]
+    padded = torch.zeros(chunk_size, action_dim, device=dev, dtype=torch.float32)
+    padded[:n_left] = d_now
+    return normalizer._normalize_action(padded[None], inverse=False)[0][:n_left]
+
+
 def _resolve_prev_actions_and_anchor(
     *,
     prev_actions: torch.Tensor | None,
@@ -706,6 +726,8 @@ def _resolve_prev_actions_and_anchor(
     policy,
     preprocessor=None,
     stats_rows: dict | None = None,
+    proc_left_over: torch.Tensor | None = None,
+    anchor_old_override: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Return (prev_actions, anchor_now) ready for the next RTC inference call.
 
@@ -731,7 +753,8 @@ def _resolve_prev_actions_and_anchor(
     anchor_now = latest_obs[OBS_STATE]
     width = int(policy.config.output_features[ACTION].shape[-1])
     anchor_now = torch.nn.functional.pad(anchor_now, (0, width - anchor_now.shape[-1]))
-    if prev_actions is None or action_queue.anchor_state is None:
+    anchor_old = anchor_old_override if anchor_old_override is not None else action_queue.anchor_state
+    if prev_actions is None or anchor_old is None:
         return prev_actions, anchor_now
 
     try:
@@ -745,7 +768,6 @@ def _resolve_prev_actions_and_anchor(
         logger.warning("[RTC] Could not find action normalizer; skipping leftover alignment.")
         return prev_actions, anchor_now
 
-    anchor_old = action_queue.anchor_state
     logger.debug(
         "[RTC] Alignment offset: %.3f",
         (anchor_old.to(anchor_now.device) - anchor_now).norm().item(),
@@ -758,14 +780,29 @@ def _resolve_prev_actions_and_anchor(
         if context is not None and stats_rows
         else contextlib.nullcontext()
     ):
-        aligned = align_prev_actions(
-            prev_actions=prev_actions,
-            anchor_old=anchor_old,
-            anchor_now=anchor_now,
-            action_encoding=action_encoding,
-            chunk_size=policy.config.chunk_size,
-            normalizer=normalizer,
-        )
+        # Direct robot-frame anchor policies (e.g. flux3_rl: action_representation="anchor",
+        # action_encoding=None) can guide directly from the post-Butterworth queued commands
+        # so RTC tracks the exact filtered trajectory being executed by the robot.
+        if (
+            proc_left_over is not None
+            and getattr(policy.config, "action_representation", None) == "anchor"
+            and getattr(policy.config, "action_encoding", None) is None
+        ):
+            aligned = encode_processed_anchor_leftover(
+                proc_left_over=proc_left_over,
+                anchor_now=anchor_now,
+                chunk_size=policy.config.chunk_size,
+                normalizer=normalizer,
+            )
+        else:
+            aligned = align_prev_actions(
+                prev_actions=prev_actions,
+                anchor_old=anchor_old,
+                anchor_now=anchor_now,
+                action_encoding=action_encoding,
+                chunk_size=policy.config.chunk_size,
+                normalizer=normalizer,
+            )
     return aligned, anchor_now
 
 
@@ -818,6 +855,7 @@ def rtc_inference_worker(
         subtask_enabled = operator_subtasks or int(getattr(cfg.policy, "subtask_max_new_tokens", 0)) > 0
         subtask_interval = float(getattr(cfg.policy, "subtask_regeneration_interval", 1.0))
         last_subtask_time: float | None = None
+        last_inferred_subtask: str | None = None
         # Metadata steering at inference = prompt the best behavior (π0.7: quality 5,
         # no mistakes, speed 5 = the fast bucket of speed_annotate.py's fixed edges).
         # Precision/contact follow the operator's step and are merged in per cycle.
@@ -838,24 +876,53 @@ def rtc_inference_worker(
                 if hasattr(policy, "reset"):
                     policy.reset()
                 last_subtask_time = None
+                last_inferred_subtask = None
                 continue
 
             if shared_state.is_intervening or shared_state.frozen:
                 time.sleep(0.01)
                 continue
 
-            current_delay = sim_delay if sim_delay is not None else math.ceil(latency_tracker.p95() / time_per_chunk)
+            rtc_cfg = policy.config.rtc_config
+            execution_horizon = rtc_cfg.execution_horizon
+            blend_horizon = rtc_cfg.blend_horizon if rtc_cfg.blend_horizon is not None else execution_horizon
+            replan_steps = rtc_cfg.replan_steps
+
+            safety_delay = sim_delay if sim_delay is not None else math.ceil(latency_tracker.p95() / time_per_chunk)
+            model_delay = (
+                sim_delay
+                if sim_delay is not None
+                else (
+                    max(0, round(latency_tracker.p50() / time_per_chunk))
+                    if len(latency_tracker) > 0
+                    else safety_delay
+                )
+            )
+            subtask_changed = (
+                subtask_enabled
+                and operator_subtasks
+                and last_inferred_subtask is not None
+                and shared_state.subtask_snapshot()[0] != last_inferred_subtask
+            )
+            safe_idle = action_queue.qsize() - (execution_horizon + safety_delay)
+            if subtask_changed:
+                idle_steps = 0
+            elif replan_steps is not None:
+                target_launch_idx = max(0, replan_steps - model_delay)
+                idle_steps = min(safe_idle, target_launch_idx - action_queue.get_action_index())
+            else:
+                idle_steps = safe_idle
+
             if sim_delay is not None:
                 # Lockstep: the env runs ahead to where the wall-clock worker would start its next cycle.
-                idle_steps = action_queue.qsize() - (execution_horizon + current_delay)
-                if idle_steps > 0:
+                if not action_queue.empty() and idle_steps > 0:
                     wait_start = time.perf_counter()
                     shared_state.sim_grant_steps(idle_steps)
                     finished = shared_state.sim_wait_steps(idle_steps)
                     shared_state.add_inference_wait_time(time.perf_counter() - wait_start)
                     if not finished:
                         continue
-            elif not action_queue.empty() and action_queue.qsize() > execution_horizon + current_delay:
+            elif not action_queue.empty() and idle_steps > 0:
                 wait_start = time.perf_counter()
                 time.sleep(0.01)
                 shared_state.add_inference_wait_time(time.perf_counter() - wait_start)
@@ -928,8 +995,7 @@ def rtc_inference_worker(
                 )
                 t_preproc_end = time.perf_counter()
 
-                action_index_before = action_queue.get_action_index()
-                prev_actions = action_queue.get_left_over()
+                action_index_before, prev_actions, proc_left_over, queue_anchor = action_queue.snapshot()
                 prev_actions, anchor_now = _resolve_prev_actions_and_anchor(
                     prev_actions=prev_actions,
                     action_queue=action_queue,
@@ -941,16 +1007,18 @@ def rtc_inference_worker(
                         for k in ("embodiment_index", "action_layout_id")
                         if k in processed_batch
                     },
+                    proc_left_over=proc_left_over,
+                    anchor_old_override=queue_anchor,
                 )
-                inference_delay = current_delay
-                # The trigger above fires with execution_horizon + delay steps left, so guide that whole overlap
-                # (RTC paper: weights 1 below the delay, ramp to the end of the overlap). Guiding only
-                # execution_horizon steps from index 0 puts every weighted step inside the delay, which merge drops.
-                # Capped at the leftover: zero-padding past it would pull the chunk toward zero.
-                guided_steps = execution_horizon + inference_delay
+                inference_delay = model_delay
+                # Guide the delay prefix (weight 1) plus blend_horizon ramp steps after the expected splice index.
+                # Decoupling blend_horizon from replan_steps lets us replan fast on long chunks without locking
+                # the entire leftover tail to the previous chunk.
+                guided_steps = blend_horizon + inference_delay
                 if prev_actions is not None:
                     guided_steps = min(guided_steps, prev_actions.shape[0])
                     prev_actions = _normalize_prev_actions_length(prev_actions, target_steps=guided_steps)
+                last_inferred_subtask = current_subtask
                 during_steps = 0
                 if sim_delay is not None:
                     # The env executes the delay's worth of queued actions while the chunk is computed. An empty
@@ -1022,18 +1090,18 @@ def rtc_inference_worker(
                     if anchor_now is not None and action_encoding in {"anchor", "delta"}:
                         anchor_sq = anchor_now.squeeze(0) if anchor_now.dim() > 1 else anchor_now
                         if action_encoding == "anchor":
-                            processed_actions = unnormalized_actions + anchor_sq.to(unnormalized_actions.device)[None, :]
+                            raw_robot_actions = unnormalized_actions + anchor_sq.to(unnormalized_actions.device)[None, :]
                         else:
-                            processed_actions = torch.cumsum(unnormalized_actions, dim=0) + anchor_sq.to(unnormalized_actions.device)[None, :]
+                            raw_robot_actions = torch.cumsum(unnormalized_actions, dim=0) + anchor_sq.to(unnormalized_actions.device)[None, :]
                     else:
-                        processed_actions = unnormalized_actions
-
-                processed_actions = apply_butterworth_filter(
-                    processed_actions,
-                    exclude_dims=tuple(getattr(policy.config, "delta_absolute_dims", ())),
-                )
-
-                processed_actions = bound_policy_actions(processed_actions, latest_obs, policy)
+                        raw_robot_actions = unnormalized_actions
+                if (
+                    postprocessor is not None
+                    and anchor_now is not None
+                    and action_encoding in {"anchor", "delta"}
+                    and _has_anchor_decode(postprocessor)
+                ):
+                    raw_robot_actions = processed_actions
 
             new_latency = time.perf_counter() - current_time
             new_delay = sim_delay if sim_delay is not None else math.ceil(new_latency / time_per_chunk)
@@ -1059,6 +1127,22 @@ def rtc_inference_worker(
 
             if shared_state.policy_reset_requested:
                 continue
+
+            with torch.no_grad():
+                exclude_dims = tuple(getattr(policy.config, "delta_absolute_dims", ()))
+                smoothed_actions = apply_butterworth_filter(raw_robot_actions, exclude_dims=exclude_dims)
+                if proc_left_over is not None and effective_delay > 0:
+                    end_hist = min(effective_delay, proc_left_over.shape[0])
+                    hist_len = min(12, end_hist)
+                    if hist_len > 0 and raw_robot_actions.shape[0] > effective_delay:
+                        hist = proc_left_over[end_hist - hist_len : end_hist].to(raw_robot_actions)
+                        stitched = torch.cat([hist, raw_robot_actions[effective_delay:]], dim=0)
+                        if stitched.shape[0] > 9:
+                            smoothed_actions = smoothed_actions.clone()
+                            smoothed_actions[effective_delay:] = apply_butterworth_filter(
+                                stitched, exclude_dims=exclude_dims
+                            )[hist_len:]
+                processed_actions = bound_policy_actions(smoothed_actions, latest_obs, policy)
 
             action_queue.merge(
                 original_actions=original_actions.detach().cpu(),

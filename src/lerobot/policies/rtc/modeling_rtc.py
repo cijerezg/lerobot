@@ -204,7 +204,14 @@ class RTCProcessor:
         )
 
         # Cache prefix weights — same shape/device/dtype every step within one inference call.
-        weights_key = (inference_delay, execution_horizon, action_chunk_size, x_t.device, x_t.dtype)
+        weights_key = (
+            inference_delay,
+            execution_horizon,
+            action_chunk_size,
+            self.rtc_config.prefix_attention_schedule,
+            x_t.device,
+            x_t.dtype,
+        )
         if self._prefix_weights_cache is None or self._prefix_weights_cache[0] != weights_key:
             self._prefix_weights_cache = (
                 weights_key,
@@ -224,13 +231,18 @@ class RTCProcessor:
 
         # Guidance weight as plain Python float — avoids 0-dim tensor allocs per step.
         max_gw = float(self.rtc_config.max_guidance_weight)
-        one_minus_tau = 1.0 - tau
-        sq_one_minus_tau = one_minus_tau * one_minus_tau
-        # inv_r2: 0/0 at tau=1 → nan_to_num gives 0 → guidance_weight=0 (no guidance at end)
-        inv_r2 = (sq_one_minus_tau + tau * tau) / sq_one_minus_tau if sq_one_minus_tau > 0.0 else 0.0
-        # c: 1/0 at tau=0 → clamp to max_gw
-        c = min(one_minus_tau / tau, max_gw) if tau > 0.0 else max_gw
-        guidance_weight = min(c * inv_r2, max_gw)
+        t_val = float(time)
+        if getattr(self.rtc_config, "guidance_mode", "exact_x0") == "exact_x0":
+            # Covariance-invariant Tweedie / flow-inpainting gain: t * g(t) = 1 across (0, 1],
+            # eliminating both the >1 wrong-way overshoot for t > 0.5 and the <1 under-pull for t < 0.5.
+            guidance_weight = min(1.0 / t_val, max_gw) if t_val > 0.0 else 0.0
+        else:
+            one_minus_tau = 1.0 - float(tau)
+            tau_f = float(tau)
+            sq_one_minus_tau = one_minus_tau * one_minus_tau
+            inv_r2 = (sq_one_minus_tau + tau_f * tau_f) / sq_one_minus_tau if sq_one_minus_tau > 0.0 else 0.0
+            c = min(one_minus_tau / tau_f, max_gw) if tau_f > 0.0 else max_gw
+            guidance_weight = min(c * inv_r2, max_gw)
 
         result = v_t - guidance_weight * err
 
@@ -270,6 +282,11 @@ class RTCProcessor:
             lin_weights = self._linweights(start, end, total)
             lin_weights = lin_weights * torch.expm1(lin_weights).div(math.e - 1)
             weights = self._add_trailing_zeros(lin_weights, total, end)
+            weights = self._add_leading_ones(weights, start, total)
+        elif self.rtc_config.prefix_attention_schedule == RTCAttentionSchedule.COSINE:
+            lin_weights = self._linweights(start, end, total)
+            cos_weights = 0.5 * (1.0 - torch.cos(math.pi * lin_weights))
+            weights = self._add_trailing_zeros(cos_weights, total, end)
             weights = self._add_leading_ones(weights, start, total)
 
         return weights

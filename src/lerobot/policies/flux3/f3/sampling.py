@@ -68,11 +68,23 @@ def cfg_two_pass(
 
 def euler(
     samples: Samples,
-    predict_velocity: Callable[[Samples, float], Samples],
+    predict_velocity: Callable[[Samples, float | dict[str, float]], Samples],
     *,
     n_steps: int,
-    alpha: float,
+    alpha: float | dict[str, float],
 ) -> Samples:
+    if isinstance(alpha, dict):
+        keys = list(samples)
+        grids = {k: rational_time_shift(torch.linspace(1.0, 0.0, n_steps + 1), alpha[k]).tolist() for k in keys}
+        for step in range(n_steps):
+            t_curr = {k: grids[k][step] for k in keys}
+            t_prev = {k: grids[k][step + 1] for k in keys}
+            pred = predict_velocity(samples, t_curr)
+            samples = {
+                k: (samples[k].float() + (t_prev[k] - t_curr[k]) * pred[k].float()).to(samples[k].dtype)
+                for k in keys
+            }
+        return samples
     timesteps = rational_time_shift(torch.linspace(1.0, 0.0, n_steps + 1), alpha).tolist()
     for t_curr, t_prev in zip(timesteps[:-1], timesteps[1:], strict=True):
         pred = predict_velocity(samples, t_curr)
@@ -133,15 +145,20 @@ def _require_history(entry: Samples | None) -> Samples:
 
 def cosmos_unipc_order2(
     samples: Samples,
-    predict_velocity: Callable[[Samples, Tensor], Samples],
+    predict_velocity: Callable[[Samples, Tensor | dict[str, Tensor]], Samples],
     *,
     n_steps: int,
-    shift: float,
+    shift: float | dict[str, float],
     num_train_timesteps: int = 1000,
 ) -> Samples:
-    """Cosmos UniPC (order 2, bh2, predict-x0) over a dict of streams sharing one grid."""
+    """Cosmos UniPC (order 2, bh2, predict-x0) over a dict of streams (shared scalar shift or per-stream dict)."""
     keys = list(samples)
-    sigmas, model_timesteps = cosmos_unipc_schedule(n_steps, shift, num_train_timesteps)
+    per_stream = isinstance(shift, dict)
+    if per_stream:
+        sched = {k: cosmos_unipc_schedule(n_steps, shift[k], num_train_timesteps) for k in keys}
+    else:
+        shared_sched = cosmos_unipc_schedule(n_steps, shift, num_train_timesteps)
+        sched = {k: shared_sched for k in keys}
     solver_order = 2
     model_outputs: list[Samples | None] = [None] * solver_order
     lower_order_nums = 0
@@ -155,32 +172,35 @@ def cosmos_unipc_order2(
         a, sg = alpha_sigma(s)
         return torch.log(a) - torch.log(sg)
 
-    for step, tick in enumerate(model_timesteps):
-        velocity = predict_velocity(samples, tick)
-        sigma_cur = sigmas[step]
-        x0 = {k: samples[k].float() - sigma_cur * velocity[k].float() for k in keys}
+    for step in range(n_steps):
+        tick_arg: Tensor | dict[str, Tensor] = (
+            {k: sched[k][1][step] for k in keys} if per_stream else sched[keys[0]][1][step]
+        )
+        velocity = predict_velocity(samples, tick_arg)
+        x0 = {k: samples[k].float() - sched[k][0][step] * velocity[k].float() for k in keys}
 
         if step > 0 and last_sample is not None:  # UniC corrector, using the previous step's order
             order_c = this_order
-            sigma_t, sigma_s0 = sigmas[step], sigmas[step - 1]
-            alpha_t, sig_t = alpha_sigma(sigma_t)
-            _, sig_s0 = alpha_sigma(sigma_s0)
-            h = lam(sigma_t) - lam(sigma_s0)
-            rks, hist = [], []
             prev_x0 = _require_history(model_outputs[-1])
-            for i in range(1, order_c):
-                older = _require_history(model_outputs[-(i + 1)])
-                rk = (lam(sigmas[step - (i + 1)]) - lam(sigma_s0)) / h
-                rks.append(rk)
-                hist.append({k: (older[k] - prev_x0[k]) / rk for k in keys})
             ex = samples[keys[0]]
-            h_phi_1, b_h, rhos_c = _bh_coefficients(
-                h, rks, order_c, device=ex.device, dtype=torch.float32, corrector=True
-            )
             corrected = {}
             for k in keys:
+                sigmas = sched[k][0]
+                sigma_t, sigma_s0 = sigmas[step], sigmas[step - 1]
+                alpha_t, sig_t = alpha_sigma(sigma_t)
+                _, sig_s0 = alpha_sigma(sigma_s0)
+                h = lam(sigma_t) - lam(sigma_s0)
+                rks, hist = [], []
+                for i in range(1, order_c):
+                    older = _require_history(model_outputs[-(i + 1)])
+                    rk = (lam(sigmas[step - (i + 1)]) - lam(sigma_s0)) / h
+                    rks.append(rk)
+                    hist.append((older[k] - prev_x0[k]) / rk)
+                h_phi_1, b_h, rhos_c = _bh_coefficients(
+                    h, rks, order_c, device=ex.device, dtype=torch.float32, corrector=True
+                )
                 base = sig_t / sig_s0 * last_sample[k].float() - alpha_t * h_phi_1 * prev_x0[k]
-                residual = sum(rhos_c[i] * d[k] for i, d in enumerate(hist)) if hist else 0.0
+                residual = sum(rhos_c[i] * d for i, d in enumerate(hist)) if hist else 0.0
                 corrected[k] = (base - alpha_t * b_h * (residual + rhos_c[-1] * (x0[k] - prev_x0[k]))).to(
                     samples[k].dtype
                 )
@@ -189,30 +209,31 @@ def cosmos_unipc_order2(
         model_outputs[0] = model_outputs[1]
         model_outputs[1] = x0  # history holds the pre-correction x0, as in Cosmos
 
-        remaining = len(model_timesteps) - step
+        remaining = n_steps - step
         this_order = min(min(solver_order, remaining), lower_order_nums + 1)
         last_sample = samples
 
-        sigma_t, sigma_s0 = sigmas[step + 1], sigmas[step]  # UniP predictor
-        alpha_t, sig_t = alpha_sigma(sigma_t)
-        _, sig_s0 = alpha_sigma(sigma_s0)
-        h = lam(sigma_t) - lam(sigma_s0)
-        rks, hist = [], []
         latest = _require_history(model_outputs[-1])
-        for i in range(1, this_order):
-            older = _require_history(model_outputs[-(i + 1)])
-            rk = (lam(sigmas[step - i]) - lam(sigma_s0)) / h
-            rks.append(rk)
-            hist.append({k: (older[k] - latest[k]) / rk for k in keys})
         ex = samples[keys[0]]
-        h_phi_1, b_h, rhos_p = _bh_coefficients(
-            h, rks, this_order, device=ex.device, dtype=torch.float32, corrector=False
-        )
         predicted = {}
         for k in keys:
+            sigmas = sched[k][0]
+            sigma_t, sigma_s0 = sigmas[step + 1], sigmas[step]  # UniP predictor
+            alpha_t, sig_t = alpha_sigma(sigma_t)
+            _, sig_s0 = alpha_sigma(sigma_s0)
+            h = lam(sigma_t) - lam(sigma_s0)
+            rks, hist = [], []
+            for i in range(1, this_order):
+                older = _require_history(model_outputs[-(i + 1)])
+                rk = (lam(sigmas[step - i]) - lam(sigma_s0)) / h
+                rks.append(rk)
+                hist.append((older[k] - latest[k]) / rk)
+            h_phi_1, b_h, rhos_p = _bh_coefficients(
+                h, rks, this_order, device=ex.device, dtype=torch.float32, corrector=False
+            )
             base = sig_t / sig_s0 * samples[k].float() - alpha_t * h_phi_1 * latest[k]
             if hist:
-                base = base - alpha_t * b_h * sum(rhos_p[i] * d[k] for i, d in enumerate(hist))
+                base = base - alpha_t * b_h * sum(rhos_p[i] * d for i, d in enumerate(hist))
             predicted[k] = base.to(samples[k].dtype)
         samples = predicted
         if lower_order_nums < solver_order:

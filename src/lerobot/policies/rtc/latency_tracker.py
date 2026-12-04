@@ -67,6 +67,10 @@ class LatencyTracker:
         vals = np.array(list(self._values), dtype=np.float32)
         return float(np.quantile(vals, q))
 
+    def p50(self) -> float | None:
+        """Return the median (50th percentile) latency or 0.0 if empty."""
+        return self.percentile(0.50)
+
     def p95(self) -> float | None:
         """Return the 95th percentile latency or None if empty."""
         return self.percentile(0.95)

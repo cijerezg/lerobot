@@ -772,3 +772,86 @@ def test_warm_and_offload_text_encoder_pins_encoder_to_cpu_and_caches_captions(m
     # Dtype/device _apply on policy leaves offloaded text_encoder untouched
     policy.to(dtype=torch.float32)
     assert policy.frozen.text_encoder.dummy.dtype == torch.float32
+
+
+def test_per_stream_sampler_shift_action_and_post_bw_anchor_encoding():
+    """cosmos_unipc_order2 and euler pass separate video vs action timesteps and preserve exact_x0 RTC."""
+    from lerobot.configs.types import RTCAttentionSchedule
+    from lerobot.policies.flux3.f3 import sampling
+    from lerobot.policies.flux3.processor_flux3 import make_flux3_pre_post_processors
+    from lerobot.policies.rtc.action_queue import ActionQueue
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+    from lerobot.rl.rtc_actor_runtime import encode_processed_anchor_leftover
+
+    seen_ticks: list[tuple[float, float]] = []
+    samples = {"x_video": torch.ones(1, 8, 4), "x_action": torch.ones(1, 12, 7)}
+
+    def linear_field(cur, ticks):
+        assert isinstance(ticks, dict)
+        tv = float(ticks["x_video"]) / 1000.0 if isinstance(ticks["x_video"], torch.Tensor) else float(ticks["x_video"])
+        ta = float(ticks["x_action"]) / 1000.0 if isinstance(ticks["x_action"], torch.Tensor) else float(ticks["x_action"])
+        seen_ticks.append((round(tv, 3), round(ta, 3)))
+        # Target x0 = 0.25 for video, -0.5 for action -> velocity = (x_t - x0) / t
+        return {
+            "x_video": (cur["x_video"] - 0.25) / max(tv, 1e-4),
+            "x_action": (cur["x_action"] - (-0.5)) / max(ta, 1e-4),
+        }
+
+    out_unipc = sampling.cosmos_unipc_order2(
+        samples, linear_field, n_steps=4, shift={"x_video": 5.0, "x_action": 2.0}
+    )
+    assert seen_ticks == [(0.999, 0.999), (0.937, 0.856), (0.833, 0.666), (0.624, 0.399)]
+    # Integer tick quantization (tick = int(sigma * 1000)) introduces ~5e-4 difference vs float sigma
+    assert torch.allclose(out_unipc["x_video"], torch.full_like(samples["x_video"], 0.25), atol=2e-3)
+    assert torch.allclose(out_unipc["x_action"], torch.full_like(samples["x_action"], -0.5), atol=2e-3)
+
+    seen_ticks.clear()
+    out_euler = sampling.euler(samples, linear_field, n_steps=4, alpha={"x_video": 5.0, "x_action": 2.0})
+    assert len(seen_ticks) == 4 and seen_ticks[-1][0] > seen_ticks[-1][1]
+    assert torch.allclose(out_euler["x_action"], torch.full_like(samples["x_action"], -0.5), atol=1e-4)
+
+    # Verify post-Butterworth direct anchor encoding + atomic ActionQueue.snapshot()
+    chunk_size = 18
+    q01 = [[-(k + 1) * 2.0] * 6 + [-100.0] for k in range(chunk_size)]
+    q99 = [[+(k + 1) * 2.0] * 6 + [0.0] for k in range(chunk_size)]
+    cfg = runtime_config(
+        action_representation="anchor",
+        chunk_size=chunk_size,
+        n_action_steps=chunk_size,
+        delta_absolute_dims=[-1],
+        sampler_shift=5.0,
+        sampler_shift_action=2.0,
+        normalization_stats={"state": {"q01": [-10.0] * 21, "q99": [10.0] * 21}, "action": {"q01": q01, "q99": q99}},
+        rtc_config=RTCConfig(
+            enabled=True,
+            prefix_attention_schedule=RTCAttentionSchedule.COSINE,
+            guidance_mode="exact_x0",
+            execution_horizon=4,
+            blend_horizon=6,
+            replan_steps=8,
+        ),
+    )
+    pre, _ = make_flux3_pre_post_processors(cfg)
+    normalizer = next(s for s in reversed(pre.steps) if callable(getattr(s, "_normalize_action", None)))
+
+    q = ActionQueue(cfg.rtc_config)
+    orig = torch.zeros(chunk_size, 7)
+    proc = torch.stack([torch.tensor([10.0 + k] * 6 + [-40.0]) for k in range(chunk_size)], dim=0)
+    anc_old = torch.tensor([10.0] * 6 + [-20.0])
+    q.merge(orig, proc, real_delay=3, anchor_state=anc_old)
+    _ = q.get()
+    _ = q.get()
+    idx, orig_lo, proc_lo, anc_snap = q.snapshot()
+    assert idx == 2 and orig_lo.shape == (13, 7) and proc_lo.shape == (13, 7)
+    assert torch.equal(anc_snap, anc_old)
+
+    anc_now = torch.tensor([12.0] * 6 + [-30.0])
+    encoded = encode_processed_anchor_leftover(proc_lo, anc_now, chunk_size, normalizer)
+    assert encoded.shape == (13, 7)
+    # Unnormalizing encoded at indices [0:13] + anc_now on [:6] must recover proc_lo bit-for-bit!
+    padded = torch.zeros(chunk_size, 7)
+    padded[:13] = encoded
+    unnorm = normalizer._normalize_action(padded[None], inverse=True)[0][:13]
+    reconstructed = unnorm.clone()
+    reconstructed[:, :6] += anc_now[None, :6]
+    assert torch.allclose(reconstructed, proc_lo, atol=1e-5)

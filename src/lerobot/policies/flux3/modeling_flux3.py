@@ -737,11 +737,18 @@ class Flux3Policy(PreTrainedPolicy):
         ctx_uc = self._context("", device) if any(g != 1.0 for g in guidance.values()) else None
         dit = self._inference_dit()
 
+        def _tick_to_float(val) -> float:
+            return float(val) / 1000.0 if isinstance(val, Tensor) and not val.is_floating_point() else float(val)
+
         def predict(samples: dict[str, Tensor], t) -> dict[str, Tensor]:
-            t = float(t) / 1000.0 if isinstance(t, Tensor) and not t.is_floating_point() else float(t)
+            if isinstance(t, dict):
+                t_vid = _tick_to_float(t["x_video"])
+                t_act = _tick_to_float(t[ak])
+            else:
+                t_vid = t_act = _tick_to_float(t)
             timesteps = {
-                "x_video_timesteps": torch.full((1, samples["x_video"].shape[1]), t, device=device),
-                f"{ak}_timesteps": torch.full((1, cfg.chunk_size), t, device=device),
+                "x_video_timesteps": torch.full((1, samples["x_video"].shape[1]), t_vid, device=device),
+                f"{ak}_timesteps": torch.full((1, cfg.chunk_size), t_act, device=device),
             }
             model_in = {k: v.to(mdt) for k, v in samples.items()}
             if ctx_uc is None:  # guidance 1.0 on every stream: a single conditional pass
@@ -759,12 +766,16 @@ class Flux3Policy(PreTrainedPolicy):
                 pred = sampling.cfg_two_pass(dit, model_in, fixed, timesteps, ctx_uc, ctx_c, guidance)
             return {k: v.float() for k, v in pred.items()}
 
+        shift_act = cfg.sampler_shift if cfg.sampler_shift_action is None else cfg.sampler_shift_action
+        shift_arg: float | dict[str, float] = (
+            cfg.sampler_shift if shift_act == cfg.sampler_shift else {"x_video": cfg.sampler_shift, ak: shift_act}
+        )
         if cfg.sampler == "cosmos_unipc":
             out = sampling.cosmos_unipc_order2(
-                flow, predict, n_steps=cfg.num_inference_steps, shift=cfg.sampler_shift
+                flow, predict, n_steps=cfg.num_inference_steps, shift=shift_arg
             )
         else:
-            out = sampling.euler(flow, predict, n_steps=cfg.num_inference_steps, alpha=cfg.sampler_shift)
+            out = sampling.euler(flow, predict, n_steps=cfg.num_inference_steps, alpha=shift_arg)
         return out[ak][0].float() / cfg.action_scale
 
     @torch.no_grad()

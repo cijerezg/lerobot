@@ -38,10 +38,12 @@ class RTCConfig:
     enabled: bool = True
 
     # Core RTC settings
-    # Todo change to exp
     prefix_attention_schedule: RTCAttentionSchedule = RTCAttentionSchedule.LINEAR
+    guidance_mode: str = "exact_x0"  # "exact_x0" (covariance-invariant 1/t) or "legacy_pi"
     max_guidance_weight: float = 10.0
     execution_horizon: int = 10
+    blend_horizon: int | None = None  # post-delay prefix blend width R; None = execution_horizon
+    replan_steps: int | None = None  # target steps between chunk merges; None = drain to execution_horizon + delay
 
     # Debug settings
     debug: bool = False
@@ -49,7 +51,13 @@ class RTCConfig:
 
     def __post_init__(self):
         """Validate RTC configuration parameters."""
+        if self.guidance_mode not in ("exact_x0", "legacy_pi"):
+            raise ValueError(f"guidance_mode must be 'exact_x0' or 'legacy_pi', got {self.guidance_mode!r}")
         if self.max_guidance_weight <= 0:
             raise ValueError(f"max_guidance_weight must be positive, got {self.max_guidance_weight}")
+        if self.blend_horizon is not None and self.blend_horizon < 0:
+            raise ValueError(f"blend_horizon must be non-negative, got {self.blend_horizon}")
+        if self.replan_steps is not None and self.replan_steps <= 0:
+            raise ValueError(f"replan_steps must be positive, got {self.replan_steps}")
         if self.debug_maxlen <= 0:
             raise ValueError(f"debug_maxlen must be positive, got {self.debug_maxlen}")
