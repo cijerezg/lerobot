@@ -5,7 +5,7 @@
 const L=window.ProbeCompare,h=L.h;
 const natural=(a,b)=>String(a).localeCompare(String(b),undefined,{numeric:true});
 const finite=x=>typeof x==='number'&&Number.isFinite(x);
-const HIDDEN=/spatial_memorization|jacobian|mem_temporal_attention|critic_value|value_distribution|future_visual_cases/i;
+const HIDDEN=/spatial_memorization|jacobian|mem_temporal_attention|critic_value|value_distribution|future_visual_cases|action_trace_sim/i;
 const CAMERA={img_external_0:'external_0',img_external_1:'external_1',img_wrist_0:'wrist_0',depth:'depth',img_top:'top',img_wrist:'wrist'};
 
 /* One rule per probe id. parse(key) -> {facets:{Axis:value}} for a faceted output,
@@ -22,9 +22,32 @@ const RULES={
   extraLabel:f=>`Also for episode ${f.Episode}, layer ${f.Layer}`,
   wall:{axis:'Camera',columns:2}
  },
+ action_trace:{
+  parse(key){
+   if(key==='action_trace.html')return {facets:{Split:'val',View:'3D inspector'}};
+   if(key==='action_trace_train.html')return {facets:{Split:'train',View:'3D inspector'}};
+   if(key==='energy_intricacy_error_heatmaps.png')return {facets:{Split:'val',View:'energy × intricacy'}};
+   if(key==='energy_intricacy_error_heatmaps_train.png')return {facets:{Split:'train',View:'energy × intricacy'}};
+   if(key==='intricacy_vs_mse.png')return {facets:{Split:'val',View:'intricacy vs MSE'}};
+   if(key==='intricacy_vs_mse_train.png')return {facets:{Split:'train',View:'intricacy vs MSE'}};
+   return null;
+  },
+  axes:['Split','View'],
+  order:{Split:['val','train'],View:['3D inspector','energy × intricacy','intricacy vs MSE']}
+ },
  future_video:{
-  parse(key){const m=key.match(/_frame(\d+)(_mistake)?\.mp4$/);if(!m)return null;return {facets:{Frame:m[1],Caption:m[2]?'mistakes are made':'no mistakes are made'}};},
-  order:{Caption:['no mistakes are made','mistakes are made']}
+  parse(key){
+   let m=key.match(/^(val|train)\/(.+?)(_mistake)?\.mp4$/);
+   if(m){
+    const clip=m[2].replace(/^(?:(.+?)_)?ep(\d+)_frame(\d+)$/,(_,s,e,f)=>(s?s+' ':'')+`ep${+e}:${+f}`);
+    return {facets:{Split:m[1],Clip:clip,Caption:m[3]?'mistakes are made':'no mistakes are made'}};
+   }
+   m=key.match(/_frame(\d+)(_mistake)?\.mp4$/);
+   if(!m)return null;
+   return {facets:{Split:'val',Clip:'frame '+m[1],Caption:m[2]?'mistakes are made':'no mistakes are made'}};
+  },
+  axes:['Split','Clip','Caption'],
+  order:{Split:['val','train'],Caption:['no mistakes are made','mistakes are made']}
  },
  action_trace_sim:{
   parse(key){const m=key.match(/^anchor\d+_ep(\d+)_fr(\d+)\.mp4$/);if(!m)return null;return {facets:{Episode:String(+m[1]),Frame:String(+m[2])}};}

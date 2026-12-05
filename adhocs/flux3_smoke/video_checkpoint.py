@@ -59,7 +59,7 @@ from lerobot.probes.action_trace_sim import (  # noqa: E402
     rgb255,
     to_qpos,
 )
-from lerobot.probes.utils import joint_names_for_dim  # noqa: E402
+from lerobot.probes.utils import joint_names_for_dim, sample_frames_across_subtasks  # noqa: E402
 from lerobot.rl.flux3 import windows  # noqa: E402
 from lerobot.rl.flux3.inference import COMMAND_HISTORY  # noqa: E402
 from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS, render_caption  # noqa: E402
@@ -101,7 +101,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", required=True, type=Path, help="<run>/checkpoints/<step>/pretrained_model")
     ap.add_argument("--data", required=True, type=Path, help="an annotated root (training or validation)")
-    ap.add_argument("--frames", type=int, nargs="+", required=True, help="dataset frame indices")
+    ap.add_argument("--frames", type=int, nargs="+", default=None, help="dataset frame indices; default auto-samples --n-frames across subtasks")
+    ap.add_argument("--n-frames", type=int, default=12, help="number of frames to auto-sample when --frames is omitted")
     ap.add_argument("--out", type=Path, default=Path("outputs/analysis/flux3_video_2026-11-26"))
     ap.add_argument("--subtask", default=None, help="step in the caption; default = the frame's annotated step")
     ap.add_argument("--speed", default=None, choices=SPEED_LEVELS, help="default = the frame's annotated speed")
@@ -189,9 +190,25 @@ def main() -> None:
     measured_rgb = hex_rgb(MEASURED_COLOR)
     sample_colors = [hex_rgb(SAMPLE_COLORS[k % len(SAMPLE_COLORS)]) for k in range(len(seeds))]
 
+    frame_indices = (
+        [min(max(int(i), 0), len(dataset) - 1) for i in args.frames]
+        if args.frames
+        else [
+            g_idx
+            for _, _, g_idx in sorted(
+                sample_frames_across_subtasks(
+                    dataset,
+                    args.n_frames,
+                    seed=42,
+                    stride=int(getattr(config, "image_stride", 1)),
+                    min_tail_frames=horizon,
+                )
+            )
+        ]
+    )
     args.out.mkdir(parents=True, exist_ok=True)
     try:
-        for index in args.frames:
+        for index in frame_indices:
             item = dataset[index]
             ep_idx = int(table.episode_index.iloc[index])
             subtask = args.subtask or next(

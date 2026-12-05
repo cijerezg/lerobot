@@ -55,6 +55,7 @@ import logging
 import math
 import os
 import sys
+import zlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -75,6 +76,7 @@ from lerobot.probes.utils import (
     probe_frame_inputs,
     register_config_choices,
     sample_action_inspector_frames,
+    sample_multi_source_anchors,
     trajectory_error_components,
 )
 from lerobot.robots.rebot_b601_follower.kinematics import LINK_NAMES, RebotKinematics
@@ -397,7 +399,7 @@ def _bin_labels(count: int) -> list[str]:
     return [f"bin {index + 1}" for index in range(count)]
 
 
-def _intricacy_diagnostics(records: list[dict], output_dir: str) -> dict:
+def _intricacy_diagnostics(records: list[dict], output_dir: str, *, suffix: str = "") -> dict:
     """Write target-intricacy/error plots and return their machine-readable summary."""
     import matplotlib
 
@@ -488,7 +490,7 @@ def _intricacy_diagnostics(records: list[dict], output_dir: str) -> dict:
     )
     ax.grid(alpha=0.2)
     fig.tight_layout()
-    fig.savefig(os.path.join(output_dir, "intricacy_vs_mse.png"), dpi=180)
+    fig.savefig(os.path.join(output_dir, f"intricacy_vs_mse{suffix}.png"), dpi=180)
     plt.close(fig)
 
     cells = []
@@ -574,7 +576,7 @@ def _intricacy_diagnostics(records: list[dict], output_dir: str) -> dict:
         "Prediction error after separating action magnitude from temporal intricacy"
         f"  (constant chunks excluded: {constant_count})"
     )
-    fig.savefig(os.path.join(output_dir, "energy_intricacy_error_heatmaps.png"), dpi=180)
+    fig.savefig(os.path.join(output_dir, f"energy_intricacy_error_heatmaps{suffix}.png"), dpi=180)
     plt.close(fig)
 
     horizon = int(records[0]["norm"]["gt"].shape[0]) if records else 0
@@ -1827,29 +1829,128 @@ button:hover { background:#f0f0f1; }
         handle.write(document)
 
 
+def _render_train_vs_val_fit(
+    val_records: list[dict],
+    train_records: list[dict],
+    val_fit: dict,
+    train_fit: dict,
+    output_dir: str,
+) -> None:
+    """Three-panel comparison of sampled trajectory fit on training vs held-out anchors."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    train_col = "#457B9D"
+    val_col = "#E63946"
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.6), constrained_layout=True)
+
+    # Panel 0: Normalized trajectory skill & relative errors
+    labels_0 = ["skill vs hold (↑)", "path / hold (↓)", "shape / hold (↓)", "terminal / hold (↓)"]
+    keys_0 = ["skill_vs_hold", "path_relative", "shape_relative", "terminal_relative"]
+    y0 = np.arange(len(keys_0))
+    t_vals = [float(train_fit.get(k, np.nan)) for k in keys_0]
+    v_vals = [float(val_fit.get(k, np.nan)) for k in keys_0]
+    axes[0].barh(y0 - 0.18, t_vals, height=0.34, color=train_col, label=f"train (n={len(train_records)})")
+    axes[0].barh(y0 + 0.18, v_vals, height=0.34, color=val_col, label=f"val (n={len(val_records)})")
+    axes[0].axvline(1.0, color="#666", linestyle=":", linewidth=1.1, label="hold-still = 1.0")
+    axes[0].axvline(0.0, color="#999", linewidth=0.8)
+    axes[0].set_yticks(y0, labels_0)
+    axes[0].invert_yaxis()
+    axes[0].set_xlabel("normalized ratio / skill")
+    axes[0].set_title(
+        f"Sampled trajectory fit (skill gap = {train_fit['skill_vs_hold'] - val_fit['skill_vs_hold']:+.3f})"
+    )
+    axes[0].legend(fontsize=8, loc="best")
+    axes[0].grid(axis="x", alpha=0.25)
+
+    # Panel 1: Physical task-space end-effector errors & fan spread (mm)
+    def _mm_stats(recs: list[dict], k: str) -> tuple[float, float]:
+        arr = np.asarray([r["metrics"][k] * 1000.0 for r in recs], dtype=np.float64)
+        sem = float(arr.std(ddof=1) / np.sqrt(arr.size)) if arr.size > 1 else 0.0
+        return float(arr.mean()), sem
+
+    labels_1 = ["best sample EE err", "sample 0 EE err", "terminal fan spread"]
+    keys_1 = ["ee_err_best", "ee_err_sample0", "spread_terminal"]
+    x1 = np.arange(len(keys_1))
+    for offset, recs, col, split_lbl in ((-0.16, train_records, train_col, "train"), (0.16, val_records, val_col, "val")):
+        means_1, sems_1 = zip(*(_mm_stats(recs, k) for k in keys_1), strict=True)
+        axes[1].errorbar(
+            x1 + offset,
+            means_1,
+            yerr=sems_1,
+            fmt="o",
+            color=col,
+            capsize=4,
+            markersize=7,
+            linewidth=1.5,
+            label=split_lbl,
+        )
+    axes[1].set_xticks(x1, labels_1, rotation=12)
+    axes[1].set_ylabel("millimetres (mean ± SEM)")
+    axes[1].set_title("Task-space EE error & multimodal spread")
+    axes[1].legend(fontsize=8, loc="best")
+    axes[1].grid(axis="y", alpha=0.25)
+
+    # Panel 2: Per-joint normalized MSE
+    joints = list(val_fit.get("mse_norm_by_joint", {}).keys())
+    y2 = np.arange(len(joints))
+    t_j = [float(train_fit.get("mse_norm_by_joint", {}).get(j, 0.0)) for j in joints]
+    v_j = [float(val_fit.get("mse_norm_by_joint", {}).get(j, 0.0)) for j in joints]
+    axes[2].barh(y2 - 0.18, t_j, height=0.34, color=train_col, label="train")
+    axes[2].barh(y2 + 0.18, v_j, height=0.34, color=val_col, label="val")
+    axes[2].set_yticks(y2, joints, fontsize=8)
+    axes[2].invert_yaxis()
+    axes[2].set_xlabel("normalized chunk MSE (sample 0)")
+    axes[2].set_title("Per-joint trajectory MSE: train vs val")
+    axes[2].legend(fontsize=8, loc="best")
+    axes[2].grid(axis="x", alpha=0.25)
+
+    fig.suptitle("Action Inspector — Does the policy fit training anchors better than held-out anchors?", fontweight="bold")
+    fig.savefig(os.path.join(output_dir, "train_vs_val_fit.png"), dpi=160)
+    plt.close(fig)
+
+
 def _write_manifest(
-    records: list[dict], output_dir: str, fit: dict, *, has_decoder_comparison: bool = False
+    records: list[dict],
+    output_dir: str,
+    fit: dict,
+    *,
+    train_records: list[dict] | None = None,
+    train_fit: dict | None = None,
+    has_decoder_comparison: bool = False,
 ) -> dict:
     """Expose action-inspector headline metrics to the manifest-driven viewer."""
 
-    def values(key: str) -> np.ndarray:
-        return np.asarray([record["metrics"][key] for record in records], dtype=np.float64)
+    def values(recs: list[dict], key: str) -> np.ndarray:
+        return np.asarray([record["metrics"][key] for record in recs], dtype=np.float64)
 
     summary = {
         "fit": fit,
         "anchors": len(records),
-        "initial_gap_pred_p90_mm": float(np.percentile(values("initial_gap_pred_max"), 90) * 1000),
-        "initial_travel_pred_p90_ms": float(np.percentile(values("initial_travel_pred_max_s"), 90) * 1000),
+        "initial_gap_pred_p90_mm": float(np.percentile(values(records, "initial_gap_pred_max"), 90) * 1000),
+        "initial_travel_pred_p90_ms": float(np.percentile(values(records, "initial_travel_pred_max_s"), 90) * 1000),
         "initial_orientation_gap_pred_p90_deg": float(
-            np.percentile(values("initial_orientation_gap_pred_max_deg"), 90)
+            np.percentile(values(records, "initial_orientation_gap_pred_max_deg"), 90)
         ),
-        "tool_clearance_min_mm": float(values("clearance_tool_pred").min() * 1000),
-        "whole_clearance_min_mm": float(values("clearance_pred").min() * 1000),
-        "position_error_best_mean_mm": float(values("ee_err_best").mean() * 1000),
-        "orientation_error_best_mean_deg": float(values("orientation_err_best_deg").mean()),
-        "gripper_error_best_mean_deg": float(values("gripper_err_best_deg").mean()),
-        "command_slew_max_ratio": float(values("command_slew_pred_max_ratio").max()),
+        "tool_clearance_min_mm": float(values(records, "clearance_tool_pred").min() * 1000),
+        "whole_clearance_min_mm": float(values(records, "clearance_pred").min() * 1000),
+        "position_error_best_mean_mm": float(values(records, "ee_err_best").mean() * 1000),
+        "orientation_error_best_mean_deg": float(values(records, "orientation_err_best_deg").mean()),
+        "gripper_error_best_mean_deg": float(values(records, "gripper_err_best_deg").mean()),
+        "command_slew_max_ratio": float(values(records, "command_slew_pred_max_ratio").max()),
     }
+    if train_records and train_fit is not None:
+        t_path_rel = float(train_fit.get("path_relative", 0.0))
+        v_path_rel = float(fit.get("path_relative", 0.0))
+        summary.update(
+            train_fit=train_fit,
+            train_anchors=len(train_records),
+            skill_gap_train_minus_val=float(train_fit["skill_vs_hold"] - fit["skill_vs_hold"]),
+            path_relative_ratio=float(v_path_rel / t_path_rel) if t_path_rel > 1e-9 else None,
+            position_error_best_train_mean_mm=float(values(train_records, "ee_err_best").mean() * 1000),
+        )
     how = (
         "Four panels, one anchor at a time. The large scene holds commanded paths only: "
         "demonstrated motion in black, the flow fan in colour, magenta for the "
@@ -1876,44 +1977,136 @@ def _write_manifest(
         )
     panels = [
         Panel(
+            "train_vs_val_fit.png",
+            "Train vs held-out sampled trajectory fit",
+            how="Left: normalized skill vs hold-still and relative path/shape/terminal error on sampled training vs held-out anchors. Middle: mean ± SEM end-effector error and multimodal fan spread in mm. Right: per-joint normalized MSE.",
+            primary=True,
+        ),
+        Panel(
             "action_trace.html",
-            "Interactive task-space and joint-space action inspector",
+            "Interactive task-space and joint-space action inspector (val)",
             how=how,
             primary=True,
         ),
         Panel(
+            "action_trace_train.html",
+            "Interactive task-space and joint-space action inspector (train)",
+            how=how,
+            primary=False,
+        ),
+        Panel(
             "energy_intricacy_error_heatmaps.png",
-            "Generated-action error by target energy and arm intricacy",
+            "Generated-action error by target energy and arm intricacy (val)",
             how="Rows and columns are quantile bins over non-constant demonstrated chunks; tied boundaries are collapsed. Each cell shows the median error and sample count. If error rises from left to right within a row, intricacy predicts difficulty after approximately controlling for action magnitude.",
             primary=True,
         ),
         Panel(
+            "energy_intricacy_error_heatmaps_train.png",
+            "Generated-action error by target energy and arm intricacy (train)",
+            how="Same energy × intricacy breakdown on sampled training anchors.",
+        ),
+        Panel(
             "intricacy_vs_mse.png",
-            "Target arm intricacy against arm-only generated-chunk MSE",
+            "Target arm intricacy against arm-only generated-chunk MSE (val)",
             how="Hexagon colour is chunk density. Intricacy is the fraction of trusted non-DC arm energy in k=4..20; orange diamonds contain a gripper transition but the gripper never enters the intricacy calculation. Correlation is descriptive and does not establish task importance.",
         ),
+        Panel(
+            "intricacy_vs_mse_train.png",
+            "Target arm intricacy against arm-only generated-chunk MSE (train)",
+            how="Same intricacy vs MSE scatter on sampled training anchors.",
+        ),
     ]
+    metric_groups = [
+        {
+            "title": "Trajectory fit · flow sample 0 (val)",
+            "keys": [
+                "fit.path_relative",
+                "fit.shape_relative",
+                "fit.terminal_relative",
+                "fit.terminal_direction_loss",
+            ],
+        }
+    ]
+    if train_fit is not None:
+        metric_groups.append(
+            {
+                "title": "Trajectory fit · flow sample 0 (train)",
+                "keys": [
+                    "train_fit.skill_vs_hold",
+                    "train_fit.path_relative",
+                    "train_fit.shape_relative",
+                    "train_fit.terminal_relative",
+                ],
+            }
+        )
     return write_index(
         output_dir,
         sys.modules[__name__],
         title="Action Inspector",
         group="Actions",
-        claim="Where would the policy command the arm, wrist, and gripper from this measured state?",
+        claim="Where would the policy command the arm, wrist, and gripper from measured held-out vs training states?",
         summary=summary,
         metrics=[
             Metric(
                 "fit.skill_vs_hold",
-                "Skill recovered vs hold-still",
+                "Skill recovered vs hold-still (val)",
                 good="high",
                 fmt=3,
                 baseline=0.0,
                 bad=0.0,
                 primary=True,
-                note="Fraction of the hold-still baseline's error the policy removes, from flow sample 0. At or below zero it is not predicting: repeating the measured pose scores as well.",
+                trend=True,
+                note="Fraction of the hold-still baseline's error the policy removes on held-out anchors, from flow sample 0. At or below zero it is not predicting: repeating the measured pose scores as well.",
+            ),
+            Metric(
+                "train_fit.skill_vs_hold",
+                "Skill recovered vs hold-still (train)",
+                good="high",
+                fmt=3,
+                baseline=0.0,
+                primary=True,
+                trend=True,
+                note="Same skill score on sampled training anchors across all training sources.",
+            ),
+            Metric(
+                "skill_gap_train_minus_val",
+                "Skill gap (train − val)",
+                good="low",
+                fmt=3,
+                baseline=0.0,
+                warn=0.15,
+                bad=0.35,
+                primary=True,
+                trend=True,
+                note="Training skill minus held-out skill. Large positive values mean the policy fits training demonstrations substantially better than held-out states.",
+            ),
+            Metric(
+                "path_relative_ratio",
+                "Path error val/train ratio",
+                good="low",
+                fmt=3,
+                baseline=1.0,
+                primary=True,
+                note="Held-out relative path MSE divided by training relative path MSE.",
+            ),
+            Metric(
+                "position_error_best_mean_mm",
+                "Best-sample EE error (val, mm)",
+                good="low",
+                fmt=1,
+                primary=True,
+                note="Mean across held-out anchors of the closest flow sample's mean end-effector path distance to the demonstration (mm).",
+            ),
+            Metric(
+                "position_error_best_train_mean_mm",
+                "Best-sample EE error (train, mm)",
+                good="low",
+                fmt=1,
+                note="Same best-sample end-effector path error on training anchors (mm).",
             ),
             Metric(
                 "fit.skill_vs_mean",
-                "Skill recovered vs dataset mean",
+                "Skill recovered vs dataset mean (val)",
                 good="high",
                 fmt=3,
                 baseline=0.0,
@@ -1957,7 +2150,7 @@ def _write_manifest(
             ),
             Metric(
                 "fit.path_relative",
-                "Path error / hold",
+                "Path error / hold (val)",
                 good="low",
                 fmt=3,
                 baseline=1.0,
@@ -1966,7 +2159,7 @@ def _write_manifest(
             ),
             Metric(
                 "fit.shape_relative",
-                "Temporal shape error / hold",
+                "Temporal shape error / hold (val)",
                 good="low",
                 fmt=3,
                 baseline=1.0,
@@ -1975,19 +2168,40 @@ def _write_manifest(
             ),
             Metric(
                 "fit.terminal_relative",
-                "Final-position error / hold",
+                "Final-position error / hold (val)",
                 good="low",
                 fmt=3,
                 baseline=1.0,
                 warn=1.0,
-                note="Error at target 30 over the final displacement the demonstration actually asked for.",
+                note="Error at the chunk's final target over the final displacement the demonstration actually asked for.",
+            ),
+            Metric(
+                "train_fit.path_relative",
+                "Path error / hold (train)",
+                good="low",
+                fmt=3,
+                baseline=1.0,
+            ),
+            Metric(
+                "train_fit.shape_relative",
+                "Temporal shape error / hold (train)",
+                good="low",
+                fmt=3,
+                baseline=1.0,
+            ),
+            Metric(
+                "train_fit.terminal_relative",
+                "Final-position error / hold (train)",
+                good="low",
+                fmt=3,
+                baseline=1.0,
             ),
             Metric(
                 "fit.path_mse",
                 "Path MSE (raw)",
                 good="low",
                 fmt=3,
-                note="Mean normalized action error over all 30 targets and joints, using flow sample 0. Scale-dependent — it rises with how far the chunk travels, so read fit.path_relative to compare anchors. Kept as a raw diagnostic; the auxiliary loss gates on fit.path_relative.",
+                note="Mean normalized action error over all chunk targets and joints, using flow sample 0. Scale-dependent — it rises with how far the chunk travels, so read fit.path_relative to compare anchors.",
             ),
             Metric(
                 "fit.shape_mse",
@@ -2001,7 +2215,7 @@ def _write_manifest(
                 "Final-position MSE (raw)",
                 good="low",
                 fmt=3,
-                note="Normalized error at target 30 only.",
+                note="Normalized error at the chunk's final target only.",
             ),
             Metric(
                 "fit.terminal_direction_loss",
@@ -2012,37 +2226,137 @@ def _write_manifest(
             ),
         ],
         panels=panels,
-        extra={
-            "viewer": {
-                "metric_groups": [
-                    {
-                        "title": "Trajectory fit · flow sample 0",
-                        "keys": [
-                            "fit.path_relative",
-                            "fit.shape_relative",
-                            "fit.terminal_relative",
-                            "fit.terminal_direction_loss",
-                        ],
-                    }
-                ]
-            }
-        },
-        see_also=["actions", "subtask_sweep"],
+        extra={"viewer": {"metric_groups": metric_groups}},
+        see_also=["objective", "future_video", "actions"],
     )
 
 
-def run(adapter, dataset, cfg, output_dir):
+def _collect_anchor_records(
+    adapter,
+    anchor_items: list[tuple[str, object, int, int, int]],
+    cfg,
+    kin: RebotKinematics,
+    *,
+    fps: float,
+    flow_sample_count: int,
+    has_decoder_comparison: bool,
+    split_tag: str | None = None,
+) -> list[dict]:
+    p = cfg.probe_parameters
+    decoder_predict = getattr(adapter, "predict_action_chunk_in_mode", None)
+    records: list[dict] = []
+    actuator_config = None
+    for anchor_idx, (src_name, ds, episode_idx, expected_frame_idx, global_idx) in enumerate(anchor_items):
+        obs, gt_actions, subtask, task_str, metadata, frame_idx = _observation(ds, cfg, global_idx)
+        if int(frame_idx) != int(expected_frame_idx):
+            raise RuntimeError(
+                f"Action Inspector sampler resolved frame {expected_frame_idx}, "
+                f"but dataset lookup returned {frame_idx}."
+            )
+        state_tensor = obs[OBS_STATE].reshape(-1).float().cpu()
+        if actuator_config is None:
+            actuator_config = _resolve_actuator_config(cfg, int(gt_actions.shape[-1]))
+        motor_speeds, joint_lower, joint_upper = actuator_config
+
+        samples = []
+        pred_norm = None
+        seed_offset = int(zlib.crc32(src_name.encode("utf-8")) % 100_000) if split_tag == "train" else 0
+        for sample_idx in range(flow_sample_count):
+            generator = torch.Generator(device=adapter.device)
+            generator.manual_seed(
+                action_inspector_sample_seed(p.random_seed + seed_offset, global_idx, sample_idx)
+            )
+            prediction, prediction_norm, _ = adapter.predict_action_chunk(
+                obs,
+                task_str,
+                state=state_tensor,
+                subtask=subtask,
+                metadata=metadata,
+                generator=generator,
+            )
+            samples.append(prediction.numpy())
+            if sample_idx == 0:
+                pred_norm = prediction_norm
+
+        fast_prediction = None
+        fast_error = None
+        if has_decoder_comparison and callable(decoder_predict):
+            try:
+                fast_prediction = decoder_predict(
+                    obs,
+                    task_str,
+                    inference_action_mode="discrete",
+                    state=state_tensor,
+                    subtask=subtask,
+                    metadata=metadata,
+                )[0].numpy()
+            except Exception as exc:
+                fast_error = f"{type(exc).__name__}: {exc}"[:240]
+                logging.warning(
+                    f"[action_trace] FAST decode failed at {src_name} ep{episode_idx}:{frame_idx}: {fast_error}",
+                    exc_info=True,
+                )
+
+        record = _analyse(
+            kin,
+            state_tensor.numpy(),
+            gt_actions.numpy(),
+            samples,
+            p.trace_table_z,
+            fps=fps,
+            motor_speeds_deg_s=motor_speeds,
+            joint_lower=joint_lower,
+            joint_upper=joint_upper,
+        )
+        record.update(
+            source=src_name,
+            episode=int(episode_idx),
+            frame=int(frame_idx),
+            global_idx=int(global_idx),
+            subtask=subtask,
+            cameras=_camera_context(obs),
+            camera_frames=_camera_frames(obs),
+            measured_states=_measured_states(ds, int(global_idx), int(episode_idx), int(gt_actions.shape[0])),
+            norm=_normalized_chunks(adapter, pred_norm, gt_actions, state_tensor),
+        )
+        if split_tag == "train":
+            short_src = os.path.basename(os.path.normpath(src_name))
+            sub_part = f" · {subtask}" if subtask else ""
+            record["trace_label"] = f"train · {short_src} · ep {episode_idx} frame {frame_idx}{sub_part}"
+        record["metrics"].update(_trajectory_metrics(record["norm"]))
+        record["metrics"]["mse_norm"] = record["metrics"]["path_mse"]
+        joint_names = joint_names_for_dim(int(gt_actions.shape[-1]))
+        gripper_indices = [index for index, name in enumerate(joint_names) if "gripper" in name.lower()]
+        record["metrics"]["gripper_transition"] = any(
+            float(gt_actions[:, index].max() - gt_actions[:, index].min()) > 1e-6
+            for index in gripper_indices
+        )
+        if has_decoder_comparison:
+            record.update(fast_error=fast_error, fast_chunk=None, fast_ee=None)
+            if fast_prediction is not None:
+                fast_chunk = apply_butterworth_filter(
+                    np.asarray(fast_prediction[: len(record["gt_chunk"])], dtype=np.float64)
+                )
+                if len(fast_chunk) < 1:
+                    raise RuntimeError("FAST reconstruction returned an empty action chunk.")
+                fast_geometry = _trajectory_geometry(kin, fast_chunk)
+                record.update(fast_chunk=fast_chunk, fast_ee=fast_geometry["ee"])
+        records.append(record)
+        prefix = f"[{split_tag or 'val'} {anchor_idx + 1}/{len(anchor_items)}]"
+        logging.info(f"{prefix} {_log_line(record)}")
+    return records
+
+
+def run(adapter, dataset, cfg, output_dir, train_dataset=None):
     """Probe entry point shared by the CLI and rl_offline's validation loop."""
     p = cfg.probe_parameters
     makedirs(output_dir)
     kin = RebotKinematics()
     fps = float(dataset.fps)
+    stride = int(getattr(cfg.policy, "image_stride", 1))
+    chunk_size = int(getattr(cfg.policy, "chunk_size", 30))
 
     decoder_predict = getattr(adapter, "predict_action_chunk_in_mode", None)
-    # Only a "both" checkpoint holds two decoders, and the comparison is only a
-    # comparison when the fan itself is the flow one: under
-    # inference_action_mode=discrete every draw is the same greedy FAST decode, and the
-    # scene would claim to show flow while showing FAST once per sample.
     has_decoder_comparison = bool(
         callable(decoder_predict)
         and getattr(cfg.policy, "action_mode", None) == "both"
@@ -2050,117 +2364,59 @@ def run(adapter, dataset, cfg, output_dir):
     )
     flow_sample_count = max(int(p.trace_n_samples), 1)
 
-    anchors = sample_action_inspector_frames(dataset, p, stride=int(getattr(cfg.policy, "image_stride", 1)))
+    anchors = sample_action_inspector_frames(dataset, p, stride=stride, min_tail_frames=chunk_size)
     if not anchors:
         raise ValueError(f"No anchors selected (trace_episodes={p.trace_episodes!r}).")
+    val_items = [("val", dataset, ep_idx, fr_idx, g_idx) for ep_idx, fr_idx, g_idx in anchors]
+
+    include_train = bool(train_dataset is not None and getattr(p, "trace_include_train", True))
+    train_items: list[tuple[str, object, int, int, int]] = []
+    if include_train:
+        from lerobot.probes.actions import reference_datasets
+
+        train_sources = reference_datasets(cfg, train_dataset)
+        train_items = sample_multi_source_anchors(
+            train_sources,
+            n_total=len(val_items),
+            seed=int(p.random_seed) + 10_007,
+            stride=stride,
+            min_tail_frames=chunk_size,
+            explicit=getattr(p, "trace_train_frames", None),
+        )
+
     logging.info(
-        f"[action_trace] {len(anchors)} anchors x {flow_sample_count} deterministic flow samples"
+        f"[action_trace] {len(val_items)} val anchors"
+        + (f" + {len(train_items)} train anchors" if train_items else "")
+        + f" x {flow_sample_count} deterministic flow samples"
         + (" + 1 greedy FAST reconstruction per anchor" if has_decoder_comparison else "")
     )
 
-    # A replayed CUDA graph can capture one noise tensor and collapse the fan. Every
-    # sample instead receives an independent deterministic seed: sample 0 is the draw the
-    # normalized fit metrics score, while samples 1..K make the fan reproducible across
-    # checkpoints and validation runs.
     adapter._set_probe_cuda_graph_enabled(False)
-    records = []
     try:
-        actuator_config = None
-        for anchor_idx, (episode_idx, expected_frame_idx, global_idx) in enumerate(anchors):
-            obs, gt_actions, subtask, task_str, metadata, frame_idx = _observation(dataset, cfg, global_idx)
-            if int(frame_idx) != int(expected_frame_idx):
-                raise RuntimeError(
-                    f"Action Inspector sampler resolved frame {expected_frame_idx}, "
-                    f"but dataset lookup returned {frame_idx}."
-                )
-            state_tensor = obs[OBS_STATE].reshape(-1).float().cpu()
-            if actuator_config is None:
-                actuator_config = _resolve_actuator_config(cfg, int(gt_actions.shape[-1]))
-            motor_speeds, joint_lower, joint_upper = actuator_config
-
-            samples = []
-            pred_norm = None
-            for sample_idx in range(flow_sample_count):
-                generator = torch.Generator(device=adapter.device)
-                generator.manual_seed(action_inspector_sample_seed(p.random_seed, global_idx, sample_idx))
-                prediction, prediction_norm, _ = adapter.predict_action_chunk(
-                    obs,
-                    task_str,
-                    state=state_tensor,
-                    subtask=subtask,
-                    metadata=metadata,
-                    generator=generator,
-                )
-                samples.append(prediction.numpy())
-                if sample_idx == 0:
-                    pred_norm = prediction_norm
-
-            fast_prediction = None
-            fast_error = None
-            if has_decoder_comparison:
-                try:
-                    fast_prediction = decoder_predict(
-                        obs,
-                        task_str,
-                        inference_action_mode="discrete",
-                        state=state_tensor,
-                        subtask=subtask,
-                        metadata=metadata,
-                    )[0].numpy()
-                # The comparison scene is a secondary view: a checkpoint that generates
-                # no decodable action tokens, or a machine that cannot fetch the FAST
-                # tokenizer, must not take the inspector down with it. The failure is
-                # logged and shown in the scene's own legend.
-                except Exception as exc:
-                    fast_error = f"{type(exc).__name__}: {exc}"[:240]
-                    logging.warning(
-                        f"[action_trace] FAST decode failed at ep{episode_idx}:{frame_idx}: {fast_error}",
-                        exc_info=True,
-                    )
-
-            record = _analyse(
+        records = _collect_anchor_records(
+            adapter,
+            val_items,
+            cfg,
+            kin,
+            fps=fps,
+            flow_sample_count=flow_sample_count,
+            has_decoder_comparison=has_decoder_comparison,
+            split_tag=None,
+        )
+        train_records = (
+            _collect_anchor_records(
+                adapter,
+                train_items,
+                cfg,
                 kin,
-                state_tensor.numpy(),
-                gt_actions.numpy(),
-                samples,
-                p.trace_table_z,
                 fps=fps,
-                motor_speeds_deg_s=motor_speeds,
-                joint_lower=joint_lower,
-                joint_upper=joint_upper,
+                flow_sample_count=flow_sample_count,
+                has_decoder_comparison=has_decoder_comparison,
+                split_tag="train",
             )
-            record.update(
-                episode=int(episode_idx),
-                frame=int(frame_idx),
-                global_idx=int(global_idx),
-                subtask=subtask,
-                cameras=_camera_context(obs),
-                camera_frames=_camera_frames(obs),
-                measured_states=_measured_states(dataset, int(global_idx), int(episode_idx), int(gt_actions.shape[0])),
-                norm=_normalized_chunks(adapter, pred_norm, gt_actions, state_tensor),
-            )
-            record["metrics"].update(_trajectory_metrics(record["norm"]))
-            record["metrics"]["mse_norm"] = record["metrics"]["path_mse"]
-            joint_names = joint_names_for_dim(int(gt_actions.shape[-1]))
-            gripper_indices = [index for index, name in enumerate(joint_names) if "gripper" in name.lower()]
-            record["metrics"]["gripper_transition"] = any(
-                float(gt_actions[:, index].max() - gt_actions[:, index].min()) > 1e-6
-                for index in gripper_indices
-            )
-            if has_decoder_comparison:
-                record.update(fast_error=fast_error, fast_chunk=None, fast_ee=None)
-                if fast_prediction is not None:
-                    # Smoothed like the flow fan: the two share one set of axes, and the
-                    # comparison is only a comparison if both are the deployed command.
-                    fast_chunk = apply_butterworth_filter(
-                        np.asarray(fast_prediction[: len(record["gt_chunk"])], dtype=np.float64)
-                    )
-                    if len(fast_chunk) < 1:
-                        raise RuntimeError("FAST reconstruction returned an empty action chunk.")
-                    fast_geometry = _trajectory_geometry(kin, fast_chunk)
-                    record.update(fast_chunk=fast_chunk, fast_ee=fast_geometry["ee"])
-            records.append(record)
-            logging.info(f"[{anchor_idx + 1}/{len(anchors)}] {_log_line(record)}")
+            if train_items
+            else None
+        )
     finally:
         adapter._restore_probe_cuda_graph_enabled()
 
@@ -2181,7 +2437,39 @@ def run(adapter, dataset, cfg, output_dir):
     with open(os.path.join(output_dir, "action_metrics.json"), "w") as handle:
         json.dump(fit, handle, indent=2)
 
-    _write_manifest(records, output_dir, fit, has_decoder_comparison=has_decoder_comparison)
+    train_fit = None
+    if train_records:
+        train_fig = _figure(train_records, p, fps=fps)
+        _write_dashboard_html(
+            train_fig,
+            train_records,
+            os.path.join(output_dir, "action_trace_train.html"),
+            page_title="Action Inspector · Train",
+            subtitle=(
+                "Commanded end-effector paths and flow-sample fan on sampled training demonstrations. "
+                "Compare against the val inspector to check memorisation vs generalisation."
+            ),
+        )
+        with open(os.path.join(output_dir, "metrics_train.csv"), "w", newline="") as handle:
+            t_columns = ["source", "episode", "frame", "global_idx", *train_records[0]["metrics"]]
+            t_writer = csv.DictWriter(handle, fieldnames=t_columns)
+            t_writer.writeheader()
+            for record in train_records:
+                t_writer.writerow({key: record.get(key, record["metrics"].get(key)) for key in t_columns})
+        train_fit = _fit_metrics(train_records)
+        train_fit["intricacy"] = _intricacy_diagnostics(train_records, output_dir, suffix="_train")
+        with open(os.path.join(output_dir, "action_metrics_train.json"), "w") as handle:
+            json.dump(train_fit, handle, indent=2)
+        _render_train_vs_val_fit(records, train_records, fit, train_fit, output_dir)
+
+    _write_manifest(
+        records,
+        output_dir,
+        fit,
+        train_records=train_records,
+        train_fit=train_fit,
+        has_decoder_comparison=has_decoder_comparison,
+    )
     _write_records_npz(
         records,
         output_dir,
@@ -2192,10 +2480,14 @@ def run(adapter, dataset, cfg, output_dir):
     )
 
     logging.info(
-        f"[action_trace] mse_norm={fit['mse_norm']:.4f}  hold={fit['baseline_hold']:.4f}  "
-        f"dataset-mean={fit['baseline_dataset_mean']:.4f}  "
-        f"skill_vs_hold={fit['skill_vs_hold']:+.3f}  skill_vs_mean={fit['skill_vs_mean']:+.3f}  "
-        f"worst joint: {fit['worst_joint']} {fit['worst_joint_mse_norm']:.4f}"
+        f"[action_trace] val mse_norm={fit['mse_norm']:.4f}  hold={fit['baseline_hold']:.4f}  "
+        f"skill_vs_hold={fit['skill_vs_hold']:+.3f}"
+        + (
+            f"  |  train skill_vs_hold={train_fit['skill_vs_hold']:+.3f}  "
+            f"gap={train_fit['skill_vs_hold'] - fit['skill_vs_hold']:+.3f}"
+            if train_fit is not None
+            else ""
+        )
     )
 
     logging.info("── largest initial policy target gaps ──")
@@ -2251,7 +2543,20 @@ def cli(cfg: ActionTraceProbeConfig):
     dataset = load_probe_dataset(cfg)
     adapter = ProbablePolicy.for_config(cfg, device, dataset=dataset)
     output_dir = os.path.join(cfg.probe_parameters.output_dir, "action_trace")
-    run(adapter, dataset, cfg, output_dir)
+    val_path = getattr(cfg, "val_dataset_path", None)
+    if val_path and getattr(cfg.dataset, "root", None) is None:
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+        val_dataset = LeRobotDataset(
+            repo_id=cfg.dataset.repo_id,
+            root=val_path,
+            video_backend=cfg.dataset.video_backend,
+        )
+        val_dataset.delta_timestamps = None
+        val_dataset.delta_indices = None
+        run(adapter, val_dataset, cfg, output_dir, train_dataset=dataset)
+    else:
+        run(adapter, dataset, cfg, output_dir)
     logging.info(f"Done. Output in {output_dir}/")
 
 

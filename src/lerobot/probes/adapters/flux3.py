@@ -316,6 +316,10 @@ class Flux3Adapter(ProbablePolicy):
         pred = self._policy.dit(**self._policy._cast_inputs(kwargs))
 
         sq_err = (pred[ak].float() - targets[ak].float()).square()  # [K, chunk_size, action_dim]
+        vid_sq = (pred["x_video"].float() - targets["x_video"].float()).square()  # [K, t_lat * h * w, C]
+        t_lat = int(self._policy.packer.predicted_latent_frames(cfg))
+        vid_sq_3d = vid_sq.reshape(k, t_lat, -1)
+        vid_order = torch.argsort(video_t)
         losses = packing.flow_loss(
             pred,
             targets,
@@ -342,6 +346,9 @@ class Flux3Adapter(ProbablePolicy):
             "loss_flow_by_timestep": sq_err.mean(dim=(1, 2)).cpu().numpy(),
             "loss_flow_by_action_step": sq_err.mean(dim=(0, 2)).cpu().numpy(),
             "loss_flow_by_dim": sq_err.mean(dim=(0, 1)).cpu().numpy(),
+            "loss_video_by_timestep": vid_sq_3d[vid_order].mean(dim=(1, 2)).cpu().numpy(),
+            "loss_video_by_latent_frame": vid_sq_3d.mean(dim=(0, 2)).cpu().numpy(),
+            "video_timesteps": video_t[vid_order].cpu().numpy(),
             "flow_timesteps": action_t.numpy(),
             "valid_dims": [True] * self.action_dim,
         }

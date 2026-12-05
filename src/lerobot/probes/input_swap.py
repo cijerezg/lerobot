@@ -231,6 +231,8 @@ def _parse_pairs(spec: str, grid: np.ndarray) -> tuple[list[tuple[int, int, str]
     """Parse ``anchor:donor,...`` or ``group=anchor:donor,...`` snapped onto ``grid``."""
     out: list[tuple[int, int, str]] = []
     has_groups = False
+    max_idx = int(grid[-1]) if len(grid) else -1
+    skipped_oob = 0
     for raw in spec.split(","):
         item = raw.strip()
         if not item:
@@ -242,7 +244,15 @@ def _parse_pairs(spec: str, grid: np.ndarray) -> tuple[list[tuple[int, int, str]
         else:
             group, pair_s = "picked", item
         anchor_s, donor_s = pair_s.strip().split(":")
-        out.append((_snap(grid, int(anchor_s)), _snap(grid, int(donor_s)), group))
+        a_i, d_i = int(anchor_s), int(donor_s)
+        if not (0 <= a_i <= max_idx and 0 <= d_i <= max_idx):
+            skipped_oob += 1
+            continue
+        out.append((_snap(grid, a_i), _snap(grid, d_i), group))
+    if skipped_oob:
+        logging.warning(
+            f"[input_swap] Skipped {skipped_oob} input_swap_pairs outside dataset range [0, {max_idx}]"
+        )
     return out, has_groups
 
 

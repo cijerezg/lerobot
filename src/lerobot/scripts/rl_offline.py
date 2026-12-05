@@ -249,8 +249,9 @@ _VALIDATION_PROBES = (
     _ValidationProbeSpec("enable_tip_target", "lerobot.probes.tip_target", "tip_target"),
     _ValidationProbeSpec("enable_actions", "lerobot.probes.actions", "actions"),
     _ValidationProbeSpec("enable_action_trace", "lerobot.probes.action_trace_probe", "action_trace"),
-    # Must follow action_trace: plays its action_trace_records.npz.
+    # Legacy: plays action_trace's action_trace_records.npz (superseded by enable_future_video).
     _ValidationProbeSpec("enable_action_trace_sim", "lerobot.probes.action_trace_sim_probe", "action_trace_sim"),
+    _ValidationProbeSpec("enable_future_video", "lerobot.probes.future_video_probe", "future_video"),
     _ValidationProbeSpec("enable_attention", "lerobot.probes.attention", "attention"),
     _ValidationProbeSpec("enable_critic_values_distribution", "lerobot.probes.critic", "critic"),
     _ValidationProbeSpec("enable_representations", "lerobot.probes.representations", "representations"),
@@ -383,6 +384,14 @@ def _run_validation_probes(
                             scalars = module.aim_scalars(summary)
                             scalars["Optimization step"] = step
                             aim_logger.log_dict(d=scalars, mode="train", custom_step_key="Optimization step")
+                    elif spec.output_subdir in {"action_trace", "future_video"}:
+                        run_probe(
+                            adapter,
+                            val_dataset,
+                            cfg,
+                            probe_output_dir,
+                            train_dataset=reference_dataset,
+                        )
                     else:
                         run_probe(adapter, val_dataset, cfg, probe_output_dir)
             except Exception as exc:

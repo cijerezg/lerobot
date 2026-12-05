@@ -53,7 +53,7 @@ quality = []
 for i, r in table.iterrows():
     good = r.quality == "high" and not r.mistake
     if r["class"] == "release":
-        good = good and i > 0 and table.window[i - 1] == r.window and table["class"][i - 1] == "move" and quality[i - 1] == "high"
+        good = good and i > 0 and table.root[i - 1] == r.root and table.episode[i - 1] == r.episode and table.end[i - 1] == r.start and table["class"][i - 1] == "move" and quality[i - 1] == "high"
     quality.append("high" if good else None)
 table["quality"] = quality
 # a class with fewer than 30 segments has no cuts and gets no speed label (rubric section 3)

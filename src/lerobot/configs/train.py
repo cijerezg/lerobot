@@ -330,7 +330,8 @@ class ProbeConfig:
     enable_action_trace: bool = (
         False  # interactive action inspector: 3D, wrist/gripper, safety, multimodality
     )
-    enable_action_trace_sim: bool = False  # action_trace's samples played on the MuJoCo reBot -> one mp4 per anchor (needs enable_action_trace)
+    enable_action_trace_sim: bool = False  # legacy: action_trace's samples played on the MuJoCo reBot (superseded by enable_future_video)
+    enable_future_video: bool = False  # flux3_rl: predicted future video + MuJoCo sim arm + 7-DOF joint curves on val & train anchors
     enable_metadata_steering: bool = False  # quality/mistake clause: steering range + usefulness
     enable_depth_modality: bool = False  # matched foreign/stale depth + null sensor-loss stress
     enable_depth_event: bool = False  # depth read at pre-grasp frames against far-from-event controls
@@ -502,8 +503,9 @@ class ProbeConfig:
     objective_n_frames_per_episode: int | None = None
     objective_max_episodes: int | None = None
     # Multi-step diffusion sampling per frame (offset/shape/collapse); off by default because
-    # 8-sample rollouts dominate runtime and action_trace already measures sampled trajectories.
+    # 8-sample rollouts dominate runtime unless objective_sample_fit_frames subsamples each split.
     objective_sample_fit: bool = False
+    objective_sample_fit_frames: int | None = None
 
     # Input swap. Anchors are n_frames_per_episode evenly spaced per episode unless
     # overridden; every anchor gets three donors (same_episode / matched / random) and
@@ -609,13 +611,26 @@ class ProbeConfig:
 
     # Action trace (URDF forward kinematics; open-loop pre-flight)
     trace_episodes: str | None = None  # comma-separated episode indices; None = all
-    trace_frames: str | None = None  # explicit "ep:frame,ep:frame" anchors (snapped to the image stride); overrides the stride sampler
+    trace_frames: str | None = None  # explicit "ep:frame,ep:frame" val anchors (snapped to the image stride); overrides the stride sampler
+    trace_train_frames: str | None = None  # optional explicit "[source:]ep:frame,..." train anchors; None = auto-sample across training sources/subtasks
+    trace_include_train: bool = True  # also score and render an interactive inspector over matched training anchors when train_dataset is provided
     trace_anchor_stride_s: float = 2.0  # seconds between anchor frames
     trace_max_anchors_per_episode: int = 30
     trace_n_samples: int = 4  # independent flow draws per anchor — the fan
     trace_table_z: float = 0.0  # table plane height (m). 0 = the arm's own mounting plane.
     trace_clearance_warn_m: float = 0.01  # samples dipping below this are drawn red
     trace_sim_args: str = ""  # extra action_trace_sim flags for enable_action_trace_sim, e.g. "--time-scale 2 --execute"
+
+    # Future video + MuJoCo sim arm (flux3_rl: predicted wrist/camera video + posed/executed sim arm + joint strip)
+    future_video_n_frames: int = 24  # anchors per split when explicit frames are unset, drawn across object x mid-air/contact phases
+    future_video_frames: str | None = None  # optional explicit "ep:frame,..." (or global frame indices) for val
+    future_video_train_frames: str | None = None  # optional explicit "[source:]ep:frame,..." for train
+    future_video_n_seeds: int = 3  # independent flow draws rendered & scored per anchor
+    future_video_include_train: bool = True  # render & score training anchors alongside val anchors
+    future_video_include_mistake: bool = False  # also render counterfactual "Mistakes are made." clips (_mistake.mp4)
+    future_video_execute: bool = False  # step chunks through MuJoCo position actuators instead of kinematic posing
+    future_video_substeps: int = 17  # MuJoCo physics substeps per action tick when future_video_execute is True
+    future_video_time_scale: float = 2.0  # playback slow-motion factor (2.0 = half speed)
 
 
 @dataclass(kw_only=True)

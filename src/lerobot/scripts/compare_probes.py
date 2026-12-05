@@ -181,22 +181,31 @@ def _interactive_samples(
     probe_dir: Path, probe_id: str, panel_file: str
 ) -> tuple[str, list[dict]] | None:
     """Return the internal frame order for inspectors the comparison UI can coordinate."""
-    if probe_id == "action_trace" and panel_file == "action_trace.html":
-        metrics_path = probe_dir / "metrics.csv"
+    if probe_id == "action_trace" and panel_file in {"action_trace.html", "action_trace_train.html"}:
+        csv_name = "metrics_train.csv" if panel_file == "action_trace_train.html" else "metrics.csv"
+        metrics_path = probe_dir / csv_name
         if not metrics_path.is_file():
             return None
         with metrics_path.open(newline="") as file:
             rows = list(csv.DictReader(file))
-        samples = [
-            {
-                "key": f"{row['episode']}:{row['frame']}",
-                "label": f"episode {row['episode']} · frame {row['frame']}",
-                "episode": int(row["episode"]),
-                "frame": int(row["frame"]),
-                "global_idx": int(row["global_idx"]),
-            }
-            for row in rows
-        ]
+        samples = []
+        for row in rows:
+            src = os.path.basename(os.path.normpath(row["source"])) if row.get("source") else ""
+            key = f"{src}:{row['episode']}:{row['frame']}" if src else f"{row['episode']}:{row['frame']}"
+            label = (
+                f"{src} · episode {row['episode']} · frame {row['frame']}"
+                if src
+                else f"episode {row['episode']} · frame {row['frame']}"
+            )
+            samples.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "episode": int(row["episode"]),
+                    "frame": int(row["frame"]),
+                    "global_idx": int(row["global_idx"]),
+                }
+            )
         return "frame", samples
 
     if probe_id == "objective" and panel_file == "action_exemplars.html":

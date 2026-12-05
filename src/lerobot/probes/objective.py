@@ -243,6 +243,7 @@ def measure_split(adapter, datasets, cfg, split: str, timesteps: np.ndarray) -> 
     grid = torch.from_numpy(timesteps).float()
     per_source = None if max_episodes is None else max(int(max_episodes) // max(len(datasets), 1), 1)
     run_sample_fit = bool(getattr(p, "objective_sample_fit", False))
+    sample_fit_cap = getattr(p, "objective_sample_fit_frames", None)
 
     episode_indices = [(name, dataset, build_episode_index(dataset)) for name, dataset in datasets]
     target_total = getattr(p, "objective_n_frames", None)
@@ -255,62 +256,78 @@ def measure_split(adapter, datasets, cfg, split: str, timesteps: np.ndarray) -> 
     else:
         n_frames = int(getattr(p, "objective_n_frames_per_episode", None) or p.n_frames_per_episode)
 
-    rows: list[dict] = []
+    planned: list[tuple[str, object, dict[int, int], tuple[int, int, int]]] = []
     for name, dataset, ep_index in episode_indices:
         episode_lengths = {ep: len(idx) for ep, idx in ep_index.items()}
         samples = sample_episodes_evenly(dataset, n_frames, per_source, p.random_seed, stride)
-        for ep_idx, fr_idx, global_idx in samples:
-            frame = probe_frame_inputs(dataset, cfg, global_idx, chunk_size)
-            seed = int(p.random_seed) + int(global_idx)
-            losses = adapter.training_losses(
-                frame,
-                flow_timesteps=grid,
-                # Same frame -> same noise at every checkpoint, so a difference between
-                # two checkpoints is the model changing and nothing else.
-                flow_noise_seed=seed,
-                dropout=False,
+        for sample in samples:
+            planned.append((name, dataset, episode_lengths, sample))
+
+    sample_fit_indices: set[int] = set()
+    if run_sample_fit and planned:
+        if sample_fit_cap is None or int(sample_fit_cap) >= len(planned):
+            sample_fit_indices = set(range(len(planned)))
+        elif int(sample_fit_cap) > 0:
+            sample_fit_indices = {
+                int(idx) for idx in np.linspace(0, len(planned) - 1, int(sample_fit_cap), dtype=int)
+            }
+
+    rows: list[dict] = []
+    per_source_counts: dict[str, int] = defaultdict(int)
+    for row_idx, (name, dataset, episode_lengths, (ep_idx, fr_idx, global_idx)) in enumerate(planned):
+        frame = probe_frame_inputs(dataset, cfg, global_idx, chunk_size)
+        seed = int(p.random_seed) + int(global_idx)
+        losses = adapter.training_losses(
+            frame,
+            flow_timesteps=grid,
+            # Same frame -> same noise at every checkpoint, so a difference between
+            # two checkpoints is the model changing and nothing else.
+            flow_noise_seed=seed,
+            dropout=False,
+        )
+        if "loss_flow_joint" not in losses:
+            losses["loss_flow_joint"] = losses.get("loss_hand_joint")
+            if losses["loss_flow_joint"] is None:
+                losses["loss_flow_joint"] = losses.get("loss_flow")
+        fit: dict = {}
+        if row_idx in sample_fit_indices:
+            # GT past the episode end is the last action repeated (get_frame_data);
+            # those steps are not scored.
+            n_steps = min(chunk_size, episode_lengths[ep_idx] - int(fr_idx))
+            state = frame["state"]
+            hold = state[: frame["gt_actions"].shape[-1]].unsqueeze(0).repeat(chunk_size, 1)
+            fit = sample_fit(
+                draw_samples(adapter, frame, seed, SAMPLE_COUNT),
+                adapter.normalize_gt_actions(frame["gt_actions"], state),
+                adapter.normalize_gt_actions(hold, state),
+                losses["valid_dims"],
+                n_steps,
             )
-            if "loss_flow_joint" not in losses:
-                losses["loss_flow_joint"] = losses.get("loss_hand_joint")
-                if losses["loss_flow_joint"] is None:
-                    losses["loss_flow_joint"] = losses.get("loss_flow")
-            fit: dict = {}
-            if run_sample_fit:
-                # GT past the episode end is the last action repeated (get_frame_data);
-                # those steps are not scored.
-                n_steps = min(chunk_size, episode_lengths[ep_idx] - int(fr_idx))
-                state = frame["state"]
-                hold = state[: frame["gt_actions"].shape[-1]].unsqueeze(0).repeat(chunk_size, 1)
-                fit = sample_fit(
-                    draw_samples(adapter, frame, seed, SAMPLE_COUNT),
-                    adapter.normalize_gt_actions(frame["gt_actions"], state),
-                    adapter.normalize_gt_actions(hold, state),
-                    losses["valid_dims"],
-                    n_steps,
-                )
-            rows.append(
-                {
-                    **losses,
-                    **fit,
-                    # Kept per frame, not pooled from the sidecar, so the floor and
-                    # ceiling describe exactly the frames the BCE was measured on.
-                    **{
-                        f"depth_event_{head}_target": (
-                            float(frame[key]) if frame.get(key) is not None else None
-                        )
-                        for head, key in DEPTH_EVENT_TARGET_BY_HEAD.items()
-                    },
-                    "split": split,
-                    "source": name,
-                    "source_root": str(getattr(dataset, "root", "")),
-                    "episode_idx": int(ep_idx),
-                    "frame_idx": int(fr_idx),
-                    "global_idx": int(global_idx),
-                    "subtask": frame["subtask"],
-                    "progress": fr_idx / max(episode_lengths.get(ep_idx, 1) - 1, 1),
-                }
-            )
-        logging.info(f"[objective] {split}/{name}: {len(samples)} frames measured")
+        rows.append(
+            {
+                **losses,
+                **fit,
+                # Kept per frame, not pooled from the sidecar, so the floor and
+                # ceiling describe exactly the frames the BCE was measured on.
+                **{
+                    f"depth_event_{head}_target": (
+                        float(frame[key]) if frame.get(key) is not None else None
+                    )
+                    for head, key in DEPTH_EVENT_TARGET_BY_HEAD.items()
+                },
+                "split": split,
+                "source": name,
+                "source_root": str(getattr(dataset, "root", "")),
+                "episode_idx": int(ep_idx),
+                "frame_idx": int(fr_idx),
+                "global_idx": int(global_idx),
+                "subtask": frame["subtask"],
+                "progress": fr_idx / max(episode_lengths.get(ep_idx, 1) - 1, 1),
+            }
+        )
+        per_source_counts[name] += 1
+    for name, count in per_source_counts.items():
+        logging.info(f"[objective] {split}/{name}: {count} frames measured")
     return rows
 
 
@@ -562,6 +579,11 @@ def build_summary(val_rows, train_rows, timesteps, action_dim, n_action_tokens, 
     summary["loss_flow_by_timestep"] = curves("loss_flow_by_timestep")
     summary["loss_flow_by_action_step"] = curves("loss_flow_by_action_step")
     summary["loss_flow_by_joint"] = curves("loss_flow_by_dim", joint_names_for_dim(action_dim))
+    summary["loss_video_by_timestep"] = curves("loss_video_by_timestep")
+    summary["loss_video_by_latent_frame"] = curves("loss_video_by_latent_frame")
+    video_t_stack = stacked(val_rows, "video_timesteps")
+    if video_t_stack is not None:
+        summary["video_timesteps"] = video_t_stack.mean(axis=0).tolist()
     # FAST spans are variable length, so the far positions are averaged over only the
     # frames whose span reached that far. Keep the counts: without them the thin tail
     # reads as a real drop in cross-entropy.
@@ -578,7 +600,9 @@ def build_summary(val_rows, train_rows, timesteps, action_dim, n_action_tokens, 
         {
             key: value
             for key, value in row.items()
-            if not isinstance(value, np.ndarray) and not key.startswith("loss_flow_by")
+            if not isinstance(value, np.ndarray)
+            and not key.startswith("loss_flow_by")
+            and not key.startswith("loss_video_by")
         }
         for row in val_rows + train_rows
     ]
@@ -735,8 +759,10 @@ def render_objective(summary, val_rows, train_rows, output_dir: str) -> None:
     _pair_points(axes[0], summary["loss_flow_joint"], "Joint flow loss", "$\\mathcal{L}_{flow}$")
     if summary["loss_discrete_ce"]:
         _pair_points(axes[1], summary["loss_discrete_ce"], "FAST token cross-entropy", "CE (nats)")
+    elif summary.get("loss_video_flow"):
+        _pair_points(axes[1], summary["loss_video_flow"], "Future video flow loss", "$\\mathcal{L}_{video}$")
     else:
-        axes[1].text(0.5, 0.5, "no discrete head", ha="center", va="center")
+        axes[1].text(0.5, 0.5, "no discrete / video head", ha="center", va="center")
         axes[1].axis("off")
     _overlaid_hist(
         axes[2], val_rows, train_rows, "loss_flow_joint", "Per-frame joint flow loss", "$\\mathcal{L}_{flow}$ per frame"
@@ -757,6 +783,49 @@ def render_objective(summary, val_rows, train_rows, output_dir: str) -> None:
     )
     fig.tight_layout(rect=(0, 0, 1, 0.90))
     fig.savefig(os.path.join(output_dir, "objective.png"), bbox_inches="tight", dpi=125)
+    plt.close(fig)
+
+
+def render_video_objective(summary, val_rows, train_rows, output_dir: str) -> None:
+    """Dedicated future-video generalisation view: train vs val means, distribution, ECDF, and horizon profile."""
+    if not summary.get("loss_video_flow"):
+        return
+    has_latent = bool(summary.get("loss_video_by_latent_frame"))
+    ncols = 4 if has_latent else 3
+    fig, axes = plt.subplots(1, ncols, figsize=(5.4 * ncols, 4.4))
+    _pair_points(axes[0], summary["loss_video_flow"], "Future video flow loss", "$\\mathcal{L}_{video}$")
+    _overlaid_hist(
+        axes[1],
+        val_rows,
+        train_rows,
+        "loss_video_flow",
+        "Per-frame future video flow loss",
+        "$\\mathcal{L}_{video}$ per frame",
+    )
+    _ecdf_panel(
+        axes[2],
+        val_rows,
+        train_rows,
+        "loss_video_flow",
+        "Video loss CDF — tail or shift?",
+        "$\\mathcal{L}_{video}$ per frame",
+    )
+    if has_latent:
+        for split, color in (("train", TRAIN_COLOR), ("val", VAL_COLOR)):
+            curve = summary["loss_video_by_latent_frame"].get(split)
+            if curve:
+                axes[3].plot(np.arange(len(curve)), curve, "o-", color=color, label=split, linewidth=1.6)
+        axes[3].set_xlabel("predicted 3D latent frame index")
+        axes[3].set_ylabel("$\\mathcal{L}_{video}$")
+        axes[3].legend(fontsize=8)
+        _style(axes[3], "Video flow loss along the future horizon")
+    fig.suptitle(
+        f"Future video generalisation — {summary['n_val_frames']} val / {summary['n_train_frames']} train frames",
+        fontsize=12,
+        fontweight="bold",
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.90))
+    fig.savefig(os.path.join(output_dir, "video_objective.png"), bbox_inches="tight", dpi=125)
     plt.close(fig)
 
 
@@ -1171,6 +1240,7 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
         json.dump(summary, f, indent=2)
 
     render_objective(summary, val_rows, train_rows, output_dir)
+    render_video_objective(summary, val_rows, train_rows, output_dir)
     render_flow_components(summary, output_dir)
     render_sample_fit(summary, output_dir)
     render_flow(summary, output_dir)
@@ -1301,14 +1371,57 @@ def _write_index(summary: dict, output_dir: str) -> None:
                 note="$\\bar{\\mathcal{L}}_{val} / \\bar{\\mathcal{L}}_{train}$. The floor "
                 "compresses this toward 1, so a small excess is a large effect.",
             ),
+            Metric(
+                "loss_flow_joint.train",
+                "Joint flow loss (train)",
+                good="low",
+                fmt=5,
+                note="Matched training-split joint flow loss under identical non-dropout evaluation.",
+            ),
+            Metric(
+                "loss_video_flow.val",
+                "Future video flow loss (val)",
+                good="low",
+                fmt=5,
+                primary=True,
+                note="Unweighted Video VAE latent flow-matching MSE on strided future frames.",
+                trend=True,
+            ),
+            Metric(
+                "loss_video_flow.z",
+                "Future video flow gap (standard errors)",
+                good="low",
+                fmt=1,
+                baseline=0.0,
+                warn=2.0,
+                bad=5.0,
+                primary=True,
+                note="$(\\bar{\\mathcal{L}}_{video,val} - \\bar{\\mathcal{L}}_{video,train}) / "
+                "\\sqrt{\\mathrm{SEM}^2_{val} + \\mathrm{SEM}^2_{train}}$." + provisional,
+                trend=True,
+            ),
+            Metric(
+                "loss_video_flow.ratio",
+                "Future video flow val/train ratio",
+                good="low",
+                fmt=3,
+                baseline=1.0,
+                primary=True,
+                note="$\\bar{\\mathcal{L}}_{video,val} / \\bar{\\mathcal{L}}_{video,train}$ on Video VAE latents.",
+            ),
+            Metric(
+                "loss_video_flow.train",
+                "Future video flow loss (train)",
+                good="low",
+                fmt=5,
+                note="Matched training-split Video VAE latent flow-matching MSE.",
+            ),
             *[
                 Metric(
                     f"{key}.val", label, good="low", fmt=5, primary=True,
                     note=note, trend=True,
                 )
                 for key, label, note in (
-                    ("loss_video_flow", "Future video flow loss (val)",
-                     "Unweighted Video VAE latent flow-matching MSE on strided future frames."),
                     ("loss_flow", "Combined flow objective (val)",
                      "Trainer flow objective (weighted action + video flow for FLUX 3; "
                      "weighted joint + hand + FK flow for MolmoAct2). "
@@ -1418,8 +1531,18 @@ def _write_index(summary: dict, output_dir: str) -> None:
             ],
             *[
                 Metric(
+                    f"{key}.train", f"Sample {key} (train)",
+                    good="none" if key == "collapse" else "low", fmt=3,
+                    note=f"Matched training-split sample {key} in normalized action units.",
+                )
+                for key in SAMPLE_FIT_KEYS
+            ],
+            *[
+                Metric(
                     f"{key}.z", f"Sample {key} gap (standard errors)",
                     good="none" if key == "collapse" else "low", fmt=1, baseline=0.0,
+                    primary=key != "collapse",
+                    trend=key != "collapse",
                     note=f"Held-out minus training {key} in pooled SEM units"
                     + "." + provisional,
                 )
@@ -1495,7 +1618,16 @@ def _write_index(summary: dict, output_dir: str) -> None:
                 "**Right** — the distribution those means average: one observation per "
                 "frame, area-normalised so the two splits compare despite unequal $n$.",
                 primary=True,
-                refs=["action_trace"],
+                refs=["action_trace", "future_video"],
+            ),
+            Panel(
+                "video_objective.png",
+                "Future video generalisation gap",
+                "**Left** — Video VAE latent flow-matching MSE on train vs val ($\\pm\\,\\mathrm{SEM}$). "
+                "**Middle** — per-frame video loss distribution and empirical CDF (tail vs shift). "
+                "**Right** — video flow loss resolved along the predicted 3D latent future horizon.",
+                primary=True,
+                refs=["future_video"],
             ),
             Panel(
                 "sample_fit.png",

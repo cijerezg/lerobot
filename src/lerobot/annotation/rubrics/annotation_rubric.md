@@ -111,7 +111,7 @@ High = decisive and on target: the motion you would want the policy to copy. It 
 is neither rare nor the default. The annotator judges it from the frames, wrist view first.
 
 **Immediately high:** a move and its release that end with the object seated on a peg or in a hole (nut on the peg,
-tube in the peg), whatever the path looked like, unless the object is lost on the way.
+tube in the peg, screwdriver in its slot of the case), whatever the path looked like, unless the object is lost on the way.
 
 **High:**
 

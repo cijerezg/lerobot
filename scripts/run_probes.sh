@@ -47,13 +47,14 @@ runpy.run_module("lerobot.scripts.rl_offline", run_name="__main__")' \
 # The shared runner catches per-probe exceptions; require every enabled report.
 .venv/bin/python lerobot/scripts/probes/check_reports.py \
   "$probe_config" "$probe_validation_dir"
-# For flux3_rl checkpoints with a validation dataset, also render the outcome future-video clips.
-if [[ "$(.venv/bin/python -c 'import json, sys; print(json.load(open(sys.argv[1])).get("type", ""))' "$probe_checkpoint/config.json")" == "flux3_rl" ]]; then
+# Legacy fallback: when enable_future_video is not already run as a registered probe inside rl_offline,
+# render outcome future-video clips from val_dataset_path via video_checkpoint.py (auto-sampled frames).
+if [[ ! -d "$probe_validation_dir/future_video" && "$(.venv/bin/python -c 'import json, sys; print(json.load(open(sys.argv[1])).get("type", ""))' "$probe_checkpoint/config.json")" == "flux3_rl" ]]; then
   val_root="$(.venv/bin/python -c 'import yaml, sys; print(yaml.safe_load(open(sys.argv[1])).get("val_dataset_path") or "")' "$probe_config")"
   if [[ -n "$val_root" && -d "$val_root" && -f lerobot/adhocs/flux3_smoke/video_checkpoint.py ]]; then
     echo "Rendering flux3 future_video clips from $val_root -> $probe_validation_dir/future_video"
     .venv/bin/python lerobot/adhocs/flux3_smoke/video_checkpoint.py \
       --checkpoint "$probe_checkpoint" --data "$val_root" --out "$probe_validation_dir/future_video" \
-      --seeds 0 1 2 --frames 2426 3233 3785 4881 8666 2835 8320 2190 3010 8505 5240 || echo "warn: future_video pass failed" >&2
+      --seeds 0 1 2 --n-frames 12 || echo "warn: future_video pass failed" >&2
   fi
 fi

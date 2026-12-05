@@ -13,6 +13,7 @@ import logging
 import os
 import textwrap
 import warnings
+from collections import Counter
 from typing import Any, Optional
 
 import matplotlib
@@ -926,33 +927,249 @@ def sample_episodes_evenly(
     return samples
 
 
-def sample_frames_across_subtasks(dataset, n_frames: int, seed: int, stride: int = 1) -> list[tuple[int, int, int]]:
-    """*n_frames* random frames, drawn from each labelled subtask in turn so every subtask is covered.
+def _subtask_phase_buckets(
+    dataset,
+    ep_to_indices: dict[int, list[int]],
+    subtasks: torch.Tensor | np.ndarray | None,
+    *,
+    min_tail_frames: int = 0,
+    stride: int = 1,
+) -> tuple[dict[tuple[int, int], list[tuple[int, int]]], dict[tuple[int, int], tuple[str, str]]]:
+    """Partition valid episode positions into ``(subtask_id, phase_id)`` buckets with mid-air vs near-target split.
+
+    Contiguous ``approach`` and ``move`` windows of >=45 frames are split into:
+      - ``phase_id = 0`` (early / mid-air travel, 5%..38% of window)
+      - ``phase_id = 1`` (late / pre-contact or arrival, 55%..88% of window)
+    Other windows keep interior positions (5%..80%) so the upcoming chunk captures the grasp/release outcome.
+    Falls back cleanly when ``dataset`` is a synthetic test stub without subtask names.
+    """
+    buckets: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    labels: dict[tuple[int, int], tuple[str, str]] = {}
+    if subtasks is None:
+        return buckets, labels
+
+    subtask_names: dict[int, str] = {}
+    try:
+        from lerobot.rl.offline_dataset_utils import _idx_to_subtask_name
+
+        if hasattr(dataset, "meta"):
+            subtask_names = _idx_to_subtask_name(dataset) or {}
+    except Exception:
+        subtask_names = {}
+
+    for ep_idx, indices in ep_to_indices.items():
+        n_ep = len(indices)
+        limit = n_ep - min_tail_frames if n_ep > min_tail_frames + stride else n_ep
+        if limit <= 0:
+            continue
+        # Walk contiguous runs of identical subtask index across the full episode so window progress u in [0, 1) is exact
+        ep_subs = [int(subtasks[g]) for g in indices]
+        seg_start = 0
+        while seg_start < n_ep:
+            sub = ep_subs[seg_start]
+            seg_end = seg_start + 1
+            while seg_end < n_ep and ep_subs[seg_end] == sub:
+                seg_end += 1
+            if sub >= 0:
+                seg_len = seg_end - seg_start
+                name = subtask_names.get(sub, f"sub_{sub}").strip().lower()
+                verb = name.split(" ", 1)[0] if name else f"sub_{sub}"
+                valid_positions = [p for p in range(seg_start, min(seg_end, limit))]
+                if valid_positions:
+                    if verb in ("approach", "move", "return") and seg_len >= 45:
+                        early = [
+                            p for p in valid_positions if 0.05 <= (p - seg_start) / seg_len <= 0.38
+                        ]
+                        late = [
+                            p for p in valid_positions if 0.55 <= (p - seg_start) / seg_len <= 0.88
+                        ]
+                        if early:
+                            buckets.setdefault((sub, 0), []).extend((ep_idx, p) for p in early)
+                            labels[(sub, 0)] = (f"{verb}_midair", name)
+                        if late:
+                            buckets.setdefault((sub, 1), []).extend((ep_idx, p) for p in late)
+                            labels[(sub, 1)] = (f"{verb}_near", name)
+                        if not early and not late:
+                            buckets.setdefault((sub, 0), []).extend((ep_idx, p) for p in valid_positions)
+                            labels[(sub, 0)] = (verb, name)
+                    else:
+                        interior = (
+                            [p for p in valid_positions if 0.05 <= (p - seg_start) / seg_len <= 0.82]
+                            if seg_len >= 15
+                            else valid_positions
+                        )
+                        chosen_pos = interior or valid_positions
+                        buckets.setdefault((sub, 0), []).extend((ep_idx, p) for p in chosen_pos)
+                        labels[(sub, 0)] = (verb, name)
+            seg_start = seg_end
+    return buckets, labels
+
+
+def sample_frames_across_subtasks(
+    dataset,
+    n_frames: int,
+    seed: int,
+    stride: int = 1,
+    *,
+    min_tail_frames: int = 0,
+) -> list[tuple[int, int, int]]:
+    """*n_frames* anchors drawn round-robin across ``(subtask, mid-air/near phase)`` buckets.
 
     Returns list of (episode_idx, frame_idx_in_episode, global_idx), snapped to the stride grid.
     """
     ep_to_indices = build_episode_index(dataset)
     subtasks = _dataset_subtask_indices(dataset)
-    by_subtask: dict[int, list[tuple[int, int]]] = {}
-    for ep_idx, indices in ep_to_indices.items():
-        for pos, global_idx in enumerate(indices):
-            subtask = int(subtasks[global_idx])
-            if subtask >= 0:
-                by_subtask.setdefault(subtask, []).append((ep_idx, pos))
+    by_subtask, _ = _subtask_phase_buckets(
+        dataset, ep_to_indices, subtasks, min_tail_frames=min_tail_frames, stride=stride
+    )
+    if not by_subtask:
+        for ep_idx, indices in ep_to_indices.items():
+            limit = len(indices) - min_tail_frames if len(indices) > min_tail_frames + stride else len(indices)
+            for pos in range(limit):
+                by_subtask.setdefault((0, 0), []).append((ep_idx, pos))
 
     rng = np.random.RandomState(seed)
-    pools = [[frames[i] for i in rng.permutation(len(frames))] for _, frames in sorted(by_subtask.items())]
+    bucket_keys = list(sorted(by_subtask))
+    bucket_keys = [bucket_keys[i] for i in rng.permutation(len(bucket_keys))]
+    pools = [[by_subtask[k][i] for i in rng.permutation(len(by_subtask[k]))] for k in bucket_keys]
     samples: list[tuple[int, int, int]] = []
     seen: set[int] = set()
     while len(samples) < n_frames and any(pools):
         for pool in pools:
             if pool and len(samples) < n_frames:
                 ep_idx, pos = pool.pop()
-                _, fr_idx, global_idx = _snap_position(dataset, ep_to_indices[ep_idx], pos, stride)
+                indices = ep_to_indices[ep_idx]
+                limit = len(indices) - min_tail_frames if len(indices) > min_tail_frames + stride else len(indices)
+                _, fr_idx, global_idx = _snap_position(dataset, indices[:limit], pos, stride)
                 if global_idx not in seen:
                     seen.add(global_idx)
                     samples.append((ep_idx, fr_idx, global_idx))
     return samples
+
+
+def sample_multi_source_anchors(
+    datasets: list[tuple[str, object]],
+    n_total: int,
+    seed: int,
+    stride: int = 1,
+    *,
+    min_tail_frames: int = 0,
+    explicit: str | None = None,
+) -> list[tuple[str, object, int, int, int]]:
+    """Sample ``(source_name, dataset, episode_idx, frame_idx, global_idx)`` evenly across sources and subtasks.
+
+    ``explicit`` accepts comma-separated ``source:ep:frame``, ``ep:frame`` (against ``datasets[0]``),
+    or plain global indices ``idx`` (against ``datasets[0]``).
+    """
+    if not datasets:
+        return []
+    stride = max(int(stride), 1)
+    by_name = {name: (idx, ds) for idx, (name, ds) in enumerate(datasets)}
+    for idx, (name, ds) in enumerate(datasets):
+        short = os.path.basename(os.path.normpath(str(getattr(ds, "root", name))))
+        by_name.setdefault(short, (idx, ds))
+
+    ep_maps = [build_episode_index(ds) for _, ds in datasets]
+
+    if explicit and explicit.strip():
+        picked: list[tuple[str, object, int, int, int]] = []
+        for raw in explicit.split(","):
+            token = raw.strip()
+            if not token:
+                continue
+            parts = [p.strip() for p in token.split(":")]
+            if len(parts) == 3:
+                src_key, ep_s, fr_s = parts
+                if src_key not in by_name:
+                    raise KeyError(f"Unknown dataset source '{src_key}' in explicit frame spec '{token}'.")
+                src_idx, ds = by_name[src_key]
+                src_name = datasets[src_idx][0]
+                ep_idx, frame = int(ep_s), int(fr_s)
+                indices = ep_maps[src_idx][ep_idx]
+                _, fr_idx, global_idx = _snap_position(ds, indices, min(frame, len(indices) - 1), stride)
+                picked.append((src_name, ds, ep_idx, fr_idx, global_idx))
+            elif len(parts) == 2:
+                src_name, ds = datasets[0]
+                ep_idx, frame = int(parts[0]), int(parts[1])
+                indices = ep_maps[0][ep_idx]
+                _, fr_idx, global_idx = _snap_position(ds, indices, min(frame, len(indices) - 1), stride)
+                picked.append((src_name, ds, ep_idx, fr_idx, global_idx))
+            else:
+                src_name, ds = datasets[0]
+                target_global = min(max(int(parts[0]), 0), len(ds) - 1)
+                found_ep, found_pos = 0, 0
+                for ep_idx, indices in ep_maps[0].items():
+                    if indices and indices[0] <= target_global <= indices[-1]:
+                        found_ep = ep_idx
+                        found_pos = int(np.searchsorted(indices, target_global))
+                        break
+                indices = ep_maps[0][found_ep]
+                _, fr_idx, global_idx = _snap_position(ds, indices, min(found_pos, len(indices) - 1), stride)
+                picked.append((src_name, ds, found_ep, fr_idx, global_idx))
+        return picked
+
+    rng = np.random.RandomState(int(seed))
+    # Build phase-split buckets per source: (subtask_id, phase_id) -> shuffled [(ep_idx, pos), ...]
+    src_pools: list[list[tuple[tuple[str, str], list[tuple[int, int]]]]] = []
+    for src_idx, (_, ds) in enumerate(datasets):
+        ep_to_indices = ep_maps[src_idx]
+        subtasks = _dataset_subtask_indices(ds)
+        b_map, lbl_map = _subtask_phase_buckets(
+            ds, ep_to_indices, subtasks, min_tail_frames=min_tail_frames, stride=stride
+        )
+        if not b_map:
+            for ep_idx, indices in ep_to_indices.items():
+                limit = len(indices) - min_tail_frames if len(indices) > min_tail_frames + stride else len(indices)
+                for pos in range(limit):
+                    b_map.setdefault((0, 0), []).append((ep_idx, pos))
+                    lbl_map[(0, 0)] = ("any", "any")
+        keys = list(sorted(b_map))
+        keys = [keys[i] for i in rng.permutation(len(keys))]
+        entries: list[tuple[tuple[str, str], list[tuple[int, int]]]] = []
+        for k in keys:
+            pts = [b_map[k][i] for i in rng.permutation(len(b_map[k]))]
+            entries.append((lbl_map[k], pts))
+        src_pools.append(entries)
+
+    # Round-robin across sources while greedily preferring unseen (phase_verb, subtask_name) and unseen phase_verb
+    # so the chosen anchors maximize object x mid-air/contact variety across the whole split.
+    used_exact: Counter[tuple[str, str]] = Counter()
+    used_phase: Counter[str] = Counter()
+    chosen: list[tuple[int, int, int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    n_target = max(int(n_total), 1)
+    while len(chosen) < n_target and any(any(pts for _, pts in entries) for entries in src_pools):
+        progressed = False
+        for src_idx in range(len(datasets)):
+            if len(chosen) >= n_target:
+                break
+            avail = [(idx, tag, pts) for idx, (tag, pts) in enumerate(src_pools[src_idx]) if pts]
+            if not avail:
+                continue
+            # Prefer least-sampled exact (phase, subtask_name), breaking ties by least-sampled phase_verb
+            avail.sort(key=lambda item: (used_exact[item[1]], used_phase[item[1][0]]))
+            picked_here = False
+            for _, tag, pts in avail:
+                while pts:
+                    ep_idx, pos = pts.pop()
+                    ds = datasets[src_idx][1]
+                    indices = ep_maps[src_idx][ep_idx]
+                    limit = len(indices) - min_tail_frames if len(indices) > min_tail_frames + stride else len(indices)
+                    _, fr_idx, global_idx = _snap_position(ds, indices[:limit], pos, stride)
+                    if (src_idx, global_idx) not in seen:
+                        seen.add((src_idx, global_idx))
+                        chosen.append((src_idx, ep_idx, fr_idx, global_idx))
+                        used_exact[tag] += 1
+                        used_phase[tag[0]] += 1
+                        picked_here = True
+                        progressed = True
+                        break
+                if picked_here:
+                    break
+        if not progressed:
+            break
+    chosen.sort()
+    return [(datasets[src_idx][0], datasets[src_idx][1], ep_idx, fr_idx, global_idx) for src_idx, ep_idx, fr_idx, global_idx in chosen]
 
 
 def sample_mistake_windows(
@@ -1004,7 +1221,13 @@ def action_inspector_sample_seed(base_seed: int, global_idx: int, sample_idx: in
     return int(base_seed) + int(global_idx) + int(sample_idx) * 1_000_003
 
 
-def sample_action_inspector_frames(dataset, probe_cfg, stride: int = 1) -> list[tuple[int, int, int]]:
+def sample_action_inspector_frames(
+    dataset,
+    probe_cfg,
+    stride: int = 1,
+    *,
+    min_tail_frames: int = 0,
+) -> list[tuple[int, int, int]]:
     """Anchor frames for the Action Inspector.
 
     Fixed time stride, optional episode allow-list, per-episode cap, returned in the
@@ -1039,13 +1262,22 @@ def sample_action_inspector_frames(dataset, probe_cfg, stride: int = 1) -> list[
         return samples
     n_frames = getattr(probe_cfg, "n_frames_across_subtasks", None)
     if n_frames:
-        return sorted(sample_frames_across_subtasks(dataset, int(n_frames), int(probe_cfg.random_seed), stride))
+        return sorted(
+            sample_frames_across_subtasks(
+                dataset,
+                int(n_frames),
+                int(probe_cfg.random_seed),
+                stride,
+                min_tail_frames=min_tail_frames,
+            )
+        )
     for episode_idx in sorted(ep_to_indices):
         if wanted and episode_idx not in wanted:
             continue
         indices = ep_to_indices[episode_idx]
+        limit = len(indices) - min_tail_frames if len(indices) > min_tail_frames + stride else len(indices)
         for episode_samples, position in enumerate(
-            range(0, len(indices), frame_stride), start=1
+            range(0, max(limit, 1), frame_stride), start=1
         ):
             _, frame_idx, global_idx = _snap_position(dataset, indices, position, stride)
             samples.append((episode_idx, frame_idx, global_idx))
