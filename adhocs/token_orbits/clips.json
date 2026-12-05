@@ -1,0 +1,102 @@
+{
+  "description": "Curated 1-cycle and 2-cycle pick-and-place clips (approach -> grasp -> move -> release) across held-out validation, autonomous rollouts, and multi-object teleop.",
+  "default_active_clips": [
+    "die_2cyc",
+    "plug_red_2cyc",
+    "nut_2cyc",
+    "inf_nut_1cyc"
+  ],
+  "clips": [
+    {
+      "id": "die_2cyc",
+      "label": "Die ×2 (Val)",
+      "short": "Die ×2",
+      "regime": "val_teleop",
+      "object": "die",
+      "n_cycles": 2,
+      "color": "#38bdf8",
+      "root": "outputs/data/rebot_val_2026-11-27-small-objects-v1-annotated-v1",
+      "episode": 0,
+      "from_index": 5346,
+      "to_index": 5886
+    },
+    {
+      "id": "plug_red_2cyc",
+      "label": "Red Plug ×2",
+      "short": "Red Plug ×2",
+      "regime": "teleop",
+      "object": "red plug",
+      "n_cycles": 2,
+      "color": "#fb7185",
+      "root": "outputs/data/rebot_teleop_2026-12-02-small-objects-cut-v3-annotated-v1",
+      "episode": 0,
+      "from_index": 2212,
+      "to_index": 2811
+    },
+    {
+      "id": "nut_2cyc",
+      "label": "Nut ×2",
+      "short": "Nut ×2",
+      "regime": "teleop",
+      "object": "nut",
+      "n_cycles": 2,
+      "color": "#fbbf24",
+      "root": "outputs/data/rebot_teleop_2026-12-02-small-objects-cut-v3-annotated-v1",
+      "episode": 4,
+      "from_index": 33997,
+      "to_index": 34480
+    },
+    {
+      "id": "inf_nut_1cyc",
+      "label": "Nut ×1 (Rollout)",
+      "short": "Nut Rollout",
+      "regime": "rollout",
+      "object": "nut",
+      "n_cycles": 1,
+      "color": "#34d399",
+      "root": "outputs/data/rebot_val_2026-12-03-inference-v2-annotated-v1",
+      "episode": 5,
+      "from_index": 3081,
+      "to_index": 3306
+    },
+    {
+      "id": "plug_yellow_2cyc",
+      "label": "Yellow Plug ×2 (Val)",
+      "short": "Yel Plug ×2",
+      "regime": "val_teleop",
+      "object": "yellow plug",
+      "n_cycles": 2,
+      "color": "#facc15",
+      "root": "outputs/data/rebot_val_2026-11-27-small-objects-v1-annotated-v1",
+      "episode": 0,
+      "from_index": 6700,
+      "to_index": 7242
+    },
+    {
+      "id": "screwdriver_2cyc",
+      "label": "Screwdriver ×2",
+      "short": "Driver ×2",
+      "regime": "teleop",
+      "object": "screwdriver",
+      "n_cycles": 2,
+      "color": "#a78bfa",
+      "root": "outputs/data/rebot_teleop_2026-12-02-small-objects-cut-v3-annotated-v1",
+      "episode": 0,
+      "from_index": 544,
+      "to_index": 1053
+    },
+    {
+      "id": "inf_screwdriver_1cyc",
+      "label": "Screwdriver ×1 (Rollout)",
+      "short": "Driver Rollout",
+      "regime": "rollout",
+      "object": "screwdriver",
+      "n_cycles": 1,
+      "color": "#2dd4bf",
+      "root": "outputs/data/rebot_val_2026-12-03-inference-v2-annotated-v1",
+      "episode": 0,
+      "from_index": 0,
+      "to_index": 447
+    }
+  ]
+}

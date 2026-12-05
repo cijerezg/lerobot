@@ -1,0 +1,531 @@
+{
+  "description": "Pose-matched Many-vs-Single object approach anchors for testing multimodal flow branching",
+  "anchors": [
+    {
+      "id": "nut_pair1_many",
+      "regime": "many",
+      "object": "nut",
+      "label": "NUT Pair 1 \u00b7 MANY (7 nuts, from peg)",
+      "source": "small2",
+      "root": "outputs/data/rebot_teleop_2026-11-26-small-objects-cut-v2-annotated-v1",
+      "episode": 0,
+      "frame": 1305,
+      "global_idx": 1305,
+      "subtask": "approach nut",
+      "prev_subtask": "release nut",
+      "n_candidates": 7,
+      "max_candidate_sep_m": 0.192,
+      "ee_start_xyz": [
+        0.452,
+        -0.325,
+        0.083
+      ],
+      "demo_target_xyz": [
+        0.375,
+        -0.271,
+        0.018
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.375,
+          -0.271,
+          0.018
+        ],
+        [
+          0.375,
+          -0.35,
+          0.015
+        ],
+        [
+          0.342,
+          -0.338,
+          0.025
+        ],
+        [
+          0.287,
+          -0.331,
+          0.023
+        ],
+        [
+          0.329,
+          -0.275,
+          0.021
+        ],
+        [
+          0.325,
+          -0.228,
+          0.029
+        ],
+        [
+          0.22,
+          -0.237,
+          0.013
+        ]
+      ],
+      "note": "One straight run back to the nut cluster (directness 0.77, back-off 0.19 cm, pause 0.17 s), the chosen nut comes to the middle of the wrist "
+    },
+    {
+      "id": "nut_pair1_single",
+      "regime": "single",
+      "object": "nut",
+      "label": "NUT Pair 1 \u00b7 SINGLE (1 nut, from peg)",
+      "source": "small1",
+      "root": "outputs/data/rebot_teleop_2026-11-26-small-objects-cut-v1-annotated-v1",
+      "episode": 3,
+      "frame": 1616,
+      "global_idx": 23594,
+      "subtask": "approach nut",
+      "prev_subtask": "release nut",
+      "n_candidates": 1,
+      "max_candidate_sep_m": 0.0,
+      "ee_start_xyz": [
+        0.465,
+        -0.127,
+        0.075
+      ],
+      "demo_target_xyz": [
+        0.353,
+        -0.063,
+        0.022
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.353,
+          -0.063,
+          0.022
+        ]
+      ],
+      "note": "One swing from the holder to the second nut (directness 0.69, pause 0.2 s, backs off 0.52 cm); the nut comes in from the edge and settles at"
+    },
+    {
+      "id": "nut_pair2_many",
+      "regime": "many",
+      "object": "nut",
+      "label": "NUT Pair 2 \u00b7 MANY (6 nuts, from box)",
+      "source": "small3",
+      "root": "outputs/data/rebot_teleop_2026-12-02-small-objects-cut-v3-annotated-v1",
+      "episode": 4,
+      "frame": 5109,
+      "global_idx": 29286,
+      "subtask": "approach nut",
+      "prev_subtask": "release red plug",
+      "n_candidates": 6,
+      "max_candidate_sep_m": 0.184,
+      "ee_start_xyz": [
+        0.301,
+        0.358,
+        0.092
+      ],
+      "demo_target_xyz": [
+        0.389,
+        0.197,
+        0.026
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.389,
+          0.197,
+          0.026
+        ],
+        [
+          0.413,
+          0.132,
+          0.027
+        ],
+        [
+          0.431,
+          0.22,
+          0.026
+        ],
+        [
+          0.386,
+          0.242,
+          0.027
+        ],
+        [
+          0.444,
+          0.185,
+          0.03
+        ],
+        [
+          0.552,
+          0.162,
+          0.036
+        ]
+      ],
+      "note": "Hovers over the nut cluster (6132-6230), then starts a half close at 6231 that is aborted at -26 deg and reopened."
+    },
+    {
+      "id": "nut_pair2_single",
+      "regime": "single",
+      "object": "nut",
+      "label": "NUT Pair 2 \u00b7 SINGLE (1 nut, from box)",
+      "source": "small3",
+      "root": "outputs/data/rebot_teleop_2026-12-02-small-objects-cut-v3-annotated-v1",
+      "episode": 0,
+      "frame": 6558,
+      "global_idx": 6558,
+      "subtask": "approach nut",
+      "prev_subtask": "release red plug",
+      "n_candidates": 1,
+      "max_candidate_sep_m": 0.0,
+      "ee_start_xyz": [
+        0.414,
+        -0.381,
+        0.11
+      ],
+      "demo_target_xyz": [
+        0.463,
+        -0.022,
+        0.024
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.463,
+          -0.022,
+          0.024
+        ]
+      ],
+      "note": "Goes from the box to the nut near the peg in one go (directness 0.78, no pause, no back-off); the nut comes in at the bottom and sits betwee"
+    },
+    {
+      "id": "die_pair1_many",
+      "regime": "many",
+      "object": "die",
+      "label": "DIE Pair 1 \u00b7 MANY (6 dice, from cup)",
+      "source": "small3",
+      "root": "outputs/data/rebot_teleop_2026-12-02-small-objects-cut-v3-annotated-v1",
+      "episode": 5,
+      "frame": 11888,
+      "global_idx": 47942,
+      "subtask": "approach die",
+      "prev_subtask": "release die",
+      "n_candidates": 6,
+      "max_candidate_sep_m": 0.211,
+      "ee_start_xyz": [
+        0.44,
+        -0.176,
+        0.158
+      ],
+      "demo_target_xyz": [
+        0.414,
+        -0.056,
+        0.038
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.414,
+          -0.056,
+          0.038
+        ],
+        [
+          0.351,
+          -0.065,
+          0.036
+        ],
+        [
+          0.324,
+          -0.069,
+          0.032
+        ],
+        [
+          0.258,
+          -0.095,
+          0.024
+        ],
+        [
+          0.462,
+          -0.074,
+          0.03
+        ],
+        [
+          0.259,
+          -0.13,
+          0.031
+        ]
+      ],
+      "note": "die enters from the left edge at 11900 and comes straight to the fingers by 11980, directness 0.68, no pause"
+    },
+    {
+      "id": "die_pair1_single",
+      "regime": "single",
+      "object": "die",
+      "label": "DIE Pair 1 \u00b7 SINGLE (1 die, from cup)",
+      "source": "small6",
+      "root": "outputs/data/rebot_teleop_2026-12-04-small-objects-cut-v1-annotated-v1",
+      "episode": 12,
+      "frame": 4097,
+      "global_idx": 21347,
+      "subtask": "approach die",
+      "prev_subtask": "release die",
+      "n_candidates": 1,
+      "max_candidate_sep_m": 0.0,
+      "ee_start_xyz": [
+        0.197,
+        -0.235,
+        0.157
+      ],
+      "demo_target_xyz": [
+        0.308,
+        -0.12,
+        0.034
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.308,
+          -0.12,
+          0.034
+        ]
+      ],
+      "note": "arm leaves the cup and heads to the second die in one go (directness 0.74, back-off 0.29 cm, no pause); die enters at 4132 and comes to the "
+    },
+    {
+      "id": "die_pair2_many",
+      "regime": "many",
+      "object": "die",
+      "label": "DIE Pair 2 \u00b7 MANY (5 dice, from cup)",
+      "source": "small3",
+      "root": "outputs/data/rebot_teleop_2026-12-02-small-objects-cut-v3-annotated-v1",
+      "episode": 5,
+      "frame": 12188,
+      "global_idx": 48242,
+      "subtask": "approach die",
+      "prev_subtask": "release die",
+      "n_candidates": 5,
+      "max_candidate_sep_m": 0.211,
+      "ee_start_xyz": [
+        0.445,
+        -0.158,
+        0.154
+      ],
+      "demo_target_xyz": [
+        0.351,
+        -0.065,
+        0.036
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.351,
+          -0.065,
+          0.036
+        ],
+        [
+          0.324,
+          -0.069,
+          0.032
+        ],
+        [
+          0.258,
+          -0.095,
+          0.024
+        ],
+        [
+          0.462,
+          -0.074,
+          0.03
+        ],
+        [
+          0.259,
+          -0.13,
+          0.031
+        ]
+      ],
+      "note": "die comes from the left edge (12190) straight to the fingers by 12280, directness 0.68, no pause"
+    },
+    {
+      "id": "die_pair2_single",
+      "regime": "single",
+      "object": "die",
+      "label": "DIE Pair 2 \u00b7 SINGLE (1 die, from cup)",
+      "source": "small5",
+      "root": "outputs/data/rebot_teleop_2026-12-03-small-objects-cut-v2-annotated-v1",
+      "episode": 1,
+      "frame": 1759,
+      "global_idx": 5563,
+      "subtask": "approach die",
+      "prev_subtask": "release die",
+      "n_candidates": 1,
+      "max_candidate_sep_m": 0.0,
+      "ee_start_xyz": [
+        0.486,
+        -0.07,
+        0.165
+      ],
+      "demo_target_xyz": [
+        0.398,
+        0.045,
+        0.028
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.398,
+          0.045,
+          0.028
+        ]
+      ],
+      "note": "Continuous, direct approach from cup to the second die (directness 0.66, back 0.16 cm, pause 0.07 s, 0 reversals) with the die centred in wr"
+    },
+    {
+      "id": "plug_pair1_many",
+      "regime": "many",
+      "object": "red plug",
+      "label": "PLUG Pair 1 \u00b7 MANY (4 red plugs, ep0)",
+      "source": "small3",
+      "root": "outputs/data/rebot_teleop_2026-12-02-small-objects-cut-v3-annotated-v1",
+      "episode": 0,
+      "frame": 2215,
+      "global_idx": 2215,
+      "subtask": "approach red plug",
+      "prev_subtask": "release blue plug",
+      "n_candidates": 4,
+      "max_candidate_sep_m": 0.201,
+      "ee_start_xyz": [
+        0.355,
+        -0.455,
+        0.085
+      ],
+      "demo_target_xyz": [
+        0.333,
+        -0.309,
+        0.023
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.333,
+          -0.309,
+          0.023
+        ],
+        [
+          0.308,
+          -0.288,
+          0.016
+        ],
+        [
+          0.392,
+          -0.315,
+          0.023
+        ],
+        [
+          0.378,
+          -0.115,
+          0.013
+        ]
+      ],
+      "note": "Straight return from the box to the plugs (directness 0.90, pause 0.17 s); the red plug comes in from the bottom edge to the fingers."
+    },
+    {
+      "id": "plug_pair1_single",
+      "regime": "single",
+      "object": "red plug",
+      "label": "PLUG Pair 1 \u00b7 SINGLE (1 red plug, ep0)",
+      "source": "small3",
+      "root": "outputs/data/rebot_teleop_2026-12-02-small-objects-cut-v3-annotated-v1",
+      "episode": 0,
+      "frame": 6018,
+      "global_idx": 6018,
+      "subtask": "approach red plug",
+      "prev_subtask": "release red plug",
+      "n_candidates": 1,
+      "max_candidate_sep_m": 0.0,
+      "ee_start_xyz": [
+        0.416,
+        -0.409,
+        0.089
+      ],
+      "demo_target_xyz": [
+        0.378,
+        -0.115,
+        0.013
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.378,
+          -0.115,
+          0.013
+        ]
+      ],
+      "note": "Long hover over the plug 6150-6310: wrist re-aims and the gripper re-opens twice (-47 to -76 to -83) with the plug at the left finger before"
+    },
+    {
+      "id": "plug_pair2_many",
+      "regime": "many",
+      "object": "red plug",
+      "label": "PLUG Pair 2 \u00b7 MANY (4 red plugs, box R)",
+      "source": "small1",
+      "root": "outputs/data/rebot_teleop_2026-11-26-small-objects-cut-v1-annotated-v1",
+      "episode": 2,
+      "frame": 11168,
+      "global_idx": 16925,
+      "subtask": "approach red plug",
+      "prev_subtask": "release yellow plug",
+      "n_candidates": 4,
+      "max_candidate_sep_m": 0.134,
+      "ee_start_xyz": [
+        0.307,
+        0.381,
+        0.069
+      ],
+      "demo_target_xyz": [
+        0.278,
+        0.25,
+        0.024
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.278,
+          0.25,
+          0.024
+        ],
+        [
+          0.224,
+          0.29,
+          0.019
+        ],
+        [
+          0.301,
+          0.181,
+          0.026
+        ],
+        [
+          0.236,
+          0.194,
+          0.024
+        ]
+      ],
+      "note": "direct path (0.78, no back-off) but the small red plug only appears at the bottom edge by the left finger, never centred, and the grasp that"
+    },
+    {
+      "id": "plug_pair2_single",
+      "regime": "single",
+      "object": "red plug",
+      "label": "PLUG Pair 2 \u00b7 SINGLE (1 red plug, box R)",
+      "source": "small3",
+      "root": "outputs/data/rebot_teleop_2026-12-02-small-objects-cut-v3-annotated-v1",
+      "episode": 1,
+      "frame": 8076,
+      "global_idx": 17436,
+      "subtask": "approach red plug",
+      "prev_subtask": "release blue plug",
+      "n_candidates": 1,
+      "max_candidate_sep_m": 0.0,
+      "ee_start_xyz": [
+        0.375,
+        -0.362,
+        0.072
+      ],
+      "demo_target_xyz": [
+        0.187,
+        -0.257,
+        0.017
+      ],
+      "candidate_objects_xyz": [
+        [
+          0.187,
+          -0.257,
+          0.017
+        ]
+      ],
+      "note": "transit toward the next red plug with a near stop around 17660-17690; the plug is not in the wrist view inside this window."
+    }
+  ]
+}

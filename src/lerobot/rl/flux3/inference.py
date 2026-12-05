@@ -36,7 +36,8 @@ class Flux3RuntimePolicy(Flux3Policy):
 
     def reset(self) -> None:
         super().reset()
-        self._runtime_rng = torch.Generator().manual_seed(int(self.config.inference_seed))
+        if not hasattr(self, "_runtime_rng"):
+            self._runtime_rng = torch.Generator().manual_seed(int(self.config.inference_seed))
         rtc_cfg = getattr(self.config, "rtc_config", None)
         self._rtc_processor = RTCProcessor(rtc_cfg) if rtc_cfg is not None and rtc_cfg.enabled else None
 

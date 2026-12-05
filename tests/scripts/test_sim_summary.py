@@ -164,12 +164,13 @@ def test_sim_summary_rl_card_and_reward_hud_video(tmp_path: Path) -> None:
 
     values = {m["key"]: m["value"] for m in index["metrics"]}
     assert values["rl.mean.ret"] is not None
-    assert values["rl.mean.progress"] is not None
+    assert values["rl.mean.time"] == 0.0
+    assert values["rl.mean.ret"] == values["rl.mean.progress"]
     assert values["rl.mean.cost"] < 0.0
     assert values["rl.mean.min_d_tip_cm"] > 0.0
     assert values["rl.tiers.small.ret"] is not None
     assert values["rl.tiers.small_near.ret"] is not None
-    # Near start begins much closer to the die than park start, and now earns strictly higher RL return
+    # Near start begins much closer to the die than park start, and earns strictly higher RL return
     assert values["rl.tiers.small_near.min_d_tip_cm"] < values["rl.tiers.small.min_d_tip_cm"]
     assert values["rl.tiers.small_near.ret"] > values["rl.tiers.small.ret"]
     assert values["rl.mean.reach"] < 0.0
@@ -178,9 +179,9 @@ def test_sim_summary_rl_card_and_reward_hud_video(tmp_path: Path) -> None:
     primary_keys = [m["key"] for m in index["metrics"] if m["primary"]]
     assert primary_keys[:5] == [
         "rl.mean.ret",
-        "rl.mean.progress",
+        "rl.mean.bonus",
+        "rl.mean.reach",
         "rl.mean.peak_potential",
-        "rl.mean.cost",
         "rl.mean.min_d_tip_cm",
     ]
     groups = index["extra"]["viewer"]["metric_groups"]
@@ -230,25 +231,23 @@ def test_step_reward_stage_gating_and_rescore(tmp_path: Path) -> None:
         off_desk=False,
     )
     raw_rows = [
-        # 0: far away (20 cm) -> -1.0 - 0.5 = -1.50 / s
+        # 0: far away (20 cm) -> reach = -0.50 / s (time excluded)
         dict(t=dt, table_n=0.0, contact_torque=[0.0] * 6, arm_touch=[], objects={"die": dict(base_obj)}),
-        # 1: close (2 cm), heavy table force -> zero table/torque cost, strictly higher than far away
+        # 1: close (2 cm), heavy table force -> zero table/torque/time cost (-0.05 / s), strictly higher than far away
         dict(t=2 * dt, table_n=45.0, contact_torque=[9.0] * 6, arm_touch=["world"], objects={"die": {**base_obj, "d_tip_m": 0.02}}),
-        # 2: touching on table (tilted 2 cm, off_table=False) -> contact bonus only, lift & move stay 0
+        # 2: touching on table (tilted 2 cm, off_table=False) -> contact bonus (+0.15/s) + reach (-0.025/s) = +0.125/s, lift & move stay 0
         dict(t=3 * dt, table_n=15.0, contact_torque=[3.0] * 6, arm_touch=["die", "world"], objects={"die": {**base_obj, "d_tip_m": 0.01, "fingers": 2, "off_table": False, "lift_m": 0.02, "d_goal_m": 0.15}}),
-        # 3: properly lifted off table (off_table=True, lift_m=3 cm) at initial goal dist -> lift activates, reach=0, move=0
+        # 3: properly lifted off table (off_table=True, lift_m=3 cm) at initial goal dist -> lift activates (+0.50/s), reach=0, move=0
         dict(t=4 * dt, table_n=0.0, contact_torque=[0.5] * 6, arm_touch=["die"], objects={"die": {**base_obj, "d_tip_m": 0.04, "fingers": 2, "off_table": True, "lift_m": 0.03, "d_goal_m": 0.30}}),
-        # 4: properly lifted and carried halfway to goal -> move bonus activates, total rate still < 0 (-0.30/s)
+        # 4: properly lifted and carried halfway to goal -> move bonus activates (+0.70/s)
         dict(t=5 * dt, table_n=0.0, contact_torque=[0.5] * 6, arm_touch=["die"], objects={"die": {**base_obj, "d_tip_m": 0.04, "fingers": 2, "off_table": True, "lift_m": 0.04, "d_goal_m": 0.15}}),
         # 5: settled & placed -> +PLACED bonus and done=True
         dict(t=6 * dt, table_n=0.0, contact_torque=[0.0] * 6, arm_touch=[], objects={"die": {**base_obj, "d_tip_m": 0.03, "fingers": 0, "off_table": True, "lift_m": 0.01, "d_goal_m": 0.0, "over": True, "inside": True, "placed": True}}),
     ]
     scored = rescore_rows(raw_rows, dt=dt)
-    assert all(r["torque"] == 0.0 and r["table"] == 0.0 and r["drop"] == 0.0 for r in scored)
-    # Monotone step rewards across stages, and every pre-placement step stays strictly < 0:
-    for idx in range(5):
-        assert scored[idx]["reward"] < 0.0
-    assert scored[0]["reward"] < scored[1]["reward"] < scored[2]["reward"] < scored[3]["reward"] < scored[4]["reward"]
+    assert all(r["time"] == 0.0 and r["torque"] == 0.0 and r["table"] == 0.0 and r["drop"] == 0.0 for r in scored)
+    # Monotone step rewards across stages without time penalty (approach < 0 < contact < lift < carry):
+    assert scored[0]["reward"] < scored[1]["reward"] < 0.0 < scored[2]["reward"] < scored[3]["reward"] < scored[4]["reward"]
     assert scored[2]["lift"] == 0.0 and scored[2]["move"] == 0.0  # tilted on table -> not properly lifted
     assert scored[3]["lift"] > 0.0 and scored[3]["reach"] == 0.0 and scored[3]["move"] == 0.0
     assert scored[4]["move"] > 0.0

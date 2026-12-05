@@ -23,7 +23,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _END_EPISODE = "end_episode"
-_STAGE_TERMS = ("time", "reach", "contact", "lift", "move", "place")
+_STAGE_TERMS = ("reach", "contact", "lift", "move", "place")
 _TORQUE_THRESHOLD = np.array((1.5, 3.5, 2.5, 0.5, 0.5, 0.5), dtype=np.float64)
 _JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw", "wrist_roll")
 _WHITE, _GREY, _GREEN, _RED, _YELLOW, _CYAN = (
@@ -65,9 +65,13 @@ def write_reward_video(
     top_path, wrist_path, out_path = Path(top_path), Path(wrist_path), Path(out_path)
     if not rows or not top_path.is_file() or not wrist_path.is_file():
         return False
-    if "reach" not in rows[0] or "place" not in rows[0]:
-        from lerobot.robots.rebot_b601_sim.rewards import rescore_rows
+    from lerobot.robots.rebot_b601_sim.rewards import TIME_PER_S, rescore_rows
 
+    if (
+        "reach" not in rows[0]
+        or "place" not in rows[0]
+        or (TIME_PER_S == 0.0 and any(float(r.get("time", 0.0)) != 0.0 for r in rows))
+    ):
         rows = rescore_rows(rows, dt=1.0 / max(fps, 1))
     n_rows = len(rows)
     sums = {k: np.cumsum([float(r.get(k, 0.0)) for r in rows]) for k in (*_STAGE_TERMS, "reward")}

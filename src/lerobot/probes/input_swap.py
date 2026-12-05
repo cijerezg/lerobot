@@ -203,6 +203,7 @@ KIND_COLORS = {
     "picked": "#e07b00",
     "torque": "#d62728",
     "velocity": "#9467bd",
+    "depth": "#8c564b",
     "image": "#2ca02c",
     "state": "#1f77b4",
 }
@@ -214,6 +215,7 @@ KIND_LABELS = {
     "picked": "hand-picked frame",
     "torque": "torque pairs",
     "velocity": "velocity pairs",
+    "depth": "depth pairs",
     "image": "image pairs",
     "state": "state pairs",
 }

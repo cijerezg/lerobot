@@ -1,17 +1,11 @@
 """Per-step dense staged reward of a small-objects episode in sim, read from the MuJoCo state once per control tick.
 
-    reward = time + reach + contact + lift + move + place
+    reward = reach + contact + lift + move + place
 
-All torque, table-force, and drop cost penalties are 0 (raw ``table_n``, ``contact_torque``, and ``dropped`` counts are kept
-on each row purely as unpenalized physical diagnostics). Every pre-placement step stays strictly negative:
+Time, torque, table-force, and drop cost penalties are all 0 (``TIME_PER_S = 0.0``; raw ``t``, ``table_n``, ``contact_torque``,
+and ``dropped`` counts are kept on each row purely as unpenalized physical diagnostics). Closer reach (-d), finger contact,
+proper off-table lift, carrying toward the target, and placement each raise the step reward monotonically:
 
-    max_unplaced_rate = -TIME_PER_S + CONTACT_PER_S + LIFT_PER_S + MOVE_PER_S = -1.0 + 0.15 + 0.35 + 0.40 = -0.10 / s < 0
-
-so holding or hovering never farms positive return — finishing placement (stopping the -1/s clock + earning +PLACED) is always
-strictly optimal, while closer reach (-d), finger contact, proper off-table lift, and carrying toward the target each raise the
-step rate monotonically:
-
-- ``time``    = -TIME_PER_S * dt (-1.0/s) while any object remains unplaced.
 - ``reach``   = -REACH_PER_S * dt * (d_tip / REACH_FAR_M) to the active unplaced object (0 once properly lifted or inside its
                 target container so off-centre / handle grasps are not penalized while carrying).
 - ``contact`` = +CONTACT_PER_S * dt * (fingers / 2) (+0.075/s for 1 finger, +0.15/s for 2 fingers or inside its place).
@@ -24,7 +18,7 @@ step rate monotonically:
                 REST_SPEED for PLACED_HOLD_S).
 
 For compatibility with dataset builders and trainers expecting the 5-tuple ``TERMS = ("progress", "time", "torque", "table", "drop")``,
-each row also sets ``progress = reach + contact + lift + move + place`` and ``torque = table = drop = 0.0``, so
+each row sets ``progress = reach + contact + lift + move + place`` and ``time = torque = table = drop = 0.0``, so
 ``sum(row[k] for k in TERMS) == row["reward"]`` holds identically. ``rescore_rows(rows)`` recomputes every row's terms from its
 saved raw geometry/contact fields using the exact same ``_score_tick`` function as ``StepReward.step()``.
 """
@@ -40,7 +34,7 @@ from lerobot.utils.constants import DONE, REWARD, TRUNCATED
 from .tube_task import ON_PEG_DEPTH_M, UPRIGHT_COS
 from .twin_tasks import DESK_X, DESK_Y, REST_SPEED
 
-TIME_PER_S = 1.0
+TIME_PER_S = 0.0
 REACH_PER_S = 1.0
 REACH_FAR_M = 0.40
 CONTACT_PER_S = 0.15
@@ -101,7 +95,7 @@ def real_terms(placed, dropped, contact_torque, table_n):
     zeros = np.zeros(n, dtype=np.float64)
     return dict(
         progress=PLACED * np.asarray(placed, dtype=np.float64),
-        time=np.full(n, -TIME_PER_S / REAL_FPS, dtype=np.float64),
+        time=np.full(n, -TIME_PER_S / REAL_FPS if TIME_PER_S else 0.0, dtype=np.float64),
         torque=zeros.copy(),
         table=zeros.copy(),
         drop=zeros.copy(),
@@ -204,7 +198,7 @@ def _state_potential_and_rates(objects: dict[str, dict], d_goal0: dict[str, floa
         best_bonus, r_rate, c_rate, l_rate, m_rate, _ = max(unplaced_candidates, key=lambda item: (item[0], item[1]))
         reach_closeness = 1.0 if (best_bonus >= CONTACT_PER_S + LIFT_PER_S) else max(0.0, 1.0 - d_tip_nearest / REACH_FAR_M)
         potential += REACH * reach_closeness
-        rates = dict(time=-TIME_PER_S, reach=r_rate, contact=c_rate, lift=l_rate, move=m_rate)
+        rates = dict(time=-TIME_PER_S if TIME_PER_S else 0.0, reach=r_rate, contact=c_rate, lift=l_rate, move=m_rate)
 
     return float(potential), d_tip_nearest, rates
 
@@ -434,7 +428,11 @@ def summarize_rows(rows: list[dict], potential0: float | None = None, dt: float 
     """Episode-level RL reward breakdown and physical diagnostics from ``StepReward.rows`` (rescores legacy rows automatically)."""
     if not rows:
         return {}
-    if "reach" not in rows[0] or "place" not in rows[0]:
+    if (
+        "reach" not in rows[0]
+        or "place" not in rows[0]
+        or (TIME_PER_S == 0.0 and any(float(r.get("time", 0.0)) != 0.0 for r in rows))
+    ):
         rows = rescore_rows(rows, dt=dt)
     if len(rows) >= 2 and rows[1].get("t") is not None and rows[0].get("t") is not None:
         inferred = float(rows[1]["t"]) - float(rows[0]["t"])

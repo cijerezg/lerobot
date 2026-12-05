@@ -1,0 +1,1972 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Token Orbits · FLUX 3 Multi-Layer Trajectories</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+  :root {
+    --bg: #07090e;
+    --panel: #0d1017;
+    --raised: #141924;
+    --raised2: #1b2231;
+    --line: #1e2534;
+    --line2: #2a3347;
+    --text: #e8ecf4;
+    --dim: #939db3;
+    --faint: #5b657b;
+    --accent: #6ea8fe;
+    --accent2: #5eead4;
+    --c-approach: #38bdf8;
+    --c-grasp: #fbbf24;
+    --c-move: #c084fc;
+    --c-release: #34d399;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 12.5px/1.45 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  #app {
+    display: grid;
+    grid-template-columns: 356px minmax(0, 1fr);
+    grid-template-rows: 50px minmax(0, 1fr);
+    height: 100vh;
+  }
+
+  /* ── Header ── */
+  header {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, #101520 0%, #0b0e15 100%);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 680;
+    font-size: 14px;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+  }
+  .brand svg { display: block; }
+  .ckpt-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 25px;
+    padding: 0 10px;
+    border-radius: 13px;
+    border: 1px solid var(--line2);
+    background: #0b0e15;
+    color: var(--dim);
+    font: 11px var(--mono);
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ckpt-pill i {
+    width: 7px; height: 7px; border-radius: 50%; flex: none;
+    background: var(--accent2);
+    box-shadow: 0 0 8px rgba(94, 234, 212, 0.75);
+  }
+  .ckpt-pill.dry i {
+    background: #fbbf24;
+    box-shadow: 0 0 8px rgba(251, 191, 36, 0.7);
+  }
+
+  .transport {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    max-width: 560px;
+    margin: 0 8px;
+  }
+  .icon-btn {
+    height: 28px;
+    min-width: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--line2);
+    border-radius: 7px;
+    background: var(--raised);
+    color: var(--text);
+    font: 600 11.5px var(--mono);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    transition: background .12s, border-color .12s, color .12s;
+  }
+  .icon-btn:hover { background: var(--raised2); border-color: #3b4763; }
+  .icon-btn.active {
+    background: rgba(110, 168, 254, 0.18);
+    border-color: var(--accent);
+    color: #fff;
+  }
+
+  .scrub-wrap {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 140px;
+  }
+  #scrubber {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 14px;
+    background: transparent;
+    margin: 0;
+    cursor: pointer;
+  }
+  #scrubber::-webkit-slider-runnable-track {
+    height: 5px;
+    border-radius: 3px;
+    background: linear-gradient(90deg, var(--accent) var(--prog, 0%), var(--line2) var(--prog, 0%));
+  }
+  #scrubber::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 13px; height: 13px;
+    margin-top: -4px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 0 0 3px rgba(110, 168, 254, 0.3);
+  }
+  #phase-bar {
+    height: 4px;
+    border-radius: 2px;
+    width: 100%;
+    overflow: hidden;
+    display: flex;
+    background: #141822;
+  }
+  .time-readout {
+    font: 11px var(--mono);
+    color: var(--dim);
+    min-width: 92px;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .grow { flex: 1; }
+  .hdr-right { display: flex; align-items: center; gap: 6px; }
+
+  /* ── Sidebar ── */
+  aside {
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    overflow-y: auto;
+    padding: 10px 13px 22px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line2) transparent;
+  }
+  section {
+    padding: 11px 0 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  section:first-child { padding-top: 2px; }
+  section:last-child { border-bottom: 0; }
+  h2 {
+    margin: 0 0 8px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--faint);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  h2 span {
+    font-weight: 500;
+    letter-spacing: 0;
+    text-transform: none;
+    color: var(--dim);
+    font-size: 11px;
+  }
+  .mini-link {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--accent);
+    font: 11px inherit;
+    cursor: pointer;
+  }
+  .mini-link:hover { text-decoration: underline; }
+
+  /* Segmented controls */
+  .seg {
+    display: flex;
+    padding: 2px;
+    border: 1px solid var(--line2);
+    border-radius: 8px;
+    background: #090c12;
+    gap: 2px;
+  }
+  .seg button {
+    flex: 1;
+    height: 24px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--dim);
+    font: 550 11px inherit;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background .12s, color .12s;
+  }
+  .seg button:hover { color: var(--text); background: #141925; }
+  .seg button.on {
+    background: #222b3d;
+    color: #fff;
+    box-shadow: 0 1px 0 rgba(255,255,255,0.06) inset;
+  }
+
+  /* Active Tracked Tokens */
+  #picked-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    min-height: 28px;
+  }
+  .tok-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 25px;
+    padding: 0 7px 0 8px;
+    border-radius: 13px;
+    background: #141a26;
+    border: 1px solid color-mix(in srgb, var(--tc) 55%, #263044);
+    color: var(--text);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: transform .1s, border-color .12s, opacity .12s;
+  }
+  .tok-pill.muted { opacity: 0.38; border-style: dashed; }
+  .tok-pill i {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--tc);
+    box-shadow: 0 0 7px var(--tc);
+  }
+  .tok-pill small { font: 10px var(--mono); color: var(--dim); }
+  .tok-pill b {
+    font-weight: 600;
+    color: var(--faint);
+    padding: 0 2px;
+    font-size: 13px;
+    line-height: 1;
+  }
+  .tok-pill b:hover { color: #ff6b81; }
+
+  /* Presets */
+  .preset-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 7px;
+  }
+  .preset-btn {
+    height: 23px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--line2);
+    background: var(--raised);
+    color: var(--dim);
+    font-size: 11px;
+    cursor: pointer;
+    transition: all .12s;
+  }
+  .preset-btn:hover { color: var(--text); border-color: #3d4a66; background: var(--raised2); }
+
+  /* Episode / Cycle Cards */
+  #clip-list {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+  }
+  .clip-card {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: #0b0e15;
+    cursor: pointer;
+    transition: all .12s;
+  }
+  .clip-card:hover { border-color: var(--line2); background: #111622; }
+  .clip-card.on {
+    background: #141b29;
+    border-color: color-mix(in srgb, var(--cc) 65%, #2a344a);
+  }
+  .clip-card.focused::after {
+    content: "LIVE";
+    position: absolute;
+    top: 4px;
+    right: 5px;
+    font: 700 8.5px var(--mono);
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.12);
+    color: #fff;
+  }
+  .clip-dot {
+    width: 9px; height: 9px; border-radius: 50%; flex: none;
+    background: var(--cc);
+    opacity: 0.35;
+  }
+  .clip-card.on .clip-dot {
+    opacity: 1;
+    box-shadow: 0 0 8px var(--cc);
+  }
+  .clip-meta { min-width: 0; flex: 1; }
+  .clip-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .clip-card.on .clip-title { color: var(--text); }
+  .clip-sub {
+    font: 10px var(--mono);
+    color: var(--faint);
+  }
+
+  /* Camera & Depth 13x13 Pickers */
+  .cams-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .cam-box {
+    position: relative;
+    aspect-ratio: 1;
+    border-radius: 6px;
+    overflow: hidden;
+    background: #05070b;
+    border: 1px solid var(--line2);
+    cursor: crosshair;
+  }
+  .cam-box canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .cam-tag {
+    position: absolute;
+    left: 4px;
+    top: 3px;
+    font: 600 9.5px var(--mono);
+    color: #fff;
+    text-shadow: 0 1px 3px #000, 0 0 3px #000;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .subtask-banner {
+    margin-top: 7px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: #0a0d14;
+    border: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font: 11px var(--mono);
+  }
+  .phase-dot {
+    display: inline-block;
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    margin-right: 6px;
+  }
+
+  /* State 3x6 Matrix */
+  .state-grid {
+    display: grid;
+    grid-template-columns: 44px repeat(6, 1fr);
+    gap: 3px;
+    align-items: center;
+    font: 10px var(--mono);
+  }
+  .state-hdr { color: var(--faint); text-align: center; font-size: 9.5px; }
+  .state-row-lbl { color: var(--dim); font-weight: 600; }
+  .tok-cell {
+    height: 20px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background: #101520;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--faint);
+    font-size: 9.5px;
+    transition: all .1s;
+  }
+  .tok-cell:hover { border-color: #465578; color: var(--text); background: #192132; }
+  .tok-cell.on {
+    background: color-mix(in srgb, var(--tc, var(--accent)) 28%, #141a26);
+    border-color: var(--tc, var(--accent));
+    color: #fff;
+    box-shadow: 0 0 6px color-mix(in srgb, var(--tc, var(--accent)) 45%, transparent);
+  }
+
+  /* Action 60-step Horizon Bar */
+  #action-strip {
+    display: grid;
+    grid-template-columns: repeat(20, 1fr);
+    gap: 2px;
+  }
+  .act-cell {
+    height: 14px;
+    border-radius: 2px;
+    background: #131926;
+    border: 1px solid #1d2536;
+    cursor: pointer;
+    transition: transform .08s, background .1s;
+  }
+  .act-cell:hover { background: #2b3854; transform: scaleY(1.25); }
+  .act-cell.on {
+    background: var(--tc, var(--accent));
+    border-color: #fff;
+    box-shadow: 0 0 6px var(--tc, var(--accent));
+  }
+
+  /* Text & Aux Tokens */
+  .chip-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .mini-tok {
+    height: 21px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid var(--line);
+    background: #101520;
+    color: var(--dim);
+    font: 10.5px var(--mono);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: all .1s;
+  }
+  .mini-tok:hover { color: var(--text); border-color: #3f4d6b; background: #182030; }
+  .mini-tok.on {
+    background: color-mix(in srgb, var(--tc, var(--accent)) 26%, #141a26);
+    border-color: var(--tc, var(--accent));
+    color: #fff;
+  }
+  .mini-tok.special { border-color: #2c3a57; color: #b8c7e8; }
+
+  .switches-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    margin-top: 9px;
+  }
+  .sw {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--dim);
+    cursor: pointer;
+  }
+  .sw i {
+    width: 24px; height: 14px; border-radius: 7px;
+    background: var(--line2);
+    position: relative;
+    transition: background .15s;
+  }
+  .sw i::after {
+    content: "";
+    position: absolute;
+    left: 2px; top: 2px;
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    background: #9aa4b8;
+    transition: transform .15s, background .15s;
+  }
+  .sw.on { color: var(--text); }
+  .sw.on i { background: rgba(110, 168, 254, 0.6); }
+  .sw.on i::after { transform: translateX(10px); background: #fff; }
+
+  /* ── Main 2x3 WebGL Stage ── */
+  #stage-wrap {
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    background: radial-gradient(120% 95% at 50% 45%, #111624 0%, #090c14 58%, #05070b 100%);
+  }
+  #webgl-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #panel-grid {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(2, 1fr);
+    pointer-events: none;
+  }
+  #panel-grid.expanded {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr;
+  }
+  .layer-cell {
+    position: relative;
+    border-right: 1px solid rgba(42, 51, 71, 0.55);
+    border-bottom: 1px solid rgba(42, 51, 71, 0.55);
+    pointer-events: auto;
+    overflow: hidden;
+  }
+  .layer-cell.hidden { display: none; }
+  .layer-hud {
+    position: absolute;
+    top: 9px;
+    left: 11px;
+    right: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    pointer-events: none;
+  }
+  .layer-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: rgba(11, 14, 22, 0.78);
+    border: 1px solid rgba(58, 71, 99, 0.55);
+    backdrop-filter: blur(6px);
+    font-size: 11.5px;
+    font-weight: 620;
+    color: var(--text);
+    pointer-events: auto;
+    cursor: pointer;
+  }
+  .layer-badge:hover { border-color: var(--accent); }
+  .layer-badge .stage-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+  }
+  .layer-stats {
+    font: 10.5px var(--mono);
+    color: var(--dim);
+    background: rgba(11, 14, 22, 0.68);
+    padding: 2px 7px;
+    border-radius: 5px;
+    border: 1px solid rgba(42, 51, 71, 0.45);
+    pointer-events: auto;
+    cursor: pointer;
+  }
+  .layer-note {
+    position: absolute;
+    bottom: 8px;
+    left: 11px;
+    font: 10px var(--mono);
+    color: var(--faint);
+    pointer-events: none;
+  }
+
+  /* Legend bar floating bottom-right */
+  #legend-hud {
+    position: absolute;
+    right: 14px;
+    bottom: 12px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: rgba(10, 13, 20, 0.84);
+    border: 1px solid rgba(48, 60, 84, 0.65);
+    backdrop-filter: blur(8px);
+    font-size: 11px;
+    color: var(--dim);
+    pointer-events: none;
+    z-index: 5;
+  }
+  .leg-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .leg-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+  }
+
+  #hover-tip {
+    position: fixed;
+    z-index: 40;
+    pointer-events: none;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: rgba(9, 12, 18, 0.94);
+    border: 1px solid var(--line2);
+    color: var(--text);
+    font: 11px var(--mono);
+    display: none;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.45);
+  }
+
+  #loading-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    background: rgba(7, 9, 14, 0.92);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    font-size: 13px;
+    color: var(--dim);
+  }
+  .spinner {
+    width: 30px; height: 30px;
+    border-radius: 50%;
+    border: 2.5px solid var(--line2);
+    border-top-color: var(--accent2);
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="loading-overlay">
+  <div class="spinner"></div>
+  <div id="loading-msg">Loading 6-layer token trajectories…</div>
+</div>
+<div id="hover-tip"></div>
+
+<div id="app">
+  <header>
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+        <ellipse cx="12" cy="12" rx="9.5" ry="4.5" transform="rotate(-28 12 12)" stroke="#5eead4" stroke-width="1.8"/>
+        <ellipse cx="12" cy="12" rx="9.5" ry="4.5" transform="rotate(32 12 12)" stroke="#6ea8fe" stroke-width="1.8" opacity="0.85"/>
+        <circle cx="17.5" cy="9" r="2.3" fill="#fbbf24"/>
+      </svg>
+      Token Orbits
+    </div>
+    <div class="ckpt-pill" id="ckpt-pill"><i></i><span id="ckpt-name">loading…</span></div>
+
+    <div class="transport">
+      <button class="icon-btn" id="btn-play" title="Play / Pause (Space)">▶ Play</button>
+      <button class="icon-btn" id="btn-speed" title="Cycle playback speed">1.0×</button>
+      <div class="scrub-wrap">
+        <input type="range" id="scrubber" min="0" max="1000" value="0">
+        <div id="phase-bar"></div>
+      </div>
+      <div class="time-readout" id="time-readout">0.0s · Cyc 1</div>
+    </div>
+
+    <div class="grow"></div>
+    <div class="hdr-right">
+      <button class="icon-btn active" id="btn-sync" title="Sync camera orbit across all 6 layer panels">Sync Orbit</button>
+      <button class="icon-btn" id="btn-spin" title="Gentle turntable rotation (T)">Turntable</button>
+      <button class="icon-btn" id="btn-reset" title="Reset 3D camera angle (R)">Reset Cam</button>
+    </div>
+  </header>
+
+  <aside>
+    <!-- 1. Projection & Aesthetics -->
+    <section>
+      <h2>3D Space &amp; Color <span>Linear PCA</span></h2>
+      <div class="seg" id="seg-space" title="Choose how 3072-D vectors project to 3D">
+        <button data-val="orbit" class="on">Intrinsic Orbit</button>
+        <button data-val="stream">Stream Space</button>
+        <button data-val="cloud">Global Cloud</button>
+      </div>
+      <div class="seg" id="seg-color" style="margin-top:6px;">
+        <button data-val="phase" class="on">Phase</button>
+        <button data-val="cyc12">Cycle 1 vs 2</button>
+        <button data-val="token">Token</button>
+        <button data-val="clip">Episode</button>
+      </div>
+      <div class="switches-row">
+        <label class="sw" id="sw-trail"><i></i>Comet Trail Only</label>
+        <label class="sw" id="sw-cloud"><i></i>Ghost Cloud</label>
+        <label class="sw on" id="sw-markers"><i></i>Grasp/Release Dots</label>
+      </div>
+    </section>
+
+    <!-- 2. Tracked Tokens + Curated Presets -->
+    <section>
+      <h2>
+        Tracked Tokens (<span id="picked-count">0</span>)
+        <span>
+          <button class="mini-link" id="btn-top-cyc" title="Pick highest Cycle-1/Cycle-2 recurrence tokens">Auto-Cycle</button>
+          ·
+          <button class="mini-link" id="btn-clear-toks">Clear</button>
+        </span>
+      </h2>
+      <div id="picked-list"></div>
+      <div class="preset-grid" id="preset-grid"></div>
+    </section>
+
+    <!-- 3. Episodes / Cycles -->
+    <section>
+      <h2>Episodes &amp; Cycles <span>Click = plot · Right/Dbl = live cam</span></h2>
+      <div id="clip-list"></div>
+    </section>
+
+    <!-- 4. Live Camera & Depth 13x13 Patch Grid -->
+    <section>
+      <h2>Click Patch (13×13) <span id="live-clip-label">—</span></h2>
+      <div class="cams-row">
+        <div class="cam-box" data-kind="img_top">
+          <span class="cam-tag">Top 0s</span>
+          <canvas id="cv-top" width="156" height="156"></canvas>
+        </div>
+        <div class="cam-box" data-kind="img_wrist">
+          <span class="cam-tag">Wrist 0s</span>
+          <canvas id="cv-wrist" width="156" height="156"></canvas>
+        </div>
+        <div class="cam-box" data-kind="depth_wrist">
+          <span class="cam-tag">Depth 0s</span>
+          <canvas id="cv-depth" width="156" height="156"></canvas>
+        </div>
+      </div>
+      <div class="subtask-banner">
+        <div><span class="phase-dot" id="live-phase-dot"></span><span id="live-subtask">—</span></div>
+        <div id="live-ee" style="color:var(--faint);">tip —</div>
+      </div>
+    </section>
+
+    <!-- 5. Proprioceptive State Tokens (6 ages x pos/vel/torque) -->
+    <section>
+      <h2>Proprio State Tokens <span>6 history offsets × 3</span></h2>
+      <div class="state-grid" id="state-grid"></div>
+    </section>
+
+    <!-- 6. Action Chunk Horizon (60 tokens) -->
+    <section>
+      <h2>Action Chunk Tokens <span>a[00] +0.03s → a[59] +2.00s</span></h2>
+      <div id="action-strip"></div>
+    </section>
+
+    <!-- 7. Prompt Text & Video Summary Tokens -->
+    <section>
+      <h2>
+        Prompt &amp; Video Tokens
+        <span><button class="mini-link" id="btn-toggle-all-txt">Show all 36</button></span>
+      </h2>
+      <div class="chip-wrap" id="text-chips"></div>
+      <div class="chip-wrap" id="vid-chips" style="margin-top:6px;"></div>
+    </section>
+  </aside>
+
+  <div id="stage-wrap">
+    <canvas id="webgl-canvas"></canvas>
+    <div id="panel-grid"></div>
+    <div id="legend-hud"></div>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+// ── Palettes ──
+const TOKEN_PALETTE = [
+  "#60a5fa", // vibrant sky blue
+  "#f472b6", // luminous pink
+  "#fbbf24", // warm gold
+  "#34d399", // emerald mint
+  "#a78bfa", // electric violet
+  "#fb7185", // coral rose
+  "#22d3ee", // cyan
+  "#f97316", // tangerine
+];
+
+const PHASE_COLORS = {
+  approach: new THREE.Color("#38bdf8"),
+  grasp:    new THREE.Color("#fbbf24"),
+  move:     new THREE.Color("#c084fc"),
+  release:  new THREE.Color("#34d399"),
+  other:    new THREE.Color("#94a3b8"),
+};
+
+const CYC12_COLORS = [
+  new THREE.Color("#38bdf8"), // Cycle 1: Cyan
+  new THREE.Color("#fb7185"), // Cycle 2: Coral Rose
+  new THREE.Color("#fbbf24"), // Cycle 3+: Gold
+];
+
+// Fast IEEE-754 float16 -> float32 lookup table (works in every browser)
+const F16_TABLE = (() => {
+  const tbl = new Float32Array(65536);
+  const buf = new ArrayBuffer(4);
+  const u32 = new Uint32Array(buf);
+  const f32 = new Float32Array(buf);
+  for (let i = 0; i < 65536; i++) {
+    const s = (i & 0x8000) << 16;
+    const e = (i >> 10) & 0x1f;
+    const m = i & 0x03ff;
+    if (e === 0) {
+      u32[0] = m === 0 ? s : s | ((127 - 14) << 23) | (m << 13);
+      if (m !== 0) {
+        let val = m / 1024.0 * Math.pow(2, -14);
+        f32[0] = (i & 0x8000) ? -val : val;
+      }
+    } else if (e === 31) {
+      u32[0] = s | 0x7f800000 | (m << 13);
+    } else {
+      u32[0] = s | ((e + 112) << 23) | (m << 13);
+    }
+    tbl[i] = f32[0];
+  }
+  return tbl;
+})();
+
+function decodeF16Slice(u16, offset, length) {
+  const out = new Float32Array(length);
+  for (let i = 0; i < length; i++) out[i] = F16_TABLE[u16[offset + i]];
+  return out;
+}
+
+// Soft radial glow sprite texture for comet heads
+function makeGlowTexture() {
+  const cv = document.createElement("canvas");
+  cv.width = cv.height = 64;
+  const ctx = cv.getContext("2d");
+  const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+  g.addColorStop(0.0, "rgba(255,255,255,1.0)");
+  g.addColorStop(0.28, "rgba(255,255,255,0.75)");
+  g.addColorStop(0.65, "rgba(255,255,255,0.16)");
+  g.addColorStop(1.0, "rgba(255,255,255,0.0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(cv);
+  return tex;
+}
+
+// ── App State ──
+const state = {
+  meta: null,
+  coords: { orbit: null, stream: null, cloud: null },
+  varShare: null,
+  recurrence: null,
+
+  spaceMode: "orbit",     // 'orbit' | 'stream' | 'cloud'
+  colorMode: "phase",     // 'phase' | 'cyc12' | 'token' | 'clip'
+  trailOnly: false,
+  showCloud: false,
+  showMarkers: true,
+  syncOrbit: true,
+  turntable: false,
+  expandedLayer: -1,      // -1 = 2x3 grid, 0..5 = expanded single panel
+  showAllText: false,
+
+  activeClips: new Set(),
+  focusedClipId: null,
+  pickedTokens: [],       // [{ id, color, muted }]
+
+  playing: true,
+  speedIdx: 1,            // [0.5, 1.0, 2.0]
+  speeds: [0.5, 1.0, 2.0],
+  progress: 0.0,          // [0, 1] normalized along each clip (or seconds)
+  lastTickMs: performance.now(),
+
+  hoverTokenId: -1,
+  stripImages: new Map(), // url -> HTMLImageElement
+};
+
+// ── DOM Refs ──
+const elLoading = document.getElementById("loading-overlay");
+const elLoadingMsg = document.getElementById("loading-msg");
+const elHoverTip = document.getElementById("hover-tip");
+const elStageWrap = document.getElementById("stage-wrap");
+const elCanvas = document.getElementById("webgl-canvas");
+const elPanelGrid = document.getElementById("panel-grid");
+const elLegendHud = document.getElementById("legend-hud");
+const elScrubber = document.getElementById("scrubber");
+const elTimeReadout = document.getElementById("time-readout");
+const cvTop = document.getElementById("cv-top");
+const cvWrist = document.getElementById("cv-wrist");
+const cvDepth = document.getElementById("cv-depth");
+
+// ── Three.js Multi-Viewport Setup ──
+const renderer = new THREE.WebGLRenderer({ canvas: elCanvas, antialias: true, powerPreference: "high-performance" });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setScissorTest(true);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+
+const glowTex = makeGlowTexture();
+const panels = []; // { scene, camera, controls, pathGroup, headGroup, cloudPoints, cellEl, statsEl }
+let syncingControls = false;
+
+function buildReferenceCage() {
+  const grp = new THREE.Group();
+  // Subtle XYZ axis hairlines through origin
+  const axLen = 1.35;
+  const pos = new Float32Array([
+    -axLen, 0, 0, axLen, 0, 0,
+    0, -axLen, 0, 0, axLen, 0,
+    0, 0, -axLen, 0, 0, axLen,
+  ]);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  const mat = new THREE.LineBasicMaterial({ color: 0x33415c, transparent: true, opacity: 0.36 });
+  grp.add(new THREE.LineSegments(geo, mat));
+
+  // Faint equatorial unit ring in XZ plane for effortless 3D depth cue
+  const ringPts = [];
+  const segs = 72;
+  for (let i = 0; i <= segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    ringPts.push(new THREE.Vector3(Math.cos(a) * 1.0, 0, Math.sin(a) * 1.0));
+  }
+  const rGeo = new THREE.BufferGeometry().setFromPoints(ringPts);
+  const rMat = new THREE.LineBasicMaterial({ color: 0x2b3952, transparent: true, opacity: 0.32 });
+  grp.add(new THREE.Line(rGeo, rMat));
+  return grp;
+}
+
+function initPanels() {
+  elPanelGrid.innerHTML = "";
+  panels.length = 0;
+  const L = state.meta.layers.length;
+
+  const stageDotColors = {
+    "early": "#60a5fa",
+    "pre-fusion": "#38bdf8",
+    "early-joint": "#5eead4",
+    "mid-joint": "#a78bfa",
+    "late-joint": "#fbbf24",
+  };
+
+  for (let l = 0; l < L; l++) {
+    const lDesc = state.meta.layers[l];
+    const cell = document.createElement("div");
+    cell.className = "layer-cell";
+    const dotColor = stageDotColors[lDesc.stage] || "#6ea8fe";
+    cell.innerHTML = `
+      <div class="layer-hud">
+        <div class="layer-badge" title="Click to expand / restore panel (key ${l + 1})">
+          <span class="stage-dot" style="background:${dotColor};box-shadow:0 0 7px ${dotColor}"></span>
+          <span>${lDesc.label}</span>
+        </div>
+        <div class="layer-stats" title="Click to expand / restore"></div>
+      </div>
+      <div class="layer-note">${lDesc.is_joint ? "Cross-modal Joint Attention" : "Modality-Isolated Stream"}</div>
+    `;
+    const toggleExpand = (e) => {
+      e.stopPropagation();
+      setExpandedLayer(state.expandedLayer === l ? -1 : l);
+    };
+    cell.querySelector(".layer-badge").addEventListener("click", toggleExpand);
+    cell.querySelector(".layer-stats").addEventListener("click", toggleExpand);
+    cell.addEventListener("dblclick", toggleExpand);
+    elPanelGrid.appendChild(cell);
+
+    const scene = new THREE.Scene();
+    const ambient = new THREE.AmbientLight(0xffffff, 1.35);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
+    keyLight.position.set(3, 5, 4);
+    const rimLight = new THREE.DirectionalLight(0x88b4ff, 0.55);
+    rimLight.position.set(-4, -2, -3);
+    scene.add(ambient, keyLight, rimLight);
+    scene.add(buildReferenceCage());
+
+    const camera = new THREE.PerspectiveCamera(38, 1.2, 0.05, 60);
+    camera.position.set(2.35, 1.55, 2.55);
+
+    const controls = new OrbitControls(camera, cell);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.09;
+    controls.rotateSpeed = 0.78;
+    controls.zoomSpeed = 0.85;
+    controls.target.set(0, 0, 0);
+
+    controls.addEventListener("change", () => {
+      if (!state.syncOrbit || syncingControls) return;
+      syncingControls = true;
+      for (let other = 0; other < panels.length; other++) {
+        if (other === l) continue;
+        panels[other].camera.position.copy(camera.position);
+        panels[other].camera.quaternion.copy(camera.quaternion);
+        panels[other].controls.target.copy(controls.target);
+      }
+      syncingControls = false;
+    });
+
+    const pathGroup = new THREE.Group();
+    const headGroup = new THREE.Group();
+    scene.add(pathGroup, headGroup);
+
+    // Ghost background cloud (all 629 tokens at live frame)
+    const N = state.meta.dims.N;
+    const cGeo = new THREE.BufferGeometry();
+    cGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+    const cCols = new Float32Array(N * 3);
+    const kindTint = {
+      img_top: [0.35, 0.58, 0.95],
+      img_wrist: [0.32, 0.82, 0.75],
+      depth_wrist: [0.95, 0.68, 0.25],
+      state: [0.95, 0.45, 0.62],
+      action: [0.72, 0.52, 0.98],
+      text: [0.85, 0.88, 0.95],
+      history_vid: [0.45, 0.55, 0.72],
+      future_vid: [0.42, 0.88, 0.58],
+    };
+    for (let i = 0; i < N; i++) {
+      const rgb = kindTint[state.meta.tokens[i].kind] || [0.5, 0.55, 0.65];
+      cCols[3 * i] = rgb[0];
+      cCols[3 * i + 1] = rgb[1];
+      cCols[3 * i + 2] = rgb[2];
+    }
+    cGeo.setAttribute("color", new THREE.BufferAttribute(cCols, 3));
+    const cMat = new THREE.PointsMaterial({
+      size: 0.036,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.24,
+      depthWrite: false,
+    });
+    const cloudPoints = new THREE.Points(cGeo, cMat);
+    cloudPoints.visible = state.showCloud;
+    scene.add(cloudPoints);
+
+    panels.push({
+      layerIdx: l,
+      scene,
+      camera,
+      controls,
+      pathGroup,
+      headGroup,
+      cloudPoints,
+      cellEl: cell,
+      statsEl: cell.querySelector(".layer-stats"),
+      curves: [], // populated by rebuildTrajectories()
+    });
+  }
+}
+
+function setExpandedLayer(l) {
+  state.expandedLayer = l;
+  elPanelGrid.classList.toggle("expanded", l >= 0);
+  panels.forEach((p, idx) => {
+    p.cellEl.classList.toggle("hidden", l >= 0 && idx !== l);
+    const badgeSpan = p.cellEl.querySelector(".layer-badge span:last-child");
+    badgeSpan.textContent = (l === idx) ? `${state.meta.layers[idx].label}  [Esc / Click to Grid]` : state.meta.layers[idx].label;
+  });
+}
+
+// ── Coordinate Accessor ──
+function getXYZ(mode, l, frameFlatIdx, tokId, outVec3) {
+  const { T, N } = state.meta.dims;
+  const arr = state.coords[mode];
+  const base = ((l * T + frameFlatIdx) * N + tokId) * 3;
+  outVec3.set(arr[base], arr[base + 1], arr[base + 2]);
+  return outVec3;
+}
+
+function disposeGroup(grp) {
+  while (grp.children.length > 0) {
+    const ch = grp.children.pop();
+    if (ch.geometry) ch.geometry.dispose();
+    if (ch.material) {
+      if (Array.isArray(ch.material)) ch.material.forEach(m => m.dispose());
+      else ch.material.dispose();
+    }
+  }
+}
+
+// Color of one step along a trajectory
+function stepColor(stepObj, tokEntry, clipObj) {
+  if (state.colorMode === "phase") {
+    return PHASE_COLORS[stepObj.phase] || PHASE_COLORS.other;
+  }
+  if (state.colorMode === "cyc12") {
+    const idx = Math.max(0, Math.min((stepObj.cycle_num || 1) - 1, CYC12_COLORS.length - 1));
+    return CYC12_COLORS[idx];
+  }
+  if (state.colorMode === "token") {
+    return new THREE.Color(tokEntry.color);
+  }
+  return new THREE.Color(clipObj.color);
+}
+
+// ── Build Smooth 3D Tube Ribbons Across All 6 Layers ──
+function rebuildTrajectories() {
+  if (!state.meta) return;
+  const activeTokens = state.pickedTokens.filter(t => !t.muted);
+  const activeClips = state.meta.clips.filter(c => state.activeClips.has(c.id));
+  const { N } = state.meta.dims;
+
+  for (let l = 0; l < panels.length; l++) {
+    const p = panels[l];
+    disposeGroup(p.pathGroup);
+    disposeGroup(p.headGroup);
+    p.curves = [];
+
+    // Update per-layer stats HUD (mean R^2 of picked tokens or global cloud share + cycle recurrence)
+    if (activeTokens.length > 0) {
+      let sumVar = 0, sumRec = 0;
+      for (const tk of activeTokens) {
+        sumVar += state.varShare[l * N + tk.id];
+        sumRec += state.recurrence[l * N + tk.id];
+      }
+      const meanVar = Math.round((sumVar / activeTokens.length) * 100);
+      const meanRec = (sumRec / activeTokens.length).toFixed(2);
+      p.statsEl.textContent = `3D var ${meanVar}% · cyc cos ${meanRec}`;
+    } else {
+      p.statsEl.textContent = `cloud ${Math.round(state.meta.layers[l].cloud_share * 100)}%`;
+    }
+
+    for (const clip of activeClips) {
+      const nSteps = clip.num_steps;
+      if (nSteps < 2) continue;
+      const isFocusedClip = (clip.id === state.focusedClipId);
+
+      for (const tk of activeTokens) {
+        const rawPts = [];
+        let maxDist = 0;
+        const p0 = new THREE.Vector3();
+        for (let s = 0; s < nSteps; s++) {
+          const v = getXYZ(state.spaceMode, l, clip.frame_offset + s, tk.id, new THREE.Vector3());
+          if (s === 0) p0.copy(v);
+          else maxDist = Math.max(maxDist, v.distanceTo(p0));
+          rawPts.push(v);
+        }
+
+        // Stationary token at this layer (e.g. seed noise action token in modality-isolated blocks!)
+        if (maxDist < 1e-3) {
+          const dotGeo = new THREE.OctahedronGeometry(0.055, 1);
+          const c = stepColor(clip.steps[0], tk, clip);
+          const dotMat = new THREE.MeshStandardMaterial({
+            color: c,
+            emissive: c,
+            emissiveIntensity: 0.55,
+            roughness: 0.25,
+          });
+          const dotMesh = new THREE.Mesh(dotGeo, dotMat);
+          dotMesh.position.copy(rawPts[0]);
+          p.pathGroup.add(dotMesh);
+
+          // Moving head stays on stationary point
+          const headSprite = new THREE.Sprite(
+            new THREE.SpriteMaterial({ map: glowTex, color: c, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false })
+          );
+          headSprite.scale.setScalar(0.18);
+          headSprite.position.copy(rawPts[0]);
+          p.headGroup.add(headSprite);
+          p.curves.push({ stationary: true, pos: rawPts[0], headSprite, tubeGeo: null, clip, tk });
+          continue;
+        }
+
+        // Smooth Catmull-Rom 3D spline with vertex colors
+        const curve = new THREE.CatmullRomCurve3(rawPts, false, "centripetal", 0.35);
+        const tubularSegments = Math.max(nSteps * 3, 48);
+        const radius = isFocusedClip ? 0.022 : 0.015;
+        const radialSegments = 7;
+        const tubeGeo = new THREE.TubeGeometry(curve, tubularSegments, radius, radialSegments, false);
+
+        // Paint vertex colors smoothly along the spline
+        const vCount = tubeGeo.attributes.position.count;
+        const vColors = new Float32Array(vCount * 3);
+        const ringVerts = radialSegments + 1;
+        const tmpCol = new THREE.Color();
+
+        for (let seg = 0; seg <= tubularSegments; seg++) {
+          const u = seg / tubularSegments;
+          const exactStep = u * (nSteps - 1);
+          const s0 = Math.floor(exactStep);
+          const s1 = Math.min(s0 + 1, nSteps - 1);
+          const frac = exactStep - s0;
+          const c0 = stepColor(clip.steps[s0], tk, clip);
+          const c1 = stepColor(clip.steps[s1], tk, clip);
+          tmpCol.copy(c0).lerp(c1, frac);
+
+          for (let rv = 0; rv < ringVerts; rv++) {
+            const vi = (seg * ringVerts + rv) * 3;
+            if (vi + 2 < vColors.length) {
+              vColors[vi] = tmpCol.r;
+              vColors[vi + 1] = tmpCol.g;
+              vColors[vi + 2] = tmpCol.b;
+            }
+          }
+        }
+        tubeGeo.setAttribute("color", new THREE.BufferAttribute(vColors, 3));
+
+        const opacity = isFocusedClip ? 0.95 : 0.62;
+        const tubeMat = new THREE.MeshStandardMaterial({
+          vertexColors: true,
+          roughness: 0.28,
+          metalness: 0.08,
+          emissive: new THREE.Color(0xffffff),
+          emissiveMap: null,
+          emissiveIntensity: 0.06,
+          transparent: opacity < 1.0 || state.trailOnly,
+          opacity,
+        });
+        const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
+        p.pathGroup.add(tubeMesh);
+
+        // Phase transition beads (Grasp onset = gold sphere, Release onset = mint diamond)
+        if (state.showMarkers) {
+          for (let s = 1; s < nSteps; s++) {
+            const prevPh = clip.steps[s - 1].phase;
+            const curPh = clip.steps[s].phase;
+            if (curPh !== prevPh && (curPh === "grasp" || curPh === "release")) {
+              const mCol = PHASE_COLORS[curPh];
+              const mGeo = curPh === "grasp"
+                ? new THREE.SphereGeometry(isFocusedClip ? 0.042 : 0.03, 10, 10)
+                : new THREE.OctahedronGeometry(isFocusedClip ? 0.046 : 0.033, 0);
+              const mMat = new THREE.MeshStandardMaterial({
+                color: mCol,
+                emissive: mCol,
+                emissiveIntensity: 0.55,
+                roughness: 0.2,
+              });
+              const mMesh = new THREE.Mesh(mGeo, mMat);
+              mMesh.position.copy(rawPts[s]);
+              p.pathGroup.add(mMesh);
+            }
+          }
+        }
+
+        // Animated luminous comet head (core sphere + additive halo sprite)
+        const headCore = new THREE.Mesh(
+          new THREE.SphereGeometry(isFocusedClip ? 0.05 : 0.036, 12, 12),
+          new THREE.MeshBasicMaterial({ color: 0xffffff })
+        );
+        const headHalo = new THREE.Sprite(
+          new THREE.SpriteMaterial({
+            map: glowTex,
+            color: stepColor(clip.steps[0], tk, clip),
+            transparent: true,
+            opacity: isFocusedClip ? 0.95 : 0.72,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+          })
+        );
+        headHalo.scale.setScalar(isFocusedClip ? 0.27 : 0.19);
+        p.headGroup.add(headCore, headHalo);
+
+        p.curves.push({
+          stationary: false,
+          curve,
+          tubeGeo,
+          tubularSegments,
+          radialSegments,
+          totalIndices: tubeGeo.index ? tubeGeo.index.count : 0,
+          headCore,
+          headHalo,
+          clip,
+          tk,
+        });
+      }
+    }
+  }
+  updateLegend();
+  updatePlayheadVisuals();
+}
+
+// ── Update Comet Heads, Trail DrawRange, Live Camera Strip, and Ghost Cloud ──
+function updatePlayheadVisuals() {
+  if (!state.meta) return;
+  const u = Math.max(0, Math.min(1, state.progress));
+  elScrubber.value = Math.round(u * 1000);
+  elScrubber.style.setProperty("--prog", `${(u * 100).toFixed(1)}%`);
+
+  // Move comet heads across all 6 panels
+  const tmpPt = new THREE.Vector3();
+  for (const p of panels) {
+    for (const item of p.curves) {
+      if (item.stationary) continue;
+      item.curve.getPointAt(u, tmpPt);
+      item.headCore.position.copy(tmpPt);
+      item.headHalo.position.copy(tmpPt);
+
+      const sIdx = Math.min(item.clip.num_steps - 1, Math.floor(u * (item.clip.num_steps - 1)));
+      const c = stepColor(item.clip.steps[sIdx], item.tk, item.clip);
+      item.headHalo.material.color.copy(c);
+
+      if (state.trailOnly && item.totalIndices > 0) {
+        const segShown = Math.max(1, Math.round(u * item.tubularSegments));
+        const idxPerSeg = item.radialSegments * 6;
+        item.tubeGeo.setDrawRange(0, Math.min(item.totalIndices, segShown * idxPerSeg));
+      } else if (item.totalIndices > 0) {
+        item.tubeGeo.setDrawRange(0, Infinity);
+      }
+    }
+  }
+
+  // Live focused clip camera strip + HUD
+  const liveClip = state.meta.clips.find(c => c.id === state.focusedClipId) || state.meta.clips[0];
+  if (liveClip) {
+    const sIdx = Math.min(liveClip.num_steps - 1, Math.round(u * (liveClip.num_steps - 1)));
+    const st = liveClip.steps[sIdx];
+    elTimeReadout.textContent = `${st.t_sec.toFixed(1)}s · Cyc ${st.cycle_num}/${liveClip.n_cycles}`;
+    document.getElementById("live-clip-label").textContent = `${liveClip.short} · f${st.global_idx}`;
+    document.getElementById("live-subtask").textContent = st.subtask || "—";
+    const phCol = (PHASE_COLORS[st.phase] || PHASE_COLORS.other).getStyle();
+    const dotEl = document.getElementById("live-phase-dot");
+    dotEl.style.background = phCol;
+    dotEl.style.boxShadow = `0 0 6px ${phCol}`;
+    document.getElementById("live-ee").textContent = `tip (${st.ee_cm[0].toFixed(0)}, ${st.ee_cm[1].toFixed(0)}, ${st.ee_cm[2].toFixed(0)})cm`;
+
+    // Update live text tokens 16 & 17 labels if visible
+    const verbChip = document.querySelector(`[data-tok-id="${textTokenId(16)}"]`);
+    if (verbChip && st.verb_tok) verbChip.textContent = `16:${st.verb_tok.trim()}`;
+    const objChip = document.querySelector(`[data-tok-id="${textTokenId(17)}"]`);
+    if (objChip && st.obj_tok) objChip.textContent = `17:${st.obj_tok.trim()}`;
+
+    drawCameraCanvases(st.img);
+
+    // Update ghost cloud if enabled
+    if (state.showCloud) {
+      const flatIdx = liveClip.frame_offset + sIdx;
+      const { N } = state.meta.dims;
+      const v = new THREE.Vector3();
+      for (let l = 0; l < panels.length; l++) {
+        const posAttr = panels[l].cloudPoints.geometry.attributes.position;
+        for (let i = 0; i < N; i++) {
+          getXYZ(state.spaceMode, l, flatIdx, i, v);
+          posAttr.setXYZ(i, v.x, v.y, v.z);
+        }
+        posAttr.needsUpdate = true;
+      }
+    }
+  }
+}
+
+function textTokenId(tIdx) {
+  const found = state.meta.tokens.find(t => t.kind === "text" && t.text_idx === tIdx);
+  return found ? found.id : -1;
+}
+
+// ── Camera & Depth 13x13 Canvas Rendering + Patch Picking ──
+let lastStripImg = null;
+
+function drawCameraCanvases(imgUrl) {
+  let img = state.stripImages.get(imgUrl);
+  if (!img) {
+    img = new Image();
+    img.src = imgUrl;
+    state.stripImages.set(imgUrl, img);
+    img.onload = () => {
+      if (state.meta) renderStripToCanvases(img);
+    };
+    if (lastStripImg) renderStripToCanvases(lastStripImg);
+    return;
+  }
+  if (img.complete && img.naturalWidth > 0) {
+    lastStripImg = img;
+    renderStripToCanvases(img);
+  } else if (lastStripImg) {
+    renderStripToCanvases(lastStripImg);
+  }
+}
+
+function renderStripToCanvases(img) {
+  const side = state.meta.thumb_side; // 156
+  const grid = state.meta.grid_size;  // 13
+  const cellPx = side / grid;         // 12
+
+  const specs = [
+    { cv: cvTop, sx: 0, kind: "img_top" },
+    { cv: cvWrist, sx: side, kind: "img_wrist" },
+    { cv: cvDepth, sx: side * 2, kind: "depth_wrist" },
+  ];
+
+  for (const { cv, sx, kind } of specs) {
+    const ctx = cv.getContext("2d");
+    ctx.clearRect(0, 0, side, side);
+    ctx.drawImage(img, sx, 0, side, side, 0, 0, side, side);
+
+    // Subtle 13x13 grid lines
+    ctx.strokeStyle = "rgba(255,255,255,0.08)";
+    ctx.lineWidth = 0.75;
+    for (let g = 1; g < grid; g++) {
+      const p = g * cellPx;
+      ctx.beginPath();
+      ctx.moveTo(p, 0); ctx.lineTo(p, side);
+      ctx.moveTo(0, p); ctx.lineTo(side, p);
+      ctx.stroke();
+    }
+
+    // Highlight hovered & picked patches
+    for (const pk of state.pickedTokens) {
+      const t = state.meta.tokens[pk.id];
+      if (t.kind !== kind || !t.grid_rc) continue;
+      const [r, c] = t.grid_rc;
+      ctx.strokeStyle = pk.color;
+      ctx.lineWidth = 2.2;
+      ctx.strokeRect(c * cellPx + 1, r * cellPx + 1, cellPx - 2, cellPx - 2);
+      ctx.fillStyle = pk.color + "33";
+      ctx.fillRect(c * cellPx + 1, r * cellPx + 1, cellPx - 2, cellPx - 2);
+    }
+
+    if (state.hoverTokenId >= 0) {
+      const ht = state.meta.tokens[state.hoverTokenId];
+      if (ht && ht.kind === kind && ht.grid_rc) {
+        const [r, c] = ht.grid_rc;
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.6;
+        ctx.strokeRect(c * cellPx + 0.8, r * cellPx + 0.8, cellPx - 1.6, cellPx - 1.6);
+      }
+    }
+  }
+}
+
+function bindCameraPicking() {
+  const grid = state.meta.grid_size;
+  document.querySelectorAll(".cam-box").forEach(box => {
+    const kind = box.dataset.kind;
+    const cellToken = (ev) => {
+      const rect = box.getBoundingClientRect();
+      const c = Math.max(0, Math.min(grid - 1, Math.floor(((ev.clientX - rect.left) / rect.width) * grid)));
+      const r = Math.max(0, Math.min(grid - 1, Math.floor(((ev.clientY - rect.top) / rect.height) * grid)));
+      return state.meta.tokens.find(t => t.kind === kind && t.grid_rc && t.grid_rc[0] === r && t.grid_rc[1] === c);
+    };
+    box.addEventListener("mousemove", ev => {
+      const tok = cellToken(ev);
+      if (tok) {
+        state.hoverTokenId = tok.id;
+        showTip(ev, `${tok.label} · cyc cos ${tok.late_recurrence.toFixed(2)}`);
+        if (lastStripImg) renderStripToCanvases(lastStripImg);
+      }
+    });
+    box.addEventListener("mouseleave", () => {
+      state.hoverTokenId = -1;
+      hideTip();
+      if (lastStripImg) renderStripToCanvases(lastStripImg);
+    });
+    box.addEventListener("click", ev => {
+      const tok = cellToken(ev);
+      if (tok) toggleToken(tok.id);
+    });
+  });
+}
+
+function showTip(ev, text) {
+  elHoverTip.style.display = "block";
+  elHoverTip.textContent = text;
+  elHoverTip.style.left = `${Math.min(window.innerWidth - 220, ev.clientX + 12)}px`;
+  elHoverTip.style.top = `${Math.max(8, ev.clientY - 28)}px`;
+}
+function hideTip() {
+  elHoverTip.style.display = "none";
+}
+
+// ── Token & Clip Selection Management ──
+function nextFreeTokenColor() {
+  const used = new Set(state.pickedTokens.map(p => p.color));
+  for (const c of TOKEN_PALETTE) {
+    if (!used.has(c)) return c;
+  }
+  return TOKEN_PALETTE[state.pickedTokens.length % TOKEN_PALETTE.length];
+}
+
+function toggleToken(tokId) {
+  const idx = state.pickedTokens.findIndex(p => p.id === tokId);
+  if (idx >= 0) {
+    state.pickedTokens.splice(idx, 1);
+  } else {
+    state.pickedTokens.push({ id: tokId, color: nextFreeTokenColor(), muted: false });
+  }
+  syncTokenSelectionUI();
+  rebuildTrajectories();
+}
+
+function setTokenPreset(ids) {
+  state.pickedTokens = ids.map((id, i) => ({
+    id,
+    color: TOKEN_PALETTE[i % TOKEN_PALETTE.length],
+    muted: false,
+  }));
+  syncTokenSelectionUI();
+  rebuildTrajectories();
+}
+
+function syncTokenSelectionUI() {
+  document.getElementById("picked-count").textContent = String(state.pickedTokens.length);
+  const wrap = document.getElementById("picked-list");
+  wrap.innerHTML = "";
+  if (state.pickedTokens.length === 0) {
+    wrap.innerHTML = `<span style="color:var(--faint);font-size:11.5px;">Click any camera patch, state cell, action step, or text word below…</span>`;
+  } else {
+    for (const pk of state.pickedTokens) {
+      const tok = state.meta.tokens[pk.id];
+      const pill = document.createElement("div");
+      pill.className = "tok-pill" + (pk.muted ? " muted" : "");
+      pill.style.setProperty("--tc", pk.color);
+      pill.title = `${tok.label} · click to mute/unmute, × to remove`;
+      pill.innerHTML = `<i></i><span>${tok.short}</span><small>${tok.late_recurrence.toFixed(2)}</small><b>×</b>`;
+      pill.addEventListener("click", (ev) => {
+        if (ev.target.tagName === "B") {
+          toggleToken(pk.id);
+        } else {
+          pk.muted = !pk.muted;
+          syncTokenSelectionUI();
+          rebuildTrajectories();
+        }
+      });
+      wrap.appendChild(pill);
+    }
+  }
+
+  // Highlight active cells across sidebar pickers
+  const mapById = new Map(state.pickedTokens.map(p => [p.id, p.color]));
+  document.querySelectorAll("[data-tok-id]").forEach(el => {
+    const id = Number(el.dataset.tokId);
+    const col = mapById.get(id);
+    if (col) {
+      el.classList.add("on");
+      el.style.setProperty("--tc", col);
+    } else {
+      el.classList.remove("on");
+      el.style.removeProperty("--tc");
+    }
+  });
+  if (lastStripImg) renderStripToCanvases(lastStripImg);
+}
+
+function renderPhaseBar() {
+  const bar = document.getElementById("phase-bar");
+  bar.innerHTML = "";
+  const liveClip = state.meta.clips.find(c => c.id === state.focusedClipId) || state.meta.clips[0];
+  if (!liveClip) return;
+  for (const st of liveClip.steps) {
+    const seg = document.createElement("div");
+    seg.style.flex = "1";
+    seg.style.background = (PHASE_COLORS[st.phase] || PHASE_COLORS.other).getStyle();
+    bar.appendChild(seg);
+  }
+}
+
+function updateLegend() {
+  const items = [];
+  if (state.colorMode === "phase") {
+    items.push(
+      { label: "Approach", col: "#38bdf8" },
+      { label: "Grasp", col: "#fbbf24" },
+      { label: "Move", col: "#c084fc" },
+      { label: "Release", col: "#34d399" },
+    );
+  } else if (state.colorMode === "cyc12") {
+    items.push(
+      { label: "Cycle 1 (First Pass)", col: "#38bdf8" },
+      { label: "Cycle 2 (Second Pass)", col: "#fb7185" },
+    );
+  } else if (state.colorMode === "token") {
+    for (const pk of state.pickedTokens.filter(t => !t.muted)) {
+      items.push({ label: state.meta.tokens[pk.id].short, col: pk.color });
+    }
+  } else {
+    for (const c of state.meta.clips.filter(cl => state.activeClips.has(cl.id))) {
+      items.push({ label: c.short, col: c.color });
+    }
+  }
+  elLegendHud.innerHTML = items.map(it =>
+    `<span class="leg-item"><span class="leg-dot" style="background:${it.col};box-shadow:0 0 6px ${it.col}"></span>${it.label}</span>`
+  ).join("");
+}
+
+// ── Build Sidebar Controls ──
+function initSidebar() {
+  const { meta } = state;
+
+  // Checkpoint badge
+  const pill = document.getElementById("ckpt-pill");
+  pill.classList.toggle("dry", meta.mode === "dry_run_cpu");
+  document.getElementById("ckpt-name").textContent = meta.checkpoint_label;
+  pill.title = `${meta.checkpoint} · caption=${meta.caption_mode} · step=${meta.sampling_step}`;
+
+  // Presets
+  const presetGrid = document.getElementById("preset-grid");
+  for (const pr of meta.presets) {
+    const btn = document.createElement("button");
+    btn.className = "preset-btn";
+    btn.textContent = pr.name.split(" (")[0];
+    btn.title = pr.desc;
+    btn.addEventListener("click", () => setTokenPreset(pr.tokens));
+    presetGrid.appendChild(btn);
+  }
+
+  // Clips list
+  const clipList = document.getElementById("clip-list");
+  const syncClipsUI = () => {
+    clipList.querySelectorAll(".clip-card").forEach(card => {
+      const cid = card.dataset.cid;
+      card.classList.toggle("on", state.activeClips.has(cid));
+      card.classList.toggle("focused", state.focusedClipId === cid);
+    });
+    renderPhaseBar();
+  };
+
+  for (const clip of meta.clips) {
+    const card = document.createElement("div");
+    card.className = "clip-card";
+    card.dataset.cid = clip.id;
+    card.style.setProperty("--cc", clip.color);
+    card.title = `${clip.label} (${clip.duration_sec}s, ${clip.n_cycles} cycle${clip.n_cycles > 1 ? "s" : ""})\nLeft-click: toggle 3D path\nRight-click / Double-click: set as LIVE camera preview`;
+    card.innerHTML = `
+      <span class="clip-dot"></span>
+      <div class="clip-meta">
+        <div class="clip-title">${clip.short}</div>
+        <div class="clip-sub">${clip.n_cycles} cyc · ${clip.duration_sec}s</div>
+      </div>
+    `;
+    card.addEventListener("click", () => {
+      if (state.activeClips.has(clip.id)) {
+        if (state.activeClips.size > 1) state.activeClips.delete(clip.id);
+        if (state.focusedClipId === clip.id) {
+          state.focusedClipId = Array.from(state.activeClips)[0];
+        }
+      } else {
+        state.activeClips.add(clip.id);
+        state.focusedClipId = clip.id;
+      }
+      syncClipsUI();
+      rebuildTrajectories();
+    });
+    const focusClip = (ev) => {
+      ev.preventDefault();
+      state.activeClips.add(clip.id);
+      state.focusedClipId = clip.id;
+      syncClipsUI();
+      rebuildTrajectories();
+    };
+    card.addEventListener("contextmenu", focusClip);
+    card.addEventListener("dblclick", focusClip);
+    clipList.appendChild(card);
+  }
+  syncClipsUI();
+
+  // Proprio State 3x6 Matrix
+  const stateGrid = document.getElementById("state-grid");
+  const stateToks = meta.tokens.filter(t => t.kind === "state");
+  const ages = [...new Set(stateToks.map(t => t.age))];
+  stateGrid.innerHTML = `<div></div>` + ages.map(a => `<div class="state-hdr">${a}</div>`).join("");
+  for (const part of ["pos", "vel", "torque"]) {
+    const rowLbl = document.createElement("div");
+    rowLbl.className = "state-row-lbl";
+    rowLbl.textContent = part;
+    stateGrid.appendChild(rowLbl);
+    for (const age of ages) {
+      const tok = stateToks.find(t => t.state_part === part && t.age === age);
+      const cell = document.createElement("div");
+      cell.className = "tok-cell";
+      cell.dataset.tokId = tok.id;
+      cell.textContent = part[0].toUpperCase();
+      cell.addEventListener("mouseenter", ev => showTip(ev, `${tok.label} · cyc cos ${tok.late_recurrence.toFixed(2)}`));
+      cell.addEventListener("mouseleave", hideTip);
+      cell.addEventListener("click", () => toggleToken(tok.id));
+      stateGrid.appendChild(cell);
+    }
+  }
+
+  // Action 60-step Horizon Strip
+  const actStrip = document.getElementById("action-strip");
+  for (const tok of meta.tokens.filter(t => t.kind === "action")) {
+    const cell = document.createElement("div");
+    cell.className = "act-cell";
+    cell.dataset.tokId = tok.id;
+    cell.addEventListener("mouseenter", ev => showTip(ev, `${tok.label} · cyc cos ${tok.late_recurrence.toFixed(2)}`));
+    cell.addEventListener("mouseleave", hideTip);
+    cell.addEventListener("click", () => toggleToken(tok.id));
+    actStrip.appendChild(cell);
+  }
+
+  // Prompt Text Tokens
+  const renderTextChips = () => {
+    const textWrap = document.getElementById("text-chips");
+    textWrap.innerHTML = "";
+    const keyIndices = new Set([4, 7, 10, 14, 16, 17, 21, 27, 32]);
+    for (const tok of meta.tokens.filter(t => t.kind === "text")) {
+      if (!state.showAllText && !keyIndices.has(tok.text_idx)) continue;
+      const chip = document.createElement("div");
+      const isSpecial = (tok.text_idx === 16 || tok.text_idx === 17);
+      chip.className = "mini-tok" + (isSpecial ? " special" : "");
+      chip.dataset.tokId = tok.id;
+      const cleanPiece = tok.default_piece.trim() || tok.default_piece;
+      chip.textContent = `${tok.text_idx}:${cleanPiece}`;
+      chip.addEventListener("mouseenter", ev => showTip(ev, `${tok.label} · cyc cos ${tok.late_recurrence.toFixed(2)}`));
+      chip.addEventListener("mouseleave", hideTip);
+      chip.addEventListener("click", () => toggleToken(tok.id));
+      textWrap.appendChild(chip);
+    }
+    syncTokenSelectionUI();
+  };
+  renderTextChips();
+
+  document.getElementById("btn-toggle-all-txt").addEventListener("click", (ev) => {
+    state.showAllText = !state.showAllText;
+    ev.target.textContent = state.showAllText ? "Key tokens" : "Show all 36";
+    renderTextChips();
+  });
+
+  // History & Future Video Summary Chips
+  const vidWrap = document.getElementById("vid-chips");
+  for (const tok of meta.tokens.filter(t => t.kind === "history_vid" || t.kind === "future_vid")) {
+    const chip = document.createElement("div");
+    chip.className = "mini-tok";
+    chip.dataset.tokId = tok.id;
+    chip.textContent = tok.short;
+    chip.addEventListener("mouseenter", ev => showTip(ev, `${tok.label} · cyc cos ${tok.late_recurrence.toFixed(2)}`));
+    chip.addEventListener("mouseleave", hideTip);
+    chip.addEventListener("click", () => toggleToken(tok.id));
+    vidWrap.appendChild(chip);
+  }
+
+  bindCameraPicking();
+}
+
+// ── Global Controls & Keyboard Shortcuts ──
+function bindControls() {
+  const bindSeg = (id, key) => {
+    const wrap = document.getElementById(id);
+    wrap.querySelectorAll("button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        wrap.querySelectorAll("button").forEach(b => b.classList.remove("on"));
+        btn.classList.add("on");
+        state[key] = btn.dataset.val;
+        rebuildTrajectories();
+      });
+    });
+  };
+  bindSeg("seg-space", "spaceMode");
+  bindSeg("seg-color", "colorMode");
+
+  const bindSwitch = (id, key, after) => {
+    const el = document.getElementById(id);
+    el.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      state[key] = !state[key];
+      el.classList.toggle("on", state[key]);
+      after();
+    });
+  };
+  bindSwitch("sw-trail", "trailOnly", () => rebuildTrajectories());
+  bindSwitch("sw-markers", "showMarkers", () => rebuildTrajectories());
+  bindSwitch("sw-cloud", "showCloud", () => {
+    panels.forEach(p => { p.cloudPoints.visible = state.showCloud; });
+    updatePlayheadVisuals();
+  });
+
+  const btnPlay = document.getElementById("btn-play");
+  const togglePlay = () => {
+    state.playing = !state.playing;
+    btnPlay.textContent = state.playing ? "❚❚ Pause" : "▶ Play";
+    btnPlay.classList.toggle("active", state.playing);
+  };
+  btnPlay.textContent = "❚❚ Pause";
+  btnPlay.classList.add("active");
+  btnPlay.addEventListener("click", togglePlay);
+
+  const btnSpeed = document.getElementById("btn-speed");
+  btnSpeed.addEventListener("click", () => {
+    state.speedIdx = (state.speedIdx + 1) % state.speeds.length;
+    btnSpeed.textContent = `${state.speeds[state.speedIdx].toFixed(1)}×`;
+  });
+
+  elScrubber.addEventListener("input", () => {
+    state.playing = false;
+    btnPlay.textContent = "▶ Play";
+    btnPlay.classList.remove("active");
+    state.progress = Number(elScrubber.value) / 1000.0;
+    updatePlayheadVisuals();
+  });
+
+  const btnSync = document.getElementById("btn-sync");
+  btnSync.addEventListener("click", () => {
+    state.syncOrbit = !state.syncOrbit;
+    btnSync.classList.toggle("active", state.syncOrbit);
+  });
+
+  const btnSpin = document.getElementById("btn-spin");
+  btnSpin.addEventListener("click", () => {
+    state.turntable = !state.turntable;
+    btnSpin.classList.toggle("active", state.turntable);
+  });
+
+  document.getElementById("btn-reset").addEventListener("click", () => {
+    panels.forEach(p => {
+      p.camera.position.set(2.35, 1.55, 2.55);
+      p.controls.target.set(0, 0, 0);
+      p.controls.update();
+    });
+  });
+
+  document.getElementById("btn-clear-toks").addEventListener("click", () => setTokenPreset([]));
+  document.getElementById("btn-top-cyc").addEventListener("click", () => {
+    // Pick 1 best token from 4 distinct modalities for maximum visual insight
+    const kinds = ["img_wrist", "state", "action", "depth_wrist"];
+    const best = [];
+    for (const k of kinds) {
+      const cands = state.meta.tokens.filter(t => t.kind === k);
+      cands.sort((a, b) => b.late_recurrence - a.late_recurrence);
+      if (cands[0]) best.push(cands[0].id);
+    }
+    setTokenPreset(best);
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.target.tagName === "INPUT") return;
+    if (ev.code === "Space") { ev.preventDefault(); togglePlay(); }
+    else if (ev.key === "Escape" && state.expandedLayer >= 0) setExpandedLayer(-1);
+    else if (ev.key >= "1" && ev.key <= "6") {
+      const idx = Number(ev.key) - 1;
+      if (idx < panels.length) setExpandedLayer(state.expandedLayer === idx ? -1 : idx);
+    } else if (ev.key === "t" || ev.key === "T") btnSpin.click();
+    else if (ev.key === "r" || ev.key === "R") document.getElementById("btn-reset").click();
+    else if (ev.key === "ArrowRight") {
+      state.playing = false; btnPlay.textContent = "▶ Play"; btnPlay.classList.remove("active");
+      state.progress = (state.progress + 0.015) % 1.0;
+      updatePlayheadVisuals();
+    } else if (ev.key === "ArrowLeft") {
+      state.playing = false; btnPlay.textContent = "▶ Play"; btnPlay.classList.remove("active");
+      state.progress = (state.progress - 0.015 + 1.0) % 1.0;
+      updatePlayheadVisuals();
+    }
+  });
+}
+
+// ── Render Loop (Single Shared WebGL Canvas with Scissor Viewports) ──
+function animate(nowMs) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.08, (nowMs - state.lastTickMs) / 1000.0);
+  state.lastTickMs = nowMs;
+
+  if (state.meta && state.playing) {
+    const liveClip = state.meta.clips.find(c => c.id === state.focusedClipId) || state.meta.clips[0];
+    const dur = liveClip ? Math.max(4.0, liveClip.duration_sec) : 14.0;
+    state.progress = (state.progress + (dt * state.speeds[state.speedIdx]) / dur) % 1.0;
+    updatePlayheadVisuals();
+  }
+
+  if (state.turntable && panels.length > 0) {
+    const angle = dt * 0.38;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    syncingControls = true;
+    for (const p of panels) {
+      const x = p.camera.position.x - p.controls.target.x;
+      const z = p.camera.position.z - p.controls.target.z;
+      p.camera.position.x = p.controls.target.x + x * cos - z * sin;
+      p.camera.position.z = p.controls.target.z + x * sin + z * cos;
+      p.camera.lookAt(p.controls.target);
+    }
+    syncingControls = false;
+  }
+
+  // Resize WebGL canvas if stage changed
+  const stageRect = elStageWrap.getBoundingClientRect();
+  const w = Math.floor(stageRect.width);
+  const h = Math.floor(stageRect.height);
+  if (elCanvas.width !== Math.floor(w * renderer.getPixelRatio()) || elCanvas.height !== Math.floor(h * renderer.getPixelRatio())) {
+    renderer.setSize(w, h, false);
+  }
+
+  renderer.setScissorTest(false);
+  renderer.setClearColor(0x07090e, 0);
+  renderer.clear();
+  renderer.setScissorTest(true);
+
+  for (const p of panels) {
+    if (p.cellEl.classList.contains("hidden")) continue;
+    p.controls.update();
+    const r = p.cellEl.getBoundingClientRect();
+    const vx = r.left - stageRect.left;
+    const vy = stageRect.bottom - r.bottom;
+    const vw = r.width;
+    const vh = r.height;
+    if (vw <= 2 || vh <= 2) continue;
+
+    p.camera.aspect = vw / vh;
+    p.camera.updateProjectionMatrix();
+    renderer.setViewport(vx, vy, vw, vh);
+    renderer.setScissor(vx, vy, vw, vh);
+    renderer.render(p.scene, p.camera);
+  }
+}
+
+// ── Boot & Fetch Binary Bundle ──
+async function boot() {
+  try {
+    const metaResp = await fetch("meta.json");
+    if (!metaResp.ok) throw new Error(`HTTP ${metaResp.status} loading meta.json`);
+    const meta = await metaResp.json();
+    state.meta = meta;
+
+    elLoadingMsg.textContent = `Unpacking ${meta.dims.L} layers × ${meta.dims.N} tokens × ${meta.dims.T} steps…`;
+    const binResp = await fetch(meta.binary_layout.file);
+    if (!binResp.ok) throw new Error(`HTTP ${binResp.status} loading ${meta.binary_layout.file}`);
+    const arrayBuf = await binResp.arrayBuffer();
+    const u16 = new Uint16Array(arrayBuf);
+
+    const { L, T, N } = meta.dims;
+    const block3 = L * T * N * 3;
+    const blockLN = L * N;
+    let cursor = 0;
+    state.coords.orbit = decodeF16Slice(u16, cursor, block3); cursor += block3;
+    state.coords.stream = decodeF16Slice(u16, cursor, block3); cursor += block3;
+    state.coords.cloud = decodeF16Slice(u16, cursor, block3); cursor += block3;
+    state.varShare = decodeF16Slice(u16, cursor, blockLN); cursor += blockLN;
+    state.recurrence = decodeF16Slice(u16, cursor, blockLN); cursor += blockLN;
+
+    // Default active clips (3-4 clips) + default preset tokens (3 tokens)
+    for (const cid of meta.default_active_clips) state.activeClips.add(cid);
+    state.focusedClipId = meta.default_active_clips[0] || meta.clips[0].id;
+
+    initPanels();
+    initSidebar();
+    bindControls();
+
+    // Start with Preset #0 (Multimodal Trio: Wrist gripper patch + Torque @ 0s + Action[0])
+    setTokenPreset(meta.presets[0].tokens);
+    elLoading.style.display = "none";
+    requestAnimationFrame(animate);
+  } catch (err) {
+    console.error(err);
+    elLoadingMsg.innerHTML = `<span style="color:#ff6b81">Failed to load bundle: ${err.message}</span><br><small>Serve via: uv run python lerobot/adhocs/token_orbits/serve.py</small>`;
+  }
+}
+
+boot();
+</script>
+</body>
+</html>

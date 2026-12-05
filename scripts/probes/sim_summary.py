@@ -7,7 +7,7 @@ Writes summary.json, summary.md, rl_card.png (when RL step rewards were recorded
 - Staged ladder metrics from ``subtask_events.json`` (``reward`` = cumulative stage value, ``reward_dense`` = stage + within-stage
   progress, ``success``, ``steps_done``), kept intact for backward compatibility across checkpoints.
 - Full RL Reward Card from ``StepReward`` (``robots/rebot_b601_sim/rewards.py``): dense per-step staged return
-  ``ret = time + reach + contact + lift + move + place`` (with torque, table, and drop costs removed), plus position & stage
+  ``ret = reach + contact + lift + move + place`` (with time, torque, table, and drop excluded), plus position & stage
   readouts (``min_d_tip_cm``, ``mean_d_tip_cm``, ``contact_s``, ``lifted_s``, ``max_lift_cm``), rolled up per layout, per tier,
   and across tiers.
 - Pass ``--rescore`` to recompute ``rl_rewards_ep*.json``, ``subtask_events.json["rl"]``, and ``videos/ep*_reward.mp4`` in place
@@ -18,6 +18,7 @@ import json
 import math
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import matplotlib
@@ -148,7 +149,6 @@ def _plot_rl_card(
         return []
 
     neg_palette = [
-        ("time", "#8795a1", "time (-1/s)"),
         ("reach", "#e67e22", "reach (-d)"),
     ]
     pos_palette = [
@@ -235,7 +235,7 @@ def _plot_rl_card(
     # Shared x-limits across the Left Tier Summary column so cross-tier bar lengths remain directly comparable
     tier_dicts = [tiers_rl[b["tier"]] for b in tier_blocks if b["tier"] in tiers_rl]
     if tier_dicts:
-        t_min_neg = min(min(d.get("time", 0.0) + d.get("reach", 0.0), d["ret"], 0.0) for d in tier_dicts)
+        t_min_neg = min(min(d.get("reach", 0.0), d["ret"], 0.0) for d in tier_dicts)
         t_max_pos = max(max(sum(d.get(k, 0.0) for k, _, _ in pos_palette), d["ret"], 0.0) for d in tier_dicts)
         t_span = max(10.0, t_max_pos - t_min_neg)
         tier_xlim = (
@@ -288,7 +288,6 @@ def _plot_rl_card(
         td = tiers_rl.get(tier) or _mean_rl([it[1]["rl"] for it in items]) or {}
         t_ret = float(td.get("ret", 0.0))
         t_rate = float(td.get("rate_per_s", 0.0))
-        t_time = float(td.get("time", 0.0))
         t_reach = float(td.get("reach", 0.0))
         t_bonus = float(td.get("bonus", sum(td.get(k, 0.0) for k, _, _ in pos_palette)))
         t_min_tip = float(td.get("min_d_tip_cm", 0.0))
@@ -356,7 +355,7 @@ def _plot_rl_card(
         ax_tier.text(
             0.04,
             0.22,
-            f"time {t_time:+.2f} · reach {t_reach:+.2f} · bonus {t_bonus:+.2f}",
+            f"reach {t_reach:+.2f} · bonus {t_bonus:+.2f}",
             transform=ax_tier.transAxes,
             ha="left",
             va="bottom",
@@ -398,23 +397,6 @@ def _plot_rl_card(
             vals = np.array([float(it[1]["rl"].get(key, 0.0)) for it in items])
             ax_scene.barh(ys, vals, left=pos, height=0.64, color=col, alpha=0.94, zorder=2)
             pos += vals
-
-        # Draw per-budget nominal episode clock guide (-budget_s) so reach (-d) beyond time budget is unmistakable
-        idx_start = 0
-        for idx in range(1, n_it + 1):
-            if idx == n_it or items[idx][2] != items[idx_start][2]:
-                b_s = items[idx_start][2]
-                if b_s > 0:
-                    ax_scene.plot(
-                        [-b_s, -b_s],
-                        [ys[idx_start] - 0.40, ys[idx - 1] + 0.40],
-                        color="#475569",
-                        lw=0.9,
-                        ls=":",
-                        alpha=0.65,
-                        zorder=4,
-                    )
-                idx_start = idx
 
         ax_scene.axvline(0.0, color="#334155", lw=1.0, zorder=4)
         ax_scene.scatter(
@@ -503,7 +485,7 @@ def _plot_rl_card(
             )
         if r_idx == n_tiers - 1:
             ax_scene.set_xlabel(
-                "time + reach(-)  |  stage bonuses(+)  |  ● + left label = net return",
+                "reach (-d)  |  stage bonuses (+)  |  ● + left label = net return",
                 fontsize=8.5,
                 color="#334155",
             )
@@ -574,7 +556,7 @@ def _plot_rl_card(
     if mean_d:
         headline = (
             f"Sim RL Reward Card   —   Mean return {mean_d['ret']:+.2f} ({mean_d.get('rate_per_s', 0.0):+.2f}/s)   ·   "
-            f"time {mean_d.get('time', 0.0):+.2f}   ·   reach {mean_d.get('reach', 0.0):+.2f}   ·   "
+            f"reach {mean_d.get('reach', 0.0):+.2f}   ·   "
             f"stage bonus {mean_d.get('bonus', 0.0):+.2f}   ·   "
             f"tip min {mean_d.get('min_d_tip_cm', 0.0):.1f} / mean {mean_d.get('mean_d_tip_cm', 0.0):.1f} cm"
         )
@@ -591,7 +573,6 @@ def _plot_rl_card(
         *[mpatches.Patch(color=col, label=lbl) for _, col, lbl in neg_palette],
         *[mpatches.Patch(color=col, label=lbl) for _, col, lbl in pos_palette],
         Line2D([0], [0], marker="o", color="none", markerfacecolor="#0f172a", markeredgecolor="#ffffff", markersize=6.5, label="net RL return"),
-        Line2D([0], [0], color="#475569", lw=1.0, ls=":", label="episode time budget"),
         mpatches.Patch(color="#dce3ea", label="mean tip cm"),
         mpatches.Patch(color="#22c55e", label="min tip ≤2 cm"),
         mpatches.Patch(color="#f59e0b", label="min tip ≤6 cm"),
@@ -629,11 +610,12 @@ def _plot_rl_card(
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rescore", action="store_true", help="Recompute rl_rewards_ep*.json, subtask_events.json['rl'], and ep*_reward.mp4 in place.")
+ap.add_argument("--video-jobs", type=int, default=4, help="Parallel threads when encoding ep*_reward.mp4 HUD videos.")
 ap.add_argument("sim_dir", type=Path)
 args = ap.parse_args()
 
 layouts = sorted(p for p in args.sim_dir.iterdir() if p.is_dir() and layout_name(p.name) in TASKS)
-rows, per_layout = [], {}
+rows, per_layout, video_jobs = [], {}, []
 for layout in layouts:
     base = layout_name(layout.name)
     task = TASKS[base]
@@ -665,7 +647,11 @@ for layout in layouts:
         if rl_rows_path.is_file():
             try:
                 rl_rows = json.loads(rl_rows_path.read_text())
-                needs_upgrade = bool(rl_rows) and ("reach" not in rl_rows[0] or "place" not in rl_rows[0])
+                needs_upgrade = bool(rl_rows) and (
+                    "reach" not in rl_rows[0]
+                    or "place" not in rl_rows[0]
+                    or any(float(r.get("time", 0.0)) != 0.0 for r in rl_rows)
+                )
                 if args.rescore or needs_upgrade:
                     rl_rows = rescore_rows(rl_rows)
                     rl = summarize_rows(rl_rows)
@@ -688,7 +674,7 @@ for layout in layouts:
                     if rl
                     else f"{layout.name} ep{ep_idx}"
                 )
-                write_reward_video(rl_rows, top_mp4, wrist_mp4, reward_mp4, 30, title=title)
+                video_jobs.append((rl_rows, top_mp4, wrist_mp4, reward_mp4, 30, title))
         furthest = max([e["cursor"] for e in ep["events"]], default=0)
         rows.append(
             dict(
@@ -810,12 +796,12 @@ if has_rl:
     lines += [
         "## RL Reward Card (by tier)",
         "",
-        "| tier | RL return | rate/s | time | reach (-d) | bonus | contact | lift | move | place | min tip cm | mean tip cm | max lift cm | contact s | lifted s | drops/ep | off desk |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| tier | RL return | rate/s | reach (-d) | bonus | contact | lift | move | place | min tip cm | mean tip cm | max lift cm | contact s | lifted s | drops/ep | off desk |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for tier_label, d in [*((t, rl_tiers[t]) for t in tiers if t in rl_tiers), ("mean", rl_mean)]:
         lines.append(
-            f"| {tier_label} | {d['ret']:+.3f} | {d['rate_per_s']:+.3f} | {d['time']:+.3f} | {d['reach']:+.3f} | "
+            f"| {tier_label} | {d['ret']:+.3f} | {d['rate_per_s']:+.3f} | {d['reach']:+.3f} | "
             f"{d['bonus']:+.3f} | {d['contact']:+.3f} | {d['lift']:+.3f} | {d['move']:+.3f} | {d['place']:+.3f} | "
             f"{d['min_d_tip_cm']:.1f} | {d['mean_d_tip_cm']:.1f} | {d['max_lift_cm']:+.1f} | "
             f"{d['contact_s']:.1f} | {d['lifted_s']:.1f} | {d['drops']:.2f} | {d['off_desk']:.2f} |"
@@ -842,8 +828,8 @@ for name, v in per_layout.items():
         + rl_cols
     )
 
-rl_ep_hdr = " RL ret | time | reach | contact | lift | move | place | min tip cm | mean tip cm |" if has_rl else ""
-rl_ep_sep = "---|---|---|---|---|---|---|---|---|" if has_rl else ""
+rl_ep_hdr = " RL ret | reach | contact | lift | move | place | min tip cm | mean tip cm |" if has_rl else ""
+rl_ep_sep = "---|---|---|---|---|---|---|---|" if has_rl else ""
 lines += [
     "",
     "| layout | episode | reward | stage | success | steps done | furthest step | last event |"
@@ -854,10 +840,10 @@ lines += [
 for r in rows:
     d = r.get("rl")
     rl_ep_cols = (
-        f" {d['ret']:+.3f} | {d['time']:+.3f} | {d['reach']:+.3f} | {d['contact']:+.3f} | "
+        f" {d['ret']:+.3f} | {d['reach']:+.3f} | {d['contact']:+.3f} | "
         f"{d['lift']:+.3f} | {d['move']:+.3f} | {d['place']:+.3f} | {d['min_d_tip_cm']:.1f} | {d['mean_d_tip_cm']:.1f} |"
         if has_rl and d
-        else (" None | None | None | None | None | None | None | None | None |" if has_rl else "")
+        else (" None | None | None | None | None | None | None | None |" if has_rl else "")
     )
     lines.append(
         f"| {r['layout']} | {r['episode']} | {r['reward']} | {r['stage']} | {r['success']} | {r['steps_done']} | "
@@ -868,14 +854,30 @@ for r in rows:
 (args.sim_dir / "summary.md").write_text("\n".join(lines) + "\n")
 print("\n".join(lines))
 
+def _safe_write_reward_video(job: tuple) -> None:
+    r_rows, t_mp4, w_mp4, rw_mp4, fps_v, ttl = job
+    try:
+        write_reward_video(r_rows, t_mp4, w_mp4, rw_mp4, fps_v, title=ttl)
+    except Exception as exc:
+        print(f"[sim_summary] skipped corrupt/incomplete video {rw_mp4}: {exc}", file=sys.stderr)
+
+
+if video_jobs:
+    if len(video_jobs) == 1 or args.video_jobs <= 1:
+        for j in video_jobs:
+            _safe_write_reward_video(j)
+    else:
+        with ThreadPoolExecutor(max_workers=args.video_jobs) as pool:
+            list(pool.map(_safe_write_reward_video, video_jobs))
+
 panels = []
 if has_rl and (args.sim_dir / "rl_card.png").is_file():
     panels.append(
         Panel(
             file="rl_card.png",
-            caption="RL Reward Card: tier & grouped scene breakdown (time + reach(-d) vs stage bonuses, inline returns, position tracking & lift)",
+            caption="RL Reward Card: tier & grouped scene breakdown (reach(-d) vs stage bonuses, inline returns, position tracking & lift)",
             how="Grouped one row-band per tier and within each tier by episode time budget & object family. "
-            "Left: tier summary cards on a shared scale. Middle: per-layout decomposition on each tier's scale with dotted episode-clock guides, "
+            "Left: tier summary cards on a shared scale. Middle: per-layout decomposition on each tier's scale (time excluded), "
             "net return labels on the left, and stage bonus totals on the right. Right: tier-scaled min & mean fingertip-to-object distance (cm) and proper lift.",
             primary=True,
         )
@@ -892,7 +894,7 @@ for layout in layouts:
     ):
         episode, view = re.match(r"ep(\d+)_(.+)\.mp4", video.name).groups()
         how = (
-            "Top | wrist with live staged RL reward terms (time, reach, contact, lift, move, place), fingertip distance / fingers / lift / goal distance, "
+            "Top | wrist with live staged RL reward terms (reach, contact, lift, move, place), fingertip distance / fingers / lift / goal distance, "
             "event timeline strip (cyan = near <=5cm, yellow = contact, green = proper lift, gold = placed), and scrolling return (white) / reach (cyan) / stage bonus (green) curves."
             if view == "reward"
             else "The sim's rendered view at the env fps, one file per episode; depth is TURBO over the valid pixels' 2-98 percentile, invalid black."
@@ -918,16 +920,25 @@ if has_rl:
             fmt=3,
             primary=True,
             trend=True,
-            note="Episode sum of time + reach + contact + lift + move + place (StepReward, rewards.py), averaged over base layouts per tier then across tiers.",
+            note="Episode sum of reach + contact + lift + move + place (StepReward, rewards.py; time excluded), averaged over base layouts per tier then across tiers.",
         ),
         Metric(
-            "rl.mean.progress",
-            "RL reach + stage bonus, mean of tiers",
+            "rl.mean.bonus",
+            "RL stage bonuses, mean of tiers",
             good="high",
             fmt=3,
             primary=True,
             trend=True,
-            note="Episode sum of reach (-d) + contact + lift + move + place (all spatial/manipulation terms excluding -1/s time).",
+            note="Episode sum of contact + lift + move + place (>= 0).",
+        ),
+        Metric(
+            "rl.mean.reach",
+            "RL reach (-d), mean of tiers",
+            good="high",
+            fmt=3,
+            primary=True,
+            trend=True,
+            note="Episode sum of - (d_tip / 0.40 m) / s while approaching (<= 0; closer to 0 means closer to the object).",
         ),
         Metric(
             "rl.mean.peak_potential",
@@ -937,15 +948,6 @@ if has_rl:
             primary=True,
             trend=True,
             note="Highest instantaneous stage score reached during the episode (0..0.10 reach, 0.25 contact, 0.60 proper lift, 1.00 at goal, 2.00 placed).",
-        ),
-        Metric(
-            "rl.mean.cost",
-            "RL time + reach (-d), mean of tiers",
-            good="high",
-            fmt=3,
-            primary=True,
-            trend=True,
-            note="Sum of signed time (-1/s) + reach (-d_tip / 0.40 m / s) <= 0; closer to 0 means faster and closer to the object.",
         ),
         Metric(
             "rl.mean.min_d_tip_cm",
@@ -971,15 +973,15 @@ if has_rl:
     metrics += [
         Metric("rl.mean.return_per_obj", "RL return per object, mean of tiers", good="high", fmt=3),
         Metric("rl.mean.rate_per_s", "RL reward rate (/s), mean of tiers", good="high", fmt=3),
-        Metric("rl.mean.time", "RL time term (-1/s), mean of tiers", good="high", fmt=3),
-        Metric("rl.mean.reach", "RL reach term (-d), mean of tiers", good="high", fmt=3, note="- (d_tip / 0.40 m) / s while approaching."),
-        Metric("rl.mean.bonus", "RL stage bonuses, mean of tiers", good="high", fmt=3, note="contact + lift + move + place (>= 0)."),
         Metric("rl.mean.contact", "RL contact bonus, mean of tiers", good="high", fmt=3, note="+0.15/s with both fingers touching."),
         Metric("rl.mean.lift", "RL proper-lift bonus, mean of tiers", good="high", fmt=3, note="+0.35/s when held by fingers and completely off the table."),
         Metric("rl.mean.move", "RL move-to-goal bonus, mean of tiers", good="high", fmt=3, note="+0.40/s * (1 - d_goal / d_goal0) while properly lifted."),
         Metric("rl.mean.place", "RL placement bonus, mean of tiers", good="high", fmt=3, note="+2.0 once settled inside target place."),
+        Metric("rl.mean.progress", "RL reach + stage bonus, mean of tiers", good="high", fmt=3),
         Metric("rl.mean.progress_per_obj", "RL progress per object, mean of tiers", good="high", fmt=3),
-        Metric("rl.mean.cost_per_s", "RL time+reach rate (/s), mean of tiers", good="high", fmt=3),
+        Metric("rl.mean.cost", "RL reach cost (-d), mean of tiers", good="high", fmt=3),
+        Metric("rl.mean.cost_per_s", "RL reach rate (/s), mean of tiers", good="high", fmt=3),
+        Metric("rl.mean.time", "RL time term (0, excluded), mean of tiers", fmt=3),
         Metric("rl.mean.mean_d_tip_cm", "Mean fingertip-to-object distance (cm)", good="low", fmt=1),
         Metric("rl.mean.end_d_tip_cm", "Final fingertip-to-object distance (cm)", good="low", fmt=1),
         Metric("rl.mean.contact_s", "Finger contact duration (s)", good="high", fmt=2),
@@ -1000,7 +1002,7 @@ if has_rl:
         metrics += [
             Metric(f"rl.tiers.{tier}.ret", f"RL return, {tier} tier", good="high", fmt=3, trend=True),
             Metric(f"rl.tiers.{tier}.rate_per_s", f"RL rate (/s), {tier} tier", good="high", fmt=3),
-            Metric(f"rl.tiers.{tier}.time", f"RL time term, {tier} tier", good="high", fmt=3),
+            Metric(f"rl.tiers.{tier}.time", f"RL time term (0, excluded), {tier} tier", fmt=3),
             Metric(f"rl.tiers.{tier}.reach", f"RL reach (-d), {tier} tier", good="high", fmt=3),
             Metric(f"rl.tiers.{tier}.bonus", f"RL stage bonus, {tier} tier", good="high", fmt=3),
             Metric(f"rl.tiers.{tier}.contact", f"RL contact bonus, {tier} tier", good="high", fmt=3),
@@ -1050,11 +1052,10 @@ if has_rl:
     metric_groups = [
         {
             "title": "RL Reward Terms (mean of tiers)",
-            "note": "reward = time (-1/s) + reach (-d/0.40/s) + contact (+0.15/s) + lift (+0.35/s) + move (+0.40/s) + place (+2.0); no torque/table/drop costs",
+            "note": "reward = reach (-d/0.40/s) + contact (+0.15/s) + lift (+0.35/s) + move (+0.40/s) + place (+2.0); time, torque, table, and drop excluded",
             "keys": [
                 "rl.mean.ret",
                 "rl.mean.rate_per_s",
-                "rl.mean.time",
                 "rl.mean.reach",
                 "rl.mean.bonus",
                 "rl.mean.contact",
@@ -1089,7 +1090,6 @@ if has_rl:
                 "keys": [
                     f"rl.tiers.{tier}.ret",
                     f"rl.tiers.{tier}.rate_per_s",
-                    f"rl.tiers.{tier}.time",
                     f"rl.tiers.{tier}.reach",
                     f"rl.tiers.{tier}.bonus",
                     f"rl.tiers.{tier}.contact",

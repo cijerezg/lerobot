@@ -1,6 +1,6 @@
 # Subtasks
 
-Generated 2026-12-04 20:54 by `data_count.py` from `config_rl.yaml`, sampled ReBot episodes. Object and the per-object grasp cycles: DATA.md. Segments split into internal / external ReBot; return to home not listed.
+Generated 2026-12-04 21:38 by `data_count.py` from `config_rl.yaml`, sampled ReBot episodes. Object and the per-object grasp cycles: DATA.md. Segments split into internal / external ReBot; return to home not listed.
 
 ## By object
 
