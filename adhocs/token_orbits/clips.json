@@ -2,9 +2,7 @@
   "description": "Curated 1-cycle and 2-cycle pick-and-place clips (approach -> grasp -> move -> release) across held-out validation, autonomous rollouts, and multi-object teleop.",
   "default_active_clips": [
     "die_2cyc",
-    "plug_red_2cyc",
-    "nut_2cyc",
-    "inf_nut_1cyc"
+    "nut_2cyc"
   ],
   "clips": [
     {

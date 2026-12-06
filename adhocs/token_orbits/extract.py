@@ -201,7 +201,7 @@ def _build_token_catalog(cfg_policy, fps: float, sample_tok_labels: list[str]) -
             )
 
     # 4. State tokens: 6 ages x (pos, vel, torque) = 18
-    ages = [f"{off / fps:+g}s".replace("+0s", "0s") for off in cfg_policy.obs_offsets_frames]
+    ages = [f"{round(off / fps, 2):+g}s".replace("+0s", "0s").replace("-0s", "0s") for off in cfg_policy.obs_offsets_frames]
     for s_idx, age in enumerate(ages):
         for sub_idx, sub_kind in enumerate(("pos", "vel", "torque")):
             add(
@@ -546,9 +546,9 @@ def _synthetic_dit_step_tokens(
     act_rel = (act_np - cur_q[None, :]) / 45.0
     act_rel[:, -1] = act_np[:, -1] / 100.0
 
-    # 5. Real historical camera snapshot means: [5, 12]
-    hist_top = obs["history.observation.images.top"][0].float()  # [2, 3, H, W] at [-4s, -1s]
-    hist_wri = obs["history.observation.images.wrist"][0].float()  # [3, 3, H, W] at [-4s, -1s, -0.4s]
+    # 5. Real historical camera snapshot means: [5, 12] (top [-4s, -1s], wrist [-4s, -1s, -0.4s])
+    hist_top = obs["history.observation.images.top"][0, :2].float()
+    hist_wri = obs["history.observation.images.wrist"][0, :3].float()
     hist_feats = []
     for k in range(hist_top.shape[0]):
         hist_feats.append(F.adaptive_avg_pool2d(hist_top[k], (2, 2)).reshape(12).cpu().numpy())
@@ -1032,6 +1032,7 @@ def main() -> None:
     # Stack [L, T_total, N, D]
     H = torch.stack(all_step_tensors, dim=1)  # [L, T_total, N, D]
     L, T_total, N, D = H.shape
+    assert N == len(tokens), f"Token count mismatch: H has N={N}, catalog has {len(tokens)}"
     logging.info(f"[token_orbits] Computing Procrustes-aligned 3D projections on H={tuple(H.shape)}...")
     orbit_f16, stream_f16, cloud_f16, var_share_f16, cloud_shares = _compute_all_projections(H, tokens)
     recurrence_f16 = _compute_cycle_recurrence(H, clip_records)
@@ -1095,10 +1096,13 @@ def main() -> None:
     meta_path = out_dir / "meta.json"
     meta_path.write_text(json.dumps(meta, indent=2))
 
-    # Also copy viewer HTML into bundle dir if it already exists so `python -m http.server` works right in out_dir
+    # Also copy viewer HTML + local Three.js vendor modules into bundle dir
     viewer_src = Path(__file__).parent / "orbits.html"
     if viewer_src.exists():
         shutil.copyfile(viewer_src, out_dir / "index.html")
+    vendor_src = Path(__file__).parent / "vendor"
+    if vendor_src.is_dir():
+        shutil.copytree(vendor_src, out_dir / "vendor", dirs_exist_ok=True)
 
     size_mb = bin_path.stat().st_size / (1024 * 1024)
     logging.info(

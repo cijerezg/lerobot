@@ -166,15 +166,26 @@ function renderRails(lay){
 }
 
 /* ---------- runs ---------- */
+function seKeyFor(key){
+ if(!key)return null;
+ if(key.startsWith('rl.mean.'))return 'rl.se.mean.'+key.slice(8);
+ if(key.startsWith('rl.tiers.'))return 'rl.se.tiers.'+key.slice(9);
+ if(key.startsWith('rl.layouts.'))return 'rl.se.layouts.'+key.slice(11);
+ return null;
+}
 function sparkline(i,metric){
  const probe=L.data.runs[i].probes.find(p=>p.id===L.probeId),m=probe?.metrics.find(x=>x.key===metric?.key);
- const steps=L.data.runs[i].steps.map(s=>s.step),pts=steps.map(s=>[s,m?.values?.[String(s)]]).filter(([,v])=>finite(v));
+ const mse=probe?.metrics.find(x=>x.key===seKeyFor(metric?.key));
+ const steps=L.data.runs[i].steps.map(s=>s.step),pts=steps.map(s=>[s,m?.values?.[String(s)],mse?.values?.[String(s)]]).filter(([,v])=>finite(v));
  if(pts.length<2)return '<svg class="run-trace" viewBox="0 0 90 36"><path class="trace-floor" d="M2 30H88"/></svg>';
- const xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]),x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
+ const xs=pts.map(p=>p[0]),lows=pts.map(([,v,se])=>finite(se)?v-se:v),highs=pts.map(([,v,se])=>finite(se)?v+se:v);
+ const x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...lows),y1=Math.max(...highs);
  const X=s=>4+(s-x0)/(x1-x0||1)*82,Y=v=>30-(v-y0)/(y1-y0||1)*24;
+ const hasBand=pts.some(([,,se])=>finite(se)&&se>0);
+ const band=hasBand?`<polygon class="trace-band" points="${pts.map(([s,,se],k)=>`${X(pts[k][0]).toFixed(1)},${Y(highs[k]).toFixed(1)}`).concat([...pts].reverse().map((_,rk)=>{const k=pts.length-1-rk;return `${X(pts[k][0]).toFixed(1)},${Y(lows[k]).toFixed(1)}`;})).join(' ')}"/>`:'';
  const d=pts.map(([s,v],k)=>`${k?'L':'M'}${X(s).toFixed(1)} ${Y(v).toFixed(1)}`).join(' ');
  const sel=pts.find(([s])=>String(s)===L.step(i));
- return `<svg class="run-trace" viewBox="0 0 90 36" aria-label="${h(metric?.label||'')} through training"><path class="trace-floor" d="M2 33H88"/><path d="${d}"/>${sel?`<circle cx="${X(sel[0]).toFixed(1)}" cy="${Y(sel[1]).toFixed(1)}" r="2.6"/>`:''}</svg>`;
+ return `<svg class="run-trace" viewBox="0 0 90 36" aria-label="${h(metric?.label||'')} through training">${band}<path class="trace-floor" d="M2 33H88"/><path d="${d}"/>${sel?`<circle cx="${X(sel[0]).toFixed(1)}" cy="${Y(sel[1]).toFixed(1)}" r="2.6"/>`:''}</svg>`;
 }
 function renderRuns(){
  const host=document.getElementById('runs'),all=L.metrics(),cands=all.filter(m=>m.primary||m.trend),pool=cands.length?cands:all;
@@ -489,6 +500,81 @@ function renderPairs(){
  host.querySelectorAll('[data-frame]').forEach(el=>el.onclick=()=>{setHashParam('pair_frame',el.dataset.frame);renderPairs();});
 }
 
+/* ---------- scene-by-scene sim statistical comparison ---------- */
+const SIM_METRICS=[
+ {key:'ret',label:'RL return',good:'high',fmt:2},
+ {key:'bonus',label:'stage bonus',good:'high',fmt:2},
+ {key:'reach',label:'reach (−d)',good:'high',fmt:2},
+ {key:'min_d_tip_cm',label:'min tip cm',good:'low',fmt:1},
+ {key:'reward',label:'staged reward',good:'high',fmt:2}
+];
+const SIM_SORTS=[
+ {key:'tier',label:'by tier'},
+ {key:'p_perm',label:'by perm p'},
+ {key:'p_mod',label:'by mod-t p'},
+ {key:'delta',label:'by |Δ|'}
+];
+const simStatsCache=new Map();
+function fetchSimStats(probe,base,stepBase,other,stepOther,metric){
+ const url=`/api/sim-stats?probe=${encodeURIComponent(probe)}&base=${base}&step_base=${stepBase}&other=${other}&step_other=${stepOther}&metric=${encodeURIComponent(metric)}`;
+ const hit=simStatsCache.get(url);if(hit)return hit;
+ const pending={loading:true};simStatsCache.set(url,pending);
+ fetch(url,{cache:'no-store'}).then(async r=>{const j=await r.json().catch(()=>({}));return r.ok?j:Promise.reject(Error(j.error||('HTTP '+r.status)));}).then(j=>simStatsCache.set(url,{report:j})).catch(e=>simStatsCache.set(url,{error:e.message})).finally(()=>{if(/^sim(_nail)?$/i.test(L.probeId||''))renderSimStats();});
+ return pending;
+}
+const fmtP=p=>!finite(p)?'—':p<1e-4?'<1e-4':p.toFixed(4);
+const stars=p=>!finite(p)?'':p<.001?'***':p<.01?'**':p<.05?'*':'';
+const fmtSigned=(x,d=2)=>!finite(x)?'—':(x>=0?'+':'')+x.toFixed(d);
+function jumpToSimScene(scene){
+ const panels=L.panels();
+ const hit=panels.find(p=>p.key.startsWith(scene+'_p1/')||p.key.startsWith(scene+'/'));
+ if(hit){L.setPanel(hit.key);document.getElementById('stage')?.scrollIntoView({behavior:'smooth',block:'nearest'});}
+}
+function renderSimStats(){
+ const host=document.getElementById('sim-stats'),runs=L.data.runs;
+ if(!host)return;
+ if(!/^sim(_nail)?$/i.test(L.probeId||'')||runs.length<2){host.hidden=true;host.innerHTML='';return;}
+ host.hidden=false;
+ const mSpec=SIM_METRICS.find(m=>m.key===hashParam('sim_metric'))||SIM_METRICS[0];
+ const sSpec=SIM_SORTS.find(s=>s.key===hashParam('sim_sort'))||SIM_SORTS[0];
+ const base=L.baseline,baseStep=Number(L.step(base)),baseLabel=runs[base].run.label;
+ const tools=`<div class="pair-tools"><div class="segmented">${SIM_METRICS.map(m=>`<button data-sim-metric="${m.key}" class="${m.key===mSpec.key?'active':''}">${h(m.label)}</button>`).join('')}</div><div class="segmented">${SIM_SORTS.map(s=>`<button data-sim-sort="${s.key}" class="${s.key===sSpec.key?'active':''}">${h(s.label)}</button>`).join('')}</div></div>`;
+ const sections=runs.map((r,j)=>{
+  if(j===base)return '';
+  const stepJ=Number(L.step(j)),entry=fetchSimStats(L.probeId,base,baseStep,j,stepJ,mSpec.key);
+  let body='';
+  if(entry.loading)body='<p class="evidence-empty">Computing scene-by-scene tests…</p>';
+  else if(entry.error)body=`<p class="evidence-empty">${h(entry.error)}</p>`;
+  else{
+   const rep=entry.report,ov=rep.overall||{},goodSign=mSpec.good==='low'?-1:1;
+   const scopes=[...Object.entries(rep.tiers||{}),['overall',ov]].filter(([,d])=>d&&d.n_scenes);
+   const rollup=`<div class="sim-rollup">${scopes.map(([lbl,d])=>{
+    const sig=(finite(d.p_seed)&&d.p_seed<.05)||(finite(d.p_paired)&&d.p_paired<.05);
+    const cls=sig?(d.delta*goodSign>0?'sim-sig-pos':'sim-sig-neg'):'';
+    return `<div class="sim-rollup-card"><header><span>${h(lbl)}</span><span>${d.n_scenes} scenes · W/T/L ${d.scene_wins}/${d.scene_ties}/${d.scene_losses}</span></header><strong class="${cls}">Δ ${fmtSigned(d.delta,3)} (${fmtSigned(d.mean_a,2)} → ${fmtSigned(d.mean_b,2)})</strong><small>seed z=${finite(d.z_seed)?fmtSigned(d.z_seed,2):'—'} (p=${fmtP(d.p_seed)}${stars(d.p_seed)}) · paired t=${finite(d.t_paired)?fmtSigned(d.t_paired,2):'—'} (p=${fmtP(d.p_paired)}${stars(d.p_paired)})</small></div>`;
+   }).join('')}</div>`;
+   const scenes=[...(rep.scenes||[])];
+   if(sSpec.key==='p_perm')scenes.sort((a,b)=>(finite(a.p_perm)?a.p_perm:2)-(finite(b.p_perm)?b.p_perm:2)||Math.abs(b.delta||0)-Math.abs(a.delta||0));
+   else if(sSpec.key==='p_mod')scenes.sort((a,b)=>(finite(a.p_mod)?a.p_mod:2)-(finite(b.p_mod)?b.p_mod:2)||Math.abs(b.delta||0)-Math.abs(a.delta||0));
+   else if(sSpec.key==='delta')scenes.sort((a,b)=>Math.abs(b.delta||0)-Math.abs(a.delta||0));
+   const dFmt=mSpec.fmt;
+   const rows=scenes.map(s=>{
+    const a=s.a||{},b=s.b||{},lf=s.lift||{};
+    const isSig=(finite(s.p_perm)&&s.p_perm<.05)||(finite(s.p_mod)&&s.p_mod<.05);
+    const cls=isSig&&finite(s.delta)?(s.delta*goodSign>0?'sim-sig-pos':'sim-sig-neg'):'';
+    const tip=`${s.scene} (${s.tier})\nbaseline (${a.n} eps): [${(s.values_a||[]).map(v=>v.toFixed(dFmt)).join(', ')}]\ncandidate (${b.n} eps): [${(s.values_b||[]).map(v=>v.toFixed(dFmt)).join(', ')}]\nClick to view scene videos`;
+    return `<tr data-sim-scene="${h(s.scene)}" title="${h(tip)}"><td><code>${h(s.scene)}</code></td><td>${h(s.tier)}</td><td>${finite(a.mean)?fmtSigned(a.mean,dFmt):'—'} <span class="sim-muted">${finite(a.se)?'±'+a.se.toFixed(dFmt):''} (${a.n||0})</span></td><td>${finite(b.mean)?fmtSigned(b.mean,dFmt):'—'} <span class="sim-muted">${finite(b.se)?'±'+b.se.toFixed(dFmt):''} (${b.n||0})</span></td><td class="${cls}">${fmtSigned(s.delta,dFmt)}${finite(s.se_delta)?` <span class="sim-muted">±${s.se_delta.toFixed(dFmt)}</span>`:''}</td><td>${finite(s.t_welch)?`${fmtSigned(s.t_welch,2)} (${fmtP(s.p_welch)}${stars(s.p_welch)})`:'—'}</td><td class="${cls}">${finite(s.t_mod)?`${fmtSigned(s.t_mod,2)} (${fmtP(s.p_mod)}${stars(s.p_mod)})`:'—'}</td><td class="${cls}">${fmtP(s.p_perm)}${stars(s.p_perm)}${finite(s.q_perm)?` <span class="sim-muted">q=${s.q_perm.toFixed(2)}</span>`:''}</td><td>${s.wins!==null?`${s.wins}-${s.losses}${s.ties?` (${s.ties}t)`:''}`:'—'}</td><td>${lf.n_a?`${lf.k_a}/${lf.n_a}→${lf.k_b}/${lf.n_b}${lf.k_a!==lf.k_b?` <span class="sim-muted">(${fmtP(lf.p_fisher)}${stars(lf.p_fisher)})</span>`:''}`:'—'}</td></tr>`;
+   }).join('');
+   body=rollup+`<div class="sim-stats-wrap"><table class="sim-stats-table"><thead><tr><th>Scene</th><th>Tier</th><th>Baseline μ ±SE (n)</th><th>Candidate μ ±SE (n)</th><th>Δ ±SE_Δ</th><th title="Two-sample Welch t-test with Welch-Satterthwaite df">Welch t (p)</th><th title="Empirical-Bayes moderated Welch t-test (variance shrunk 1 df toward tier median)">Mod t (p)</th><th title="Exact two-sample permutation p-value + Benjamini-Hochberg FDR q-value">Perm p (q_FDR)</th><th title="Pairwise seed wins vs losses out of n_A × n_B pairs">Seed W-L</th><th title="Proper off-table lift count + two-sided Fisher exact p-value">Lift A→B</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+  return `<section class="pair-run" data-run="${j}"><header class="pair-head"><span class="run-marker">${j+1}</span><strong>${h(r.run.label)} <small>step ${stepJ}</small></strong><span class="pair-vs">vs baseline <span class="run-marker" data-run="${base}">${base+1}</span> ${h(baseLabel)} <small>step ${baseStep}</small></span></header>${body}</section>`;
+ }).join('');
+ host.innerHTML=`<div class="radar-head"><strong>Scene-by-scene statistical comparison</strong><span>Post-hoc hypothesis tests per scene from saved multi-seed episode rollouts: Welch t, empirical-Bayes moderated t (guards against accidental tiny sample SD), exact two-sample permutation p + BH-FDR q, pairwise seed wins, and Fisher exact lift rate · hover a row for raw seed values, click to jump to that scene's videos.</span></div>${tools}${sections}`;
+ host.querySelectorAll('[data-sim-metric]').forEach(b=>b.onclick=()=>{setHashParam('sim_metric',b.dataset.simMetric);renderSimStats();});
+ host.querySelectorAll('[data-sim-sort]').forEach(b=>b.onclick=()=>{setHashParam('sim_sort',b.dataset.simSort);renderSimStats();});
+ host.querySelectorAll('[data-sim-scene]').forEach(tr=>tr.onclick=()=>jumpToSimScene(tr.dataset.simScene));
+}
+
 /* ---------- metrics ---------- */
 function declaredMetricGroups(){
  const merged=new Map();
@@ -524,7 +610,7 @@ function render(){
  if(!L.data)return;
  wall=hashParam('wall')==='1';
  const lay=layout();
- renderRail();renderTitle(lay);renderRails(lay);renderRuns();renderRadar();renderPairs();renderTools(lay);renderStage(lay);renderMetrics();
+ renderRail();renderTitle(lay);renderRails(lay);renderRuns();renderRadar();renderPairs();renderTools(lay);renderStage(lay);renderSimStats();renderMetrics();
 }
 
 document.getElementById('probe-filter').oninput=e=>{railFilter=e.target.value;renderRail();};

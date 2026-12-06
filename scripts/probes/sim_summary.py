@@ -30,6 +30,7 @@ from matplotlib.lines import Line2D  # noqa: E402
 import numpy as np  # noqa: E402
 
 from lerobot.probes.manifest import Metric, Panel, write_index  # noqa: E402
+from lerobot.probes.sim_stats import _episode_stage_flags, pooled_mean_se, scene_sample_stats  # noqa: E402
 from lerobot.rl.inference_video import write_reward_video  # noqa: E402
 from lerobot.robots.rebot_b601_sim.rewards import rescore_rows, summarize_rows  # noqa: E402
 from lerobot.robots.rebot_b601_sim.tasks import TASKS, TIER_TIME_S, TIERS, layout_name  # noqa: E402
@@ -80,6 +81,33 @@ def _mean_rl(dicts: list[dict]) -> dict | None:
         vals = [float(d[k]) for d in dicts if d.get(k) is not None]
         if vals:
             out[k] = round(sum(vals) / len(vals), 4)
+    return out or None
+
+
+def _sd_se_rl(dicts: list[dict]) -> tuple[dict | None, dict | None]:
+    """Within-layout sample SD and SE across ``K >= 2`` episode RL dicts."""
+    if len(dicts) < 2:
+        return None, None
+    sd_out, se_out = {}, {}
+    for k in RL_KEYS:
+        vals = [float(d[k]) for d in dicts if d.get(k) is not None]
+        if len(vals) >= 2:
+            s = float(np.std(vals, ddof=1))
+            sd_out[k] = round(s, 4)
+            se_out[k] = round(s / math.sqrt(len(vals)), 4)
+    return (sd_out or None), (se_out or None)
+
+
+def _pooled_se_rl(se_dicts: list[dict | None], n_total: int) -> dict | None:
+    """Pooled standard error of the mean across ``n_total`` layouts or tiers."""
+    valid = [d for d in se_dicts if d]
+    if not valid or n_total <= 0:
+        return None
+    out = {}
+    for k in RL_KEYS:
+        se_val = pooled_mean_se([d.get(k) for d in valid], n_total)
+        if se_val is not None:
+            out[k] = se_val
     return out or None
 
 
@@ -135,6 +163,8 @@ def _plot_rl_card(
     tiers_rl: dict[str, dict],
     per_layout: dict[str, dict],
     rl_mean: dict | None = None,
+    tiers_se: dict[str, dict] | None = None,
+    rl_mean_se: dict | None = None,
 ) -> list[tuple[str, list[float]]]:
     """Draw the card; return ``(base layout, [x0, y0, x1, y1])`` per layout row, as image fractions from the top left."""
     bases = [(name, v) for name, v in per_layout.items() if name == v["base"] and v.get("rl")]
@@ -234,9 +264,18 @@ def _plot_rl_card(
 
     # Shared x-limits across the Left Tier Summary column so cross-tier bar lengths remain directly comparable
     tier_dicts = [tiers_rl[b["tier"]] for b in tier_blocks if b["tier"] in tiers_rl]
+    has_multi_seed = any(len(v.get("rl_seeds") or []) >= 2 for _, v in bases)
     if tier_dicts:
-        t_min_neg = min(min(d.get("reach", 0.0), d["ret"], 0.0) for d in tier_dicts)
-        t_max_pos = max(max(sum(d.get(k, 0.0) for k, _, _ in pos_palette), d["ret"], 0.0) for d in tier_dicts)
+        t_lows, t_highs = [0.0], [0.0]
+        for b in tier_blocks:
+            if b["tier"] not in tiers_rl:
+                continue
+            d = tiers_rl[b["tier"]]
+            se_t = float(((tiers_se or {}).get(b["tier"]) or {}).get("ret") or 0.0)
+            t_lows.extend([d.get("reach", 0.0), d["ret"] - se_t])
+            t_highs.extend([sum(d.get(k, 0.0) for k, _, _ in pos_palette), d["ret"] + se_t])
+        t_min_neg = min(t_lows)
+        t_max_pos = max(t_highs)
         t_span = max(10.0, t_max_pos - t_min_neg)
         tier_xlim = (
             math.floor((t_min_neg - 0.12 * t_span) / 5.0) * 5.0,
@@ -251,13 +290,15 @@ def _plot_rl_card(
         items = blk["items"]
         b_key = tuple(sorted({it[2] for it in items}))
         b_ret = [float(it[1]["rl"]["ret"]) for it in items]
+        b_seed_rets = [float(s["ret"]) for it in items for s in (it[1].get("rl_seeds") or [])]
         b_neg = [sum(float(it[1]["rl"].get(k, 0.0)) for k, _, _ in neg_palette) for it in items]
         b_pos = [sum(float(it[1]["rl"].get(k, 0.0)) for k, _, _ in pos_palette) for it in items]
-        raw_left = min(*b_neg, *b_ret, 0.0)
-        raw_right = max(*b_pos, *b_ret, 0.0)
+        raw_left = min(*b_neg, *b_ret, *b_seed_rets, 0.0)
+        raw_right = max(*b_pos, *b_ret, *b_seed_rets, 0.0)
         right_anchor = max(raw_right, 2.5)
         data_span = max(8.0, right_anchor - raw_left)
-        xl = math.floor((raw_left - max(3.5, 0.16 * data_span)) / 5.0) * 5.0
+        left_pad_frac = 0.24 if has_multi_seed else 0.16
+        xl = math.floor((raw_left - max(4.5 if has_multi_seed else 3.5, left_pad_frac * data_span)) / 5.0) * 5.0
         xr = max(8.0, math.ceil((right_anchor + max(2.2, 0.14 * data_span)) / 5.0) * 5.0)
         prev = budget_group_xlims.get(b_key)
         budget_group_xlims[b_key] = (min(prev[0], xl), max(prev[1], xr)) if prev else (xl, xr)
@@ -286,7 +327,9 @@ def _plot_rl_card(
             ax_tier.spines[sp].set_visible(True)
             ax_tier.spines[sp].set_color("#dbe3ec")
         td = tiers_rl.get(tier) or _mean_rl([it[1]["rl"] for it in items]) or {}
+        tse_d = (tiers_se or {}).get(tier) or {}
         t_ret = float(td.get("ret", 0.0))
+        t_ret_se = tse_d.get("ret")
         t_rate = float(td.get("rate_per_s", 0.0))
         t_reach = float(td.get("reach", 0.0))
         t_bonus = float(td.get("bonus", sum(td.get(k, 0.0) for k, _, _ in pos_palette)))
@@ -306,6 +349,18 @@ def _plot_rl_card(
             ax_tier.barh([0.0], [val], left=[left_p], height=0.40, color=col, alpha=0.95, zorder=3)
             left_p += val
         ax_tier.axvline(0.0, color="#334155", lw=1.0, zorder=4)
+        if t_ret_se is not None and float(t_ret_se) > 0.0:
+            ax_tier.errorbar(
+                [t_ret],
+                [0.0],
+                xerr=[float(t_ret_se)],
+                fmt="none",
+                ecolor="#0f172a",
+                elinewidth=1.4,
+                capsize=3.2,
+                capthick=1.2,
+                zorder=5,
+            )
         ax_tier.scatter(
             [t_ret],
             [0.0],
@@ -341,14 +396,15 @@ def _plot_rl_card(
             fontsize=7.8,
             color="#64748b",
         )
+        t_se_txt = f" ±{float(t_ret_se):.2f}" if t_ret_se is not None else ""
         ax_tier.text(
             0.04,
             0.72,
-            f"ret {t_ret:+.2f}  ({t_rate:+.2f}/s)",
+            f"ret {t_ret:+.2f}{t_se_txt}  ({t_rate:+.2f}/s)",
             transform=ax_tier.transAxes,
             ha="left",
             va="top",
-            fontsize=9.2,
+            fontsize=9.0,
             fontweight="bold",
             color="#1e293b",
         )
@@ -414,24 +470,55 @@ def _plot_rl_card(
         txt_pad = 0.013 * (x_right - x_left)
 
         for idx in range(n_it):
+            item_v = items[idx][1]
             ret_val = b_ret[idx]
+            se_ret = (item_v.get("rl_se") or {}).get("ret")
+            seeds = item_v.get("rl_seeds") or []
             neg_end = neg[idx]
             pos_end = pos[idx]
-            left_tip = min(neg_end, ret_val, 0.0)
+            seed_min = min((float(s["ret"]) for s in seeds), default=ret_val)
+            seed_max = max((float(s["ret"]) for s in seeds), default=ret_val)
+            if len(seeds) >= 2:
+                y_off = np.linspace(-0.18, 0.18, len(seeds))
+                ax_scene.scatter(
+                    [float(s["ret"]) for s in seeds],
+                    ys[idx] + y_off,
+                    s=15,
+                    facecolor="#ffffff",
+                    edgecolor="#334155",
+                    linewidth=0.85,
+                    alpha=0.88,
+                    zorder=5,
+                )
+            if se_ret is not None and float(se_ret) > 0.0:
+                ax_scene.errorbar(
+                    [ret_val],
+                    [ys[idx]],
+                    xerr=[float(se_ret)],
+                    fmt="none",
+                    ecolor="#0f172a",
+                    elinewidth=1.25,
+                    capsize=2.4,
+                    capthick=1.0,
+                    zorder=5.5,
+                )
+            left_tip = min(neg_end, ret_val - float(se_ret or 0.0), seed_min, 0.0)
+            ret_lbl = f"{ret_val:+.2f} ±{float(se_ret):.2f}" if se_ret is not None else f"{ret_val:+.2f}"
             ax_scene.text(
                 left_tip - txt_pad,
                 ys[idx],
-                f"{ret_val:+.2f}",
+                ret_lbl,
                 va="center",
                 ha="right",
-                fontsize=7.6,
+                fontsize=7.3 if se_ret is not None else 7.6,
                 fontweight="bold",
                 color="#0f172a",
                 zorder=7,
             )
             if pos_end >= 0.02:
+                right_tip = max(pos_end, seed_max, ret_val + float(se_ret or 0.0))
                 ax_scene.text(
-                    pos_end + txt_pad,
+                    right_tip + txt_pad,
                     ys[idx],
                     f"+{pos_end:.2f}",
                     va="center",
@@ -501,26 +588,50 @@ def _plot_rl_card(
         ax_tip.barh(ys, b_min_tip, height=0.38, color=colors_tip, alpha=0.95, zorder=3)
         ax_tip.axvline(5.0, color="#64748b", lw=0.9, ls="--", alpha=0.8, zorder=4)
 
-        max_bar_cm = float(max(np.max(b_mean_tip), np.max(b_min_tip), 5.5))
+        max_seed_tip = max(
+            (float(s["min_d_tip_cm"]) for it in items for s in (it[1].get("rl_seeds") or [])),
+            default=0.0,
+        )
+        max_bar_cm = float(max(np.max(b_mean_tip), np.max(b_min_tip), max_seed_tip, 5.5))
         row_needs = []
         for idx in range(n_it):
-            bar_end = max(b_mean_tip[idx], b_min_tip[idx])
-            has_lift = b_lifted_s[idx] > 0.0 or b_lift[idx] >= 3.0
-            row_needs.append(bar_end + (0.52 if has_lift else 0.25) * max_bar_cm)
+            seeds_i = items[idx][1].get("rl_seeds") or []
+            s_max_tip = max((float(s["min_d_tip_cm"]) for s in seeds_i), default=0.0)
+            bar_end = max(b_mean_tip[idx], b_min_tip[idx], s_max_tip)
+            has_lift = b_lifted_s[idx] > 0.0 or b_lift[idx] >= 3.0 or (items[idx][1].get("lift_count") or 0) > 0
+            row_needs.append(bar_end + (0.58 if has_lift else 0.25) * max_bar_cm)
         tip_xmax = max(10.0, math.ceil(max(row_needs) / 5.0) * 5.0)
         ax_tip.set_xlim(0.0, tip_xmax)
         tip_pad = 0.016 * tip_xmax
 
         for idx, (min_cm, mean_cm, lift_cm, l_s) in enumerate(zip(b_min_tip, b_mean_tip, b_lift, b_lifted_s, strict=True)):
-            bar_end = max(mean_cm, min_cm)
-            if l_s > 0.0 or lift_cm >= 3.0:
+            item_v = items[idx][1]
+            seeds_i = item_v.get("rl_seeds") or []
+            if len(seeds_i) >= 2:
+                y_off = np.linspace(-0.14, 0.14, len(seeds_i))
+                ax_tip.scatter(
+                    [float(s["min_d_tip_cm"]) for s in seeds_i],
+                    ys[idx] + y_off,
+                    s=12,
+                    facecolor="#ffffff",
+                    edgecolor="#475569",
+                    linewidth=0.75,
+                    alpha=0.85,
+                    zorder=4.5,
+                )
+            s_max_tip = max((float(s["min_d_tip_cm"]) for s in seeds_i), default=0.0)
+            bar_end = max(mean_cm, min_cm, s_max_tip)
+            lift_cnt = int(item_v.get("lift_count") or 0)
+            n_ep = int(item_v.get("episodes") or 0)
+            if l_s > 0.0 or lift_cm >= 3.0 or lift_cnt > 0:
+                cnt_str = f"{lift_cnt}/{n_ep} " if n_ep >= 2 else ""
                 ax_tip.text(
                     bar_end + tip_pad,
                     ys[idx],
-                    f"{min_cm:.1f}/{mean_cm:.1f}  lift {lift_cm:+.1f}cm ({l_s:.1f}s)",
+                    f"{min_cm:.1f}/{mean_cm:.1f}  lift {cnt_str}{lift_cm:+.1f}cm ({l_s:.1f}s)",
                     va="center",
                     ha="left",
-                    fontsize=7.3,
+                    fontsize=7.2,
                     color="#15803d",
                     fontweight="bold",
                     zorder=5,
@@ -554,8 +665,10 @@ def _plot_rl_card(
     # Top headline + clean shared legend bar (never occluding data bars)
     mean_d = rl_mean or _mean_rl(tier_dicts)
     if mean_d:
+        m_se = (rl_mean_se or {}).get("ret")
+        m_se_txt = f" ± {float(m_se):.2f}" if m_se is not None else ""
         headline = (
-            f"Sim RL Reward Card   —   Mean return {mean_d['ret']:+.2f} ({mean_d.get('rate_per_s', 0.0):+.2f}/s)   ·   "
+            f"Sim RL Reward Card   —   Mean return {mean_d['ret']:+.2f}{m_se_txt} ({mean_d.get('rate_per_s', 0.0):+.2f}/s)   ·   "
             f"reach {mean_d.get('reach', 0.0):+.2f}   ·   "
             f"stage bonus {mean_d.get('bonus', 0.0):+.2f}   ·   "
             f"tip min {mean_d.get('min_d_tip_cm', 0.0):.1f} / mean {mean_d.get('mean_d_tip_cm', 0.0):.1f} cm"
@@ -573,6 +686,11 @@ def _plot_rl_card(
         *[mpatches.Patch(color=col, label=lbl) for _, col, lbl in neg_palette],
         *[mpatches.Patch(color=col, label=lbl) for _, col, lbl in pos_palette],
         Line2D([0], [0], marker="o", color="none", markerfacecolor="#0f172a", markeredgecolor="#ffffff", markersize=6.5, label="net RL return"),
+        *(
+            [Line2D([0], [0], marker="o", color="#0f172a", lw=1.1, markerfacecolor="#ffffff", markeredgecolor="#334155", markersize=4.8, label="seed returns + ±1 SE")]
+            if has_multi_seed
+            else []
+        ),
         mpatches.Patch(color="#dce3ea", label="mean tip cm"),
         mpatches.Patch(color="#22c55e", label="min tip ≤2 cm"),
         mpatches.Patch(color="#f59e0b", label="min tip ≤6 cm"),
@@ -701,25 +819,43 @@ for layout in layouts:
         done.append(dict(ep, rl=rl))
     if events_modified:
         events.write_text(json.dumps(ep_list, indent=1) + "\n")
+    rew_stats = scene_sample_stats([ep["reward"] for ep in done])
+    stage_flags = [_episode_stage_flags(ep) for ep in done]
     per_layout[layout.name] = dict(
         tier=task.tier,
         task=task.task,
         base=base,
         episodes=len(done),
         mean_reward=round(sum(ep["reward"] for ep in done) / len(done), 3) if done else None,
+        reward_sd=rew_stats["sd"],
+        reward_se=rew_stats["se"],
         success_rate=round(sum(ep["success"] for ep in done) / len(done), 3) if done else None,
+        contact_count=sum(1 for c, _, _ in stage_flags if c),
+        lift_count=sum(1 for _, lf, _ in stage_flags if lf),
+        place_count=sum(1 for _, _, pl in stage_flags if pl),
     )
     if done and all("reward_dense" in ep for ep in done):
         per_layout[layout.name]["mean_reward_dense"] = round(sum(ep["reward_dense"] for ep in done) / len(done), 3)
     rl_eps = [ep["rl"] for ep in done if ep.get("rl")]
     if rl_eps:
         per_layout[layout.name]["rl"] = _mean_rl(rl_eps)
+        rl_sd_d, rl_se_d = _sd_se_rl(rl_eps)
+        if rl_sd_d:
+            per_layout[layout.name]["rl_sd"] = rl_sd_d
+        if rl_se_d:
+            per_layout[layout.name]["rl_se"] = rl_se_d
+        per_layout[layout.name]["rl_seeds"] = [
+            dict(ret=round(float(d["ret"]), 4), min_d_tip_cm=round(float(d["min_d_tip_cm"]), 2))
+            for d in rl_eps
+        ]
 
 done = [r for r in rows if r["success"] is not None]
 # placement variants roll up into their base layout: the base's row is the mean over every episode of its variants
 for base in sorted({v["base"] for name, v in per_layout.items() if name != v["base"]}):
     names = [name for name, v in per_layout.items() if v["base"] == base]
     eps = [r for r in done if r["layout"] in names]
+    rew_stats = scene_sample_stats([r["reward"] for r in eps])
+    stage_flags = [_episode_stage_flags(r) for r in eps]
     per_layout[base] = dict(
         tier=TASKS[base].tier,
         task=TASKS[base].task,
@@ -727,13 +863,27 @@ for base in sorted({v["base"] for name, v in per_layout.items() if name != v["ba
         variants=names,
         episodes=len(eps),
         mean_reward=round(sum(r["reward"] for r in eps) / len(eps), 3) if eps else None,
+        reward_sd=rew_stats["sd"],
+        reward_se=rew_stats["se"],
         success_rate=round(sum(r["success"] for r in eps) / len(eps), 3) if eps else None,
+        contact_count=sum(1 for c, _, _ in stage_flags if c),
+        lift_count=sum(1 for _, lf, _ in stage_flags if lf),
+        place_count=sum(1 for _, _, pl in stage_flags if pl),
     )
     if eps and all(r["reward_dense"] is not None for r in eps):
         per_layout[base]["mean_reward_dense"] = round(sum(r["reward_dense"] for r in eps) / len(eps), 3)
     rl_eps = [r["rl"] for r in eps if r.get("rl")]
     if rl_eps:
         per_layout[base]["rl"] = _mean_rl(rl_eps)
+        rl_sd_d, rl_se_d = _sd_se_rl(rl_eps)
+        if rl_sd_d:
+            per_layout[base]["rl_sd"] = rl_sd_d
+        if rl_se_d:
+            per_layout[base]["rl_se"] = rl_se_d
+        per_layout[base]["rl_seeds"] = [
+            dict(ret=round(float(d["ret"]), 4), min_d_tip_cm=round(float(d["min_d_tip_cm"]), 2))
+            for d in rl_eps
+        ]
 
 per_layout = dict(sorted(per_layout.items(), key=lambda kv: (kv[1]["base"], kv[0] != kv[1]["base"], kv[0])))
 # tiers: easy / hard always reported; the twin / small tiers only when one of their layouts was run (old summaries unchanged)
@@ -756,13 +906,19 @@ reward_dense.update({tier: round(sum(m) / len(m), 3) for tier, m in dense_tiers.
 
 # RL card roll-ups: base layouts -> tiers -> overall mean of tiers
 rl_layouts = {name: v["rl"] for name, v in per_layout.items() if v.get("rl")}
-rl_tiers = {}
+rl_layouts_sd = {name: v["rl_sd"] for name, v in per_layout.items() if v.get("rl_sd")}
+rl_layouts_se = {name: v["rl_se"] for name, v in per_layout.items() if v.get("rl_se")}
+rl_tiers, rl_tiers_se = {}, {}
 for tier in tiers:
-    tier_rl_list = [v["rl"] for name, v in per_layout.items() if name == v["base"] and v["tier"] == tier and v.get("rl")]
-    merged = _mean_rl(tier_rl_list)
+    base_vs = [v for name, v in per_layout.items() if name == v["base"] and v["tier"] == tier and v.get("rl")]
+    merged = _mean_rl([v["rl"] for v in base_vs])
     if merged:
         rl_tiers[tier] = merged
+        t_se = _pooled_se_rl([v.get("rl_se") for v in base_vs], len(base_vs))
+        if t_se:
+            rl_tiers_se[tier] = t_se
 rl_mean = _mean_rl(list(rl_tiers.values()))
+rl_mean_se = _pooled_se_rl([rl_tiers_se.get(t) for t in rl_tiers], len(rl_tiers)) if rl_tiers_se else None
 has_rl = rl_mean is not None
 
 summary = dict(
@@ -776,14 +932,27 @@ summary = dict(
 if reward_dense:
     summary["reward_dense"] = reward_dense
 if has_rl:
-    summary["rl"] = dict(mean=rl_mean, tiers=rl_tiers, layouts=rl_layouts)
-    card_rows = _plot_rl_card(args.sim_dir / "rl_card.png", rl_tiers, per_layout, rl_mean=rl_mean)
+    rl_payload = dict(mean=rl_mean, tiers=rl_tiers, layouts=rl_layouts)
+    if rl_mean_se or rl_tiers_se or rl_layouts_se:
+        rl_payload["se"] = dict(mean=rl_mean_se, tiers=rl_tiers_se, layouts=rl_layouts_se)
+    if rl_layouts_sd:
+        rl_payload["sd"] = dict(layouts=rl_layouts_sd)
+    summary["rl"] = rl_payload
+    card_rows = _plot_rl_card(
+        args.sim_dir / "rl_card.png",
+        rl_tiers,
+        per_layout,
+        rl_mean=rl_mean,
+        tiers_se=rl_tiers_se,
+        rl_mean_se=rl_mean_se,
+    )
 
 (args.sim_dir / "summary.json").write_text(json.dumps(summary, indent=1))
 
 twin_line = "".join(f" / {tier} {reward[tier]}" for tier in tiers if tier not in ("easy", "hard"))
+rl_se_str = f" ± {rl_mean_se['ret']:.3f}" if rl_mean_se and "ret" in rl_mean_se else ""
 rl_headline = (
-    f" | RL return {rl_mean['ret']:+.3f} ({rl_mean['rate_per_s']:+.3f}/s, reach {rl_mean['reach']:+.3f}, "
+    f" | RL return {rl_mean['ret']:+.3f}{rl_se_str} ({rl_mean['rate_per_s']:+.3f}/s, reach {rl_mean['reach']:+.3f}, "
     f"bonus {rl_mean['bonus']:+.3f}, min tip {rl_mean['min_d_tip_cm']:.1f} cm, mean tip {rl_mean['mean_d_tip_cm']:.1f} cm)"
     if has_rl
     else ""
@@ -796,31 +965,37 @@ if has_rl:
     lines += [
         "## RL Reward Card (by tier)",
         "",
-        "| tier | RL return | rate/s | reach (-d) | bonus | contact | lift | move | place | min tip cm | mean tip cm | max lift cm | contact s | lifted s | drops/ep | off desk |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| tier | RL return | SE | rate/s | reach (-d) | bonus | contact | lift | move | place | min tip cm | mean tip cm | max lift cm | contact s | lifted s | drops/ep | off desk |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for tier_label, d in [*((t, rl_tiers[t]) for t in tiers if t in rl_tiers), ("mean", rl_mean)]:
+        se_d = (rl_mean_se if tier_label == "mean" else rl_tiers_se.get(tier_label)) or {}
+        se_col = f"±{se_d['ret']:.3f}" if "ret" in se_d else "—"
         lines.append(
-            f"| {tier_label} | {d['ret']:+.3f} | {d['rate_per_s']:+.3f} | {d['reach']:+.3f} | "
+            f"| {tier_label} | {d['ret']:+.3f} | {se_col} | {d['rate_per_s']:+.3f} | {d['reach']:+.3f} | "
             f"{d['bonus']:+.3f} | {d['contact']:+.3f} | {d['lift']:+.3f} | {d['move']:+.3f} | {d['place']:+.3f} | "
             f"{d['min_d_tip_cm']:.1f} | {d['mean_d_tip_cm']:.1f} | {d['max_lift_cm']:+.1f} | "
             f"{d['contact_s']:.1f} | {d['lifted_s']:.1f} | {d['drops']:.2f} | {d['off_desk']:.2f} |"
         )
     lines.append("")
 
-rl_layout_hdr = " RL ret | rate/s | reach (-d) | bonus | min tip cm | mean tip cm |" if has_rl else ""
-rl_layout_sep = "---|---|---|---|---|---|" if has_rl else ""
+rl_layout_hdr = " RL ret | SE (SD) | lift | rate/s | reach (-d) | bonus | min tip cm | mean tip cm |" if has_rl else ""
+rl_layout_sep = "---|---|---|---|---|---|---|---|" if has_rl else ""
 lines += [
     "| layout | tier | episodes | mean reward | success rate |" + (" mean dense |" if reward_dense else "") + rl_layout_hdr,
     "|---|---|---|---|---|" + ("---|" if reward_dense else "") + rl_layout_sep,
 ]
 for name, v in per_layout.items():
     d = v.get("rl")
+    se_d = v.get("rl_se") or {}
+    sd_d = v.get("rl_sd") or {}
+    se_sd_col = f"±{se_d['ret']:.3f} ({sd_d['ret']:.2f})" if "ret" in se_d and "ret" in sd_d else "—"
+    lift_col = f"{v.get('lift_count', 0)}/{v['episodes']}" if v.get("episodes") else "—"
     rl_cols = (
-        f" {d['ret']:+.3f} | {d['rate_per_s']:+.3f} | {d['reach']:+.3f} | {d['bonus']:+.3f} | "
+        f" {d['ret']:+.3f} | {se_sd_col} | {lift_col} | {d['rate_per_s']:+.3f} | {d['reach']:+.3f} | {d['bonus']:+.3f} | "
         f"{d['min_d_tip_cm']:.1f} | {d['mean_d_tip_cm']:.1f} |"
         if has_rl and d
-        else (" None | None | None | None | None | None |" if has_rl else "")
+        else (" None | None | None | None | None | None | None | None |" if has_rl else "")
     )
     lines.append(
         f"| {name} | {v['tier']} | {v['episodes']} | {v['mean_reward']} | {v['success_rate']} |"
@@ -998,9 +1173,24 @@ if has_rl:
         Metric("rl.mean.off_desk", "Off-desk episode fraction", good="low", fmt=3),
         Metric("rl.mean.seconds", "Episode duration (s)", fmt=1),
     ]
+    if rl_mean_se and "ret" in rl_mean_se:
+        metrics.append(
+            Metric(
+                "rl.se.mean.ret",
+                "RL return SE (within-scene seed noise)",
+                good="low",
+                fmt=3,
+                note="Pooled standard error of rl.mean.ret from within-scene rollout variance across K seeds.",
+            )
+        )
     for tier in rl_tiers:
         metrics += [
             Metric(f"rl.tiers.{tier}.ret", f"RL return, {tier} tier", good="high", fmt=3, trend=True),
+            *(
+                [Metric(f"rl.se.tiers.{tier}.ret", f"RL return SE, {tier} tier", good="low", fmt=3)]
+                if tier in rl_tiers_se and "ret" in rl_tiers_se[tier]
+                else []
+            ),
             Metric(f"rl.tiers.{tier}.rate_per_s", f"RL rate (/s), {tier} tier", good="high", fmt=3),
             Metric(f"rl.tiers.{tier}.time", f"RL time term (0, excluded), {tier} tier", fmt=3),
             Metric(f"rl.tiers.{tier}.reach", f"RL reach (-d), {tier} tier", good="high", fmt=3),
@@ -1018,6 +1208,14 @@ if has_rl:
         if name in rl_layouts:
             metrics += [
                 Metric(f"rl.layouts.{name}.ret", f"RL return, {name} ({v['tier']})", good="high", fmt=3, note=v["task"]),
+                *(
+                    [
+                        Metric(f"rl.se.layouts.{name}.ret", f"RL return SE, {name} ({v['tier']})", good="low", fmt=3),
+                        Metric(f"rl.sd.layouts.{name}.ret", f"RL return SD, {name} ({v['tier']})", good="low", fmt=3),
+                    ]
+                    if name in rl_layouts_se and "ret" in rl_layouts_se[name]
+                    else []
+                ),
                 Metric(f"rl.layouts.{name}.reach", f"RL reach (-d), {name} ({v['tier']})", good="high", fmt=3),
                 Metric(f"rl.layouts.{name}.bonus", f"RL stage bonus, {name} ({v['tier']})", good="high", fmt=3),
                 Metric(f"rl.layouts.{name}.min_d_tip_cm", f"Min fingertip distance (cm), {name} ({v['tier']})", good="low", fmt=1),
@@ -1055,6 +1253,7 @@ if has_rl:
             "note": "reward = reach (-d/0.40/s) + contact (+0.15/s) + lift (+0.35/s) + move (+0.40/s) + place (+2.0); time, torque, table, and drop excluded",
             "keys": [
                 "rl.mean.ret",
+                *(["rl.se.mean.ret"] if rl_mean_se and "ret" in rl_mean_se else []),
                 "rl.mean.rate_per_s",
                 "rl.mean.reach",
                 "rl.mean.bonus",
@@ -1089,6 +1288,7 @@ if has_rl:
                 "title": f"Tier: {tier}",
                 "keys": [
                     f"rl.tiers.{tier}.ret",
+                    *([f"rl.se.tiers.{tier}.ret"] if tier in rl_tiers_se and "ret" in rl_tiers_se[tier] else []),
                     f"rl.tiers.{tier}.rate_per_s",
                     f"rl.tiers.{tier}.reach",
                     f"rl.tiers.{tier}.bonus",

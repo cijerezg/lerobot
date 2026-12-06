@@ -313,12 +313,49 @@ def make_compare_handler(sources: list[CompareSource]) -> type[BaseHTTPRequestHa
                 self._handle_ui(path, head_only=False)
             elif path == "/api/index":
                 _json_response(self, build_compare_index(sources))
+            elif path == "/api/sim-stats":
+                self._handle_sim_stats(parse_qs(urlparse(self.path).query))
             elif path == "/api/frame":
                 self._handle_frame(parse_qs(urlparse(self.path).query))
             elif path.startswith("/asset/"):
                 self._handle_asset(path.removeprefix("/asset/"), head_only=False)
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
+
+        def _handle_sim_stats(self, query: dict[str, list[str]]) -> None:
+            """Post-hoc scene-by-scene statistical comparison between two (run, step) slots."""
+            from lerobot.probes.sim_stats import compare_sim_summaries
+
+            try:
+                base_idx = int(query["base"][0])
+                step_base = int(query["step_base"][0])
+                other_idx = int(query["other"][0])
+                step_other = int(query["step_other"][0])
+                probe_id = query.get("probe", ["sim"])[0]
+                metric = query.get("metric", ["ret"])[0]
+                if probe_id not in ("sim", "sim_nail"):
+                    raise ValueError(f"Unsupported sim probe: {probe_id}")
+                if not (0 <= base_idx < len(sources) and 0 <= other_idx < len(sources)):
+                    raise FileNotFoundError("Run index out of range")
+                path_a = sources[base_idx].val_dir / f"step_{step_base:08d}" / probe_id / "summary.json"
+                path_b = sources[other_idx].val_dir / f"step_{step_other:08d}" / probe_id / "summary.json"
+                if not path_a.is_file() or not path_b.is_file():
+                    missing = path_a.name if not path_a.is_file() else path_b.name
+                    raise FileNotFoundError(f"Missing {missing} for selected step")
+                report = compare_sim_summaries(
+                    json.loads(path_a.read_text()),
+                    json.loads(path_b.read_text()),
+                    metric=metric,
+                )
+            except Exception as exc:  # noqa: BLE001
+                payload = json.dumps({"error": f"{type(exc).__name__}: {exc}"}).encode("utf-8")
+                self.send_response(HTTPStatus.NOT_FOUND)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            _json_response(self, report)
 
         def _handle_frame(self, query: dict[str, list[str]]) -> None:
             """One camera frame as JPEG; 404 with the reason when the root cannot be served."""

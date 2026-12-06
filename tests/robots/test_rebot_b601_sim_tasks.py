@@ -330,10 +330,18 @@ def test_tube_start_levels_registered():
 
 def test_small_layouts_registered(tmp_path):
     assert not set(tasks.SMALL_LAYOUTS) & set(LAYOUTS)
-    assert len(tasks.eval_layouts(tasks.SMALL_LAYOUTS)) == 36
+    assert set(tasks.SMALL_LAYOUTS) <= set(tasks.SMALL_FULL_LAYOUTS) <= set(tasks.SMALL_ALL_LAYOUTS)
+    assert len(tasks.eval_layouts(tasks.SMALL_LAYOUTS)) == 16
+    assert len(tasks.eval_layouts(tasks.SMALL_FULL_LAYOUTS)) == 36
     assert len(tasks.eval_layouts(tasks.SMALL_ALL_LAYOUTS)) == 48
-    assert not any(n.endswith(("_two", "_three", "_two_near", "_two_turned", "_three_near", "_three_turned")) for n in tasks.SMALL_LAYOUTS)
-    assert tasks.eval_layouts(tasks.SMALL_LAYOUTS)[:3] == ["die_cup_left_p1", "die_cup_left_near_p1", "die_cup_left_turned_p1"]
+    assert not any(n.endswith(("_two", "_three", "_two_near", "_two_turned", "_three_near", "_three_turned")) for n in tasks.SMALL_FULL_LAYOUTS)
+    assert tasks.eval_layouts(tasks.SMALL_FULL_LAYOUTS)[:3] == ["die_cup_left_p1", "die_cup_left_near_p1", "die_cup_left_turned_p1"]
+    assert tasks.eval_layouts(tasks.SMALL_LAYOUTS)[:4] == [
+        "die_cup_across_p1",
+        "die_cup_across_near_p1",
+        "die_cup_left_near_p1",
+        "die_cup_across_turned_p1",
+    ]
     nut_park = task_for("nut_peg_across_p1")
     nut_near = task_for("nut_peg_across_near_p1")
     nut_turned = task_for("nut_peg_across_turned_p1")

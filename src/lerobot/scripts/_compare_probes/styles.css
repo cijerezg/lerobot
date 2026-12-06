@@ -148,6 +148,27 @@ a{color:inherit}h1,h2,p{margin:0}h1{font-size:30px;font-weight:550;letter-spacin
 .wall-tile{min-width:0}.wall-tile-label{font:9px var(--mono);letter-spacing:1px;text-transform:uppercase;color:#9fb6cc;padding:0 0 6px 2px}
 .wall .evidence-transport,.wall .evidence-head{display:none}.wall .evidence-grid{gap:0}.wall .evidence-card{border-radius:8px}.wall .evidence-media video{max-height:none}.wall .evidence-foot{padding:6px 8px;font-size:9px}
 
+/* sim scene-by-scene stats */
+.sim-stats{margin-top:16px}
+.sim-rollup{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;padding:10px 12px 2px}
+.sim-rollup-card{background:#1f2832;border:1px solid #ffffff12;border-radius:9px;padding:8px 10px;display:flex;flex-direction:column;gap:3px}
+.sim-rollup-card header{display:flex;justify-content:space-between;align-items:baseline;font:10px var(--mono);text-transform:uppercase;letter-spacing:.8px;color:#9fb6cc}
+.sim-rollup-card strong{font:600 13px var(--mono);color:var(--ink)}
+.sim-rollup-card small{font:10px var(--mono);color:var(--muted)}
+.sim-stats-wrap{padding:10px 12px 12px;overflow:auto}
+.sim-stats-table{width:100%;border-collapse:collapse;font-size:11px}
+.sim-stats-table th,.sim-stats-table td{padding:6px 8px;border-bottom:1px solid #ffffff0f;white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+.sim-stats-table th:first-child,.sim-stats-table td:first-child,.sim-stats-table th:nth-child(2),.sim-stats-table td:nth-child(2){text-align:left}
+.sim-stats-table th{font:9px var(--mono);text-transform:uppercase;letter-spacing:.8px;color:#8fa0b3}
+.sim-stats-table td{font:11px var(--mono)}
+.sim-stats-table td:nth-child(2){color:var(--muted);font-size:10px}
+.sim-stats-table tbody tr[data-sim-scene]{cursor:pointer}
+.sim-stats-table tbody tr[data-sim-scene]:hover{background:#ffffff07}
+.sim-sig-pos{color:#7ee2a8;font-weight:600}
+.sim-sig-neg{color:#f59b90;font-weight:600}
+.sim-muted{color:#7c8590;font-size:10px}
+.run-trace .trace-band{fill:currentColor;fill-opacity:.18;stroke:none}
+
 /* metrics */
 .metrics-section{margin-top:26px;overflow:auto}.metrics-heading{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.metrics-heading h2{font-size:13px;font-weight:500}.metrics-heading h2 small{font:9px var(--mono);color:#8a94a0;margin-left:8px;letter-spacing:1px}.metrics-heading button{font-size:10px;color:#aab2bb}
 .metrics-subheading{margin-top:18px}

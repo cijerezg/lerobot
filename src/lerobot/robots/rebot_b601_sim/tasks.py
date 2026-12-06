@@ -42,7 +42,7 @@ Small objects set (2026-11-26, scenes {die_cup,plug_box,screwdriver_case,nut_peg
 the four families of the small-objects recordings on the twin desk, four configurations each (three with one object, one with
 several), tier ``small``. Start levels (scenes <layout>_{near,turned}_p1, tiers ``small_near`` / ``small_turned``,
 build_small_starts.py): the same scenes with the arm starting near the first object (on top of it, close or midway to its left or right) and moving toward it, and so with the wrist turned 45 deg;
-``small_layouts`` = the 36 single-object scenes (12 base x 3 starts; ``small_all_layouts`` = all 48 including multi-object). Selected automatically by ``config_layouts`` when the sim config's scene is in ``small*``. Task string as recorded ("tidy up the table"),
+`small_layouts` = the 16-scene core eval set (4 families x {1 park, 2 near, 1 turned}, 305 sim-s/pass; `small_full_layouts` = all 36 single-object scenes; `small_all_layouts` = all 48 including multi-object). Selected automatically by ``config_layouts`` when the sim config's scene is in ``small*``. Task string as recorded ("tidy up the table"),
 subtask strings in the wording of annotation/rubrics/annotation_rubric.md ("approach die", "grasp die", "move die to cup",
 "release die", ..., "return home"). Die, plug and screwdriver = the pick-and-place ladder with the place given by a marker box of
 the container (the cup's inside, the plug's colour compartment, the case tray); the nut = the tube ladder on the holder's pin.
@@ -291,10 +291,17 @@ _SMALL_LAYOUTS = {
 }
 # Start levels (2026-11-26, scripts/sim_builders/small_objects/build_small_starts.py): every layout also with the arm starting near
 # its first object (on top of it, or close / midway to one side) and moving toward it (tier ``small_near``), and so with the wrist turned 45 deg (``small_turned``); the scene file carries the
-# start pose (``start_deg``). SMALL_LAYOUTS = the 12 single-object layouts x 3 starts (36 scenes, ~60 min on Spark); SMALL_ALL_LAYOUTS = all 48 including multi-object.
+# start pose (``start_deg``). SMALL_LAYOUTS = 16-scene core set for 8-seed per-checkpoint eval (1 park + 2 near + 1 turned per family, 305 sim-s/pass -> ~124 min at 8 seeds on Spark);
+# SMALL_FULL_LAYOUTS = all 36 single-object scenes (12 base x 3 starts); SMALL_ALL_LAYOUTS = all 48 including multi-object.
 TASKS.update({name + level: _small_task(*objects, tier="small" + level) for name, objects in _SMALL_LAYOUTS.items() for level in ("", "_near", "_turned")})
 SMALL_ALL_LAYOUTS = tuple(name for name, task in TASKS.items() if task.tier.startswith("small"))
-SMALL_LAYOUTS = tuple(name + level for name, objects in _SMALL_LAYOUTS.items() if len(objects) == 1 for level in ("", "_near", "_turned"))
+SMALL_FULL_LAYOUTS = tuple(name + level for name, objects in _SMALL_LAYOUTS.items() if len(objects) == 1 for level in ("", "_near", "_turned"))
+SMALL_LAYOUTS = (
+    "die_cup_across", "die_cup_across_near", "die_cup_left_near", "die_cup_across_turned",
+    "plug_box_yellow", "plug_box_yellow_near", "plug_box_red_near", "plug_box_yellow_turned",
+    "screwdriver_case_across", "screwdriver_case_across_near", "screwdriver_case_left_near", "screwdriver_case_across_turned",
+    "nut_peg_right", "nut_peg_right_near", "nut_peg_left_near", "nut_peg_right_turned",
+)
 
 
 def _choice_task(asked: str, other: str) -> Task:
@@ -363,6 +370,8 @@ def main() -> None:
         print(" ".join(eval_layouts(TUBE_START_LAYOUTS)))
     elif sys.argv[1] == "small_layouts":
         print(" ".join(eval_layouts(SMALL_LAYOUTS)))
+    elif sys.argv[1] == "small_full_layouts":
+        print(" ".join(eval_layouts(SMALL_FULL_LAYOUTS)))
     elif sys.argv[1] == "small_all_layouts":
         print(" ".join(eval_layouts(SMALL_ALL_LAYOUTS)))
     elif sys.argv[1] == "choice_layouts":

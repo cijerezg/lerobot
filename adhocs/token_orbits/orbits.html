@@ -3,13 +3,24 @@
 <head>
 <meta charset="utf-8">
 <title>Token Orbits · FLUX 3 Multi-Layer Trajectories</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cellipse cx='12' cy='12' rx='9' ry='4.5' transform='rotate(-28 12 12)' fill='none' stroke='%235eead4' stroke-width='2'/%3E%3Ccircle cx='17' cy='9' r='2.5' fill='%23fbbf24'/%3E%3C/svg%3E">
 <script type="importmap">
 {
   "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    "three": "./vendor/three.module.min.js",
+    "three/addons/controls/OrbitControls.js": "./vendor/OrbitControls.js"
   }
 }
+</script>
+<script>
+window.addEventListener("error", (ev) => {
+  const m = document.getElementById("loading-msg");
+  if (m) m.innerHTML = `<span style="color:#ff6b81">Script error: ${ev.message}</span>`;
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  const m = document.getElementById("loading-msg");
+  if (m) m.innerHTML = `<span style="color:#ff6b81">Error: ${ev.reason?.message || ev.reason}</span>`;
+});
 </script>
 <style>
   :root {
@@ -722,10 +733,16 @@
         <button data-val="token">Token</button>
         <button data-val="clip">Episode</button>
       </div>
+      <div class="seg" id="seg-smooth" style="margin-top:6px;" title="Temporal trajectory smoothing along each clip">
+        <button data-val="0">Raw</button>
+        <button data-val="1" class="on">Smooth</button>
+        <button data-val="2">Silk</button>
+      </div>
       <div class="switches-row">
-        <label class="sw" id="sw-trail"><i></i>Comet Trail Only</label>
+        <label class="sw on" id="sw-fan" title="Give each tracked token its own pedestal so multi-cycle loops never tangle across tokens"><i></i>Fan Tokens</label>
+        <label class="sw" id="sw-trail"><i></i>Comet Only</label>
         <label class="sw" id="sw-cloud"><i></i>Ghost Cloud</label>
-        <label class="sw on" id="sw-markers"><i></i>Grasp/Release Dots</label>
+        <label class="sw on" id="sw-markers"><i></i>Phase Beads</label>
       </div>
     </section>
 
@@ -889,6 +906,8 @@ const state = {
 
   spaceMode: "orbit",     // 'orbit' | 'stream' | 'cloud'
   colorMode: "phase",     // 'phase' | 'cyc12' | 'token' | 'clip'
+  smoothLevel: "1",       // '0' = Raw, '1' = Smooth, '2' = Silk
+  fanTokens: true,
   trailOnly: false,
   showCloud: false,
   showMarkers: true,
@@ -925,12 +944,20 @@ const cvTop = document.getElementById("cv-top");
 const cvWrist = document.getElementById("cv-wrist");
 const cvDepth = document.getElementById("cv-depth");
 
-// ── Three.js Multi-Viewport Setup ──
-const renderer = new THREE.WebGLRenderer({ canvas: elCanvas, antialias: true, powerPreference: "high-performance" });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.setScissorTest(true);
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.08;
+// ── Three.js Multi-Viewport Setup (with automatic Canvas2D 3D fallback if browser WebGL is disabled) ──
+let renderer = null;
+let ctx2d = null;
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+try {
+  renderer = new THREE.WebGLRenderer({ canvas: elCanvas, antialias: true });
+  renderer.setPixelRatio(dpr);
+  renderer.setScissorTest(true);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.08;
+} catch (webglErr) {
+  console.warn("[token_orbits] WebGL unavailable in browser, using Canvas2D 3D engine:", webglErr);
+  ctx2d = elCanvas.getContext("2d");
+}
 
 const glowTex = makeGlowTexture();
 const panels = []; // { scene, camera, controls, pathGroup, headGroup, cloudPoints, cellEl, statsEl }
@@ -985,7 +1012,7 @@ function initPanels() {
       <div class="layer-hud">
         <div class="layer-badge" title="Click to expand / restore panel (key ${l + 1})">
           <span class="stage-dot" style="background:${dotColor};box-shadow:0 0 7px ${dotColor}"></span>
-          <span>${lDesc.label}</span>
+          <span>${lDesc.label} ⤢</span>
         </div>
         <div class="layer-stats" title="Click to expand / restore"></div>
       </div>
@@ -995,8 +1022,12 @@ function initPanels() {
       e.stopPropagation();
       setExpandedLayer(state.expandedLayer === l ? -1 : l);
     };
-    cell.querySelector(".layer-badge").addEventListener("click", toggleExpand);
-    cell.querySelector(".layer-stats").addEventListener("click", toggleExpand);
+    const badgeEl = cell.querySelector(".layer-badge");
+    const statsEl = cell.querySelector(".layer-stats");
+    badgeEl.addEventListener("pointerdown", e => e.stopPropagation());
+    statsEl.addEventListener("pointerdown", e => e.stopPropagation());
+    badgeEl.addEventListener("click", toggleExpand);
+    statsEl.addEventListener("click", toggleExpand);
     cell.addEventListener("dblclick", toggleExpand);
     elPanelGrid.appendChild(cell);
 
@@ -1009,8 +1040,8 @@ function initPanels() {
     scene.add(ambient, keyLight, rimLight);
     scene.add(buildReferenceCage());
 
-    const camera = new THREE.PerspectiveCamera(38, 1.2, 0.05, 60);
-    camera.position.set(2.35, 1.55, 2.55);
+    const camera = new THREE.PerspectiveCamera(36, 1.2, 0.05, 80);
+    camera.position.set(0.0, 2.65, 5.85);
 
     const controls = new OrbitControls(camera, cell);
     controls.enableDamping = true;
@@ -1089,7 +1120,7 @@ function setExpandedLayer(l) {
   panels.forEach((p, idx) => {
     p.cellEl.classList.toggle("hidden", l >= 0 && idx !== l);
     const badgeSpan = p.cellEl.querySelector(".layer-badge span:last-child");
-    badgeSpan.textContent = (l === idx) ? `${state.meta.layers[idx].label}  [Esc / Click to Grid]` : state.meta.layers[idx].label;
+    badgeSpan.textContent = (l === idx) ? `${state.meta.layers[idx].label}  [Esc / Grid]` : `${state.meta.layers[idx].label} ⤢`;
   });
 }
 
@@ -1128,12 +1159,45 @@ function stepColor(stepObj, tokEntry, clipObj) {
   return new THREE.Color(clipObj.color);
 }
 
+// Gaussian-weighted temporal smoothing of 3D point sequence (preserves endpoints & loop geometry)
+function smoothPoints(pts, level) {
+  const passes = level === "2" ? 4 : (level === "1" ? 2 : 0);
+  if (passes === 0 || pts.length < 4) return pts;
+  let cur = pts;
+  for (let p = 0; p < passes; p++) {
+    const next = cur.map(v => v.clone());
+    for (let i = 1; i < cur.length - 1; i++) {
+      next[i].set(
+        0.22 * cur[i - 1].x + 0.56 * cur[i].x + 0.22 * cur[i + 1].x,
+        0.22 * cur[i - 1].y + 0.56 * cur[i].y + 0.22 * cur[i + 1].y,
+        0.22 * cur[i - 1].z + 0.56 * cur[i].z + 0.22 * cur[i + 1].z,
+      );
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+function makeTokenPedestalRing(offsetVec, hexCol) {
+  const pts = [];
+  const segs = 48;
+  for (let i = 0; i <= segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    pts.push(new THREE.Vector3(offsetVec.x + Math.cos(a) * 0.56, offsetVec.y, offsetVec.z + Math.sin(a) * 0.56));
+  }
+  const geo = new THREE.BufferGeometry().setFromPoints(pts);
+  const mat = new THREE.LineBasicMaterial({ color: new THREE.Color(hexCol), transparent: true, opacity: 0.28 });
+  return new THREE.Line(geo, mat);
+}
+
 // ── Build Smooth 3D Tube Ribbons Across All 6 Layers ──
 function rebuildTrajectories() {
   if (!state.meta) return;
   const activeTokens = state.pickedTokens.filter(t => !t.muted);
   const activeClips = state.meta.clips.filter(c => state.activeClips.has(c.id));
   const { N } = state.meta.dims;
+  const useFan = state.fanTokens && state.spaceMode === "orbit" && activeTokens.length > 1;
+  const fanSpacing = activeTokens.length <= 3 ? 1.42 : 1.12;
 
   for (let l = 0; l < panels.length; l++) {
     const p = panels[l];
@@ -1155,17 +1219,33 @@ function rebuildTrajectories() {
       p.statsEl.textContent = `cloud ${Math.round(state.meta.layers[l].cloud_share * 100)}%`;
     }
 
+    p.pedestals = [];
+    // Subtle per-token pedestal rings when Fan Tokens is active
+    if (useFan) {
+      activeTokens.forEach((tk, tIdx) => {
+        const off = new THREE.Vector3((tIdx - (activeTokens.length - 1) / 2) * fanSpacing, 0, 0);
+        p.pathGroup.add(makeTokenPedestalRing(off, tk.color));
+        p.pedestals.push({ off, color: tk.color });
+      });
+    }
+
     for (const clip of activeClips) {
       const nSteps = clip.num_steps;
       if (nSteps < 2) continue;
       const isFocusedClip = (clip.id === state.focusedClipId);
 
-      for (const tk of activeTokens) {
+      for (let tIdx = 0; tIdx < activeTokens.length; tIdx++) {
+        const tk = activeTokens[tIdx];
+        const offsetX = useFan ? (tIdx - (activeTokens.length - 1) / 2) * fanSpacing : 0.0;
+        const scaleFactor = useFan ? 0.58 : 0.88;
+
         const rawPts = [];
         let maxDist = 0;
         const p0 = new THREE.Vector3();
         for (let s = 0; s < nSteps; s++) {
           const v = getXYZ(state.spaceMode, l, clip.frame_offset + s, tk.id, new THREE.Vector3());
+          v.multiplyScalar(scaleFactor);
+          v.x += offsetX;
           if (s === 0) p0.copy(v);
           else maxDist = Math.max(maxDist, v.distanceTo(p0));
           rawPts.push(v);
@@ -1173,33 +1253,34 @@ function rebuildTrajectories() {
 
         // Stationary token at this layer (e.g. seed noise action token in modality-isolated blocks!)
         if (maxDist < 1e-3) {
-          const dotGeo = new THREE.OctahedronGeometry(0.055, 1);
+          const dotGeo = new THREE.OctahedronGeometry(0.05, 1);
           const c = stepColor(clip.steps[0], tk, clip);
           const dotMat = new THREE.MeshStandardMaterial({
             color: c,
             emissive: c,
-            emissiveIntensity: 0.55,
+            emissiveIntensity: 0.6,
             roughness: 0.25,
           });
           const dotMesh = new THREE.Mesh(dotGeo, dotMat);
           dotMesh.position.copy(rawPts[0]);
           p.pathGroup.add(dotMesh);
 
-          // Moving head stays on stationary point
           const headSprite = new THREE.Sprite(
             new THREE.SpriteMaterial({ map: glowTex, color: c, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false })
           );
-          headSprite.scale.setScalar(0.18);
+          headSprite.scale.setScalar(0.16);
           headSprite.position.copy(rawPts[0]);
           p.headGroup.add(headSprite);
           p.curves.push({ stationary: true, pos: rawPts[0], headSprite, tubeGeo: null, clip, tk });
           continue;
         }
 
+        const smoothedPts = smoothPoints(rawPts, state.smoothLevel);
+
         // Smooth Catmull-Rom 3D spline with vertex colors
-        const curve = new THREE.CatmullRomCurve3(rawPts, false, "centripetal", 0.35);
-        const tubularSegments = Math.max(nSteps * 3, 48);
-        const radius = isFocusedClip ? 0.022 : 0.015;
+        const curve = new THREE.CatmullRomCurve3(smoothedPts, false, "centripetal", 0.45);
+        const tubularSegments = Math.max(nSteps * 3, 56);
+        const radius = isFocusedClip ? 0.014 : 0.0095;
         const radialSegments = 7;
         const tubeGeo = new THREE.TubeGeometry(curve, tubularSegments, radius, radialSegments, false);
 
@@ -1245,6 +1326,7 @@ function rebuildTrajectories() {
         p.pathGroup.add(tubeMesh);
 
         // Phase transition beads (Grasp onset = gold sphere, Release onset = mint diamond)
+        const markers = [];
         if (state.showMarkers) {
           for (let s = 1; s < nSteps; s++) {
             const prevPh = clip.steps[s - 1].phase;
@@ -1261,8 +1343,9 @@ function rebuildTrajectories() {
                 roughness: 0.2,
               });
               const mMesh = new THREE.Mesh(mGeo, mMat);
-              mMesh.position.copy(rawPts[s]);
+              mMesh.position.copy(smoothedPts[s]);
               p.pathGroup.add(mMesh);
+              markers.push({ pos: smoothedPts[s], kind: curPh, color: mCol.getStyle(), focused: isFocusedClip });
             }
           }
         }
@@ -1285,9 +1368,25 @@ function rebuildTrajectories() {
         headHalo.scale.setScalar(isFocusedClip ? 0.27 : 0.19);
         p.headGroup.add(headCore, headHalo);
 
+        // Pre-sample 2D-fallback polyline points + CSS colors for zero-WebGL rendering
+        const nSample2D = Math.max(nSteps * 2, 72);
+        const pts2D = curve.getPoints(nSample2D);
+        const cols2D = [];
+        for (let seg = 0; seg <= nSample2D; seg++) {
+          const uSeg = seg / nSample2D;
+          const ex = uSeg * (nSteps - 1);
+          const s0 = Math.floor(ex), s1 = Math.min(s0 + 1, nSteps - 1);
+          tmpCol.copy(stepColor(clip.steps[s0], tk, clip)).lerp(stepColor(clip.steps[s1], tk, clip), ex - s0);
+          cols2D.push(tmpCol.getStyle());
+        }
+
         p.curves.push({
           stationary: false,
           curve,
+          pts2D,
+          cols2D,
+          markers,
+          isFocusedClip,
           tubeGeo,
           tubularSegments,
           radialSegments,
@@ -1771,6 +1870,7 @@ function bindControls() {
   };
   bindSeg("seg-space", "spaceMode");
   bindSeg("seg-color", "colorMode");
+  bindSeg("seg-smooth", "smoothLevel");
 
   const bindSwitch = (id, key, after) => {
     const el = document.getElementById(id);
@@ -1781,6 +1881,7 @@ function bindControls() {
       after();
     });
   };
+  bindSwitch("sw-fan", "fanTokens", () => rebuildTrajectories());
   bindSwitch("sw-trail", "trailOnly", () => rebuildTrajectories());
   bindSwitch("sw-markers", "showMarkers", () => rebuildTrajectories());
   bindSwitch("sw-cloud", "showCloud", () => {
@@ -1826,7 +1927,7 @@ function bindControls() {
 
   document.getElementById("btn-reset").addEventListener("click", () => {
     panels.forEach(p => {
-      p.camera.position.set(2.35, 1.55, 2.55);
+      p.camera.position.set(0.0, 2.65, 5.85);
       p.controls.target.set(0, 0, 0);
       p.controls.update();
     });
@@ -1866,7 +1967,198 @@ function bindControls() {
   });
 }
 
-// ── Render Loop (Single Shared WebGL Canvas with Scissor Viewports) ──
+// Project world Vector3 -> panel pixel { x, y, z (NDC depth), dist, behind }
+const _projV = new THREE.Vector3();
+function projectToPanel(worldVec, camera, vx, vyTop, vw, vh) {
+  _projV.copy(worldVec).project(camera);
+  return {
+    x: vx + (_projV.x * 0.5 + 0.5) * vw,
+    y: vyTop + (-_projV.y * 0.5 + 0.5) * vh,
+    z: _projV.z,
+    behind: _projV.z > 1.0 || _projV.z < -1.0,
+    dist: Math.max(0.4, camera.position.distanceTo(worldVec)),
+  };
+}
+
+function renderPanelCanvas2D(ctx, p, vx, vyTop, vw, vh) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(vx, vyTop, vw, vh);
+  ctx.clip();
+
+  const cam = p.camera;
+  cam.updateMatrixWorld();
+
+  // 1. Subtle XYZ origin axes + equatorial ring
+  ctx.lineWidth = 1.0;
+  ctx.strokeStyle = "rgba(51, 65, 92, 0.42)";
+  const ax = 1.35;
+  const axes = [
+    [new THREE.Vector3(-ax,0,0), new THREE.Vector3(ax,0,0)],
+    [new THREE.Vector3(0,-ax,0), new THREE.Vector3(0,ax,0)],
+    [new THREE.Vector3(0,0,-ax), new THREE.Vector3(0,0,ax)],
+  ];
+  for (const [a, b] of axes) {
+    const pa = projectToPanel(a, cam, vx, vyTop, vw, vh);
+    const pb = projectToPanel(b, cam, vx, vyTop, vw, vh);
+    if (!pa.behind && !pb.behind) {
+      ctx.beginPath(); ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y); ctx.stroke();
+    }
+  }
+
+  const drawRing3D = (cx, cz, rad, strokeCss) => {
+    ctx.strokeStyle = strokeCss;
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i <= 48; i++) {
+      const ang = (i / 48) * Math.PI * 2;
+      const pr = projectToPanel(new THREE.Vector3(cx + Math.cos(ang) * rad, 0, cz + Math.sin(ang) * rad), cam, vx, vyTop, vw, vh);
+      if (pr.behind) continue;
+      if (!started) { ctx.moveTo(pr.x, pr.y); started = true; }
+      else ctx.lineTo(pr.x, pr.y);
+    }
+    ctx.stroke();
+  };
+  drawRing3D(0, 0, 1.0, "rgba(43, 57, 82, 0.36)");
+  if (p.pedestals) {
+    for (const ped of p.pedestals) {
+      drawRing3D(ped.off.x, ped.off.z, 0.56, ped.color + "48");
+    }
+  }
+
+  // 2. Optional Ghost Cloud
+  if (state.showCloud) {
+    const posAttr = p.cloudPoints.geometry.attributes.position;
+    const colAttr = p.cloudPoints.geometry.attributes.color;
+    for (let i = 0; i < posAttr.count; i++) {
+      const pr = projectToPanel(new THREE.Vector3(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i)), cam, vx, vyTop, vw, vh);
+      if (pr.behind) continue;
+      const r = Math.round(colAttr.getX(i) * 255), g = Math.round(colAttr.getY(i) * 255), b = Math.round(colAttr.getZ(i) * 255);
+      ctx.fillStyle = `rgba(${r},${g},${b},0.26)`;
+      ctx.fillRect(pr.x - 1.3, pr.y - 1.3, 2.6, 2.6);
+    }
+  }
+
+  // 3. Collect all depth-sorted 3D segments, beads, and comet heads
+  const drawList = [];
+  const u = Math.max(0, Math.min(1, state.progress));
+
+  for (const item of p.curves) {
+    if (item.stationary) {
+      const pr = projectToPanel(item.pos, cam, vx, vyTop, vw, vh);
+      if (!pr.behind) {
+        const col = stepColor(item.clip.steps[0], item.tk, item.clip).getStyle();
+        drawList.push({ z: pr.z, kind: "head", x: pr.x, y: pr.y, r: 5.5, col, focused: true });
+      }
+      continue;
+    }
+
+    const pts = item.pts2D;
+    const maxSeg = state.trailOnly ? Math.max(1, Math.round(u * (pts.length - 1))) : (pts.length - 1);
+    const baseW = item.isFocusedClip ? 15.5 : 10.5;
+    const alpha = item.isFocusedClip ? 0.95 : 0.62;
+
+    let prev = projectToPanel(pts[0], cam, vx, vyTop, vw, vh);
+    for (let i = 1; i <= maxSeg; i++) {
+      const cur = projectToPanel(pts[i], cam, vx, vyTop, vw, vh);
+      if (!prev.behind && !cur.behind) {
+        drawList.push({
+          z: (prev.z + cur.z) * 0.5,
+          kind: "seg",
+          x0: prev.x, y0: prev.y,
+          x1: cur.x, y1: cur.y,
+          w: Math.max(1.2, Math.min(4.8, baseW / ((prev.dist + cur.dist) * 0.5))),
+          col: item.cols2D[i],
+          alpha,
+        });
+      }
+      prev = cur;
+    }
+
+    if (state.showMarkers && item.markers) {
+      for (const mk of item.markers) {
+        const pm = projectToPanel(mk.pos, cam, vx, vyTop, vw, vh);
+        if (!pm.behind) {
+          drawList.push({
+            z: pm.z - 0.0002,
+            kind: mk.kind,
+            x: pm.x, y: pm.y,
+            r: Math.max(2.6, (mk.focused ? 24 : 17) / pm.dist),
+            col: mk.color,
+          });
+        }
+      }
+    }
+
+    const headWorld = item.headCore.position;
+    const ph = projectToPanel(headWorld, cam, vx, vyTop, vw, vh);
+    if (!ph.behind) {
+      const sIdx = Math.min(item.clip.num_steps - 1, Math.floor(u * (item.clip.num_steps - 1)));
+      const hCol = stepColor(item.clip.steps[sIdx], item.tk, item.clip).getStyle();
+      drawList.push({
+        z: ph.z - 0.0005,
+        kind: "head",
+        x: ph.x, y: ph.y,
+        r: Math.max(3.2, (item.isFocusedClip ? 28 : 20) / ph.dist),
+        col: hCol,
+        focused: item.isFocusedClip,
+      });
+    }
+  }
+
+  // Painter's algorithm: far (larger NDC z) to near (smaller NDC z)
+  drawList.sort((a, b) => b.z - a.z);
+  ctx.lineCap = "round";
+
+  for (const d of drawList) {
+    if (d.kind === "seg") {
+      ctx.globalAlpha = d.alpha;
+      ctx.strokeStyle = d.col;
+      ctx.lineWidth = d.w;
+      ctx.beginPath();
+      ctx.moveTo(d.x0, d.y0);
+      ctx.lineTo(d.x1, d.y1);
+      ctx.stroke();
+    } else if (d.kind === "grasp") {
+      ctx.globalAlpha = 0.95;
+      ctx.fillStyle = d.col;
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (d.kind === "release") {
+      ctx.globalAlpha = 0.95;
+      ctx.fillStyle = d.col;
+      ctx.beginPath();
+      ctx.moveTo(d.x, d.y - d.r * 1.15);
+      ctx.lineTo(d.x + d.r * 1.15, d.y);
+      ctx.lineTo(d.x, d.y + d.r * 1.15);
+      ctx.lineTo(d.x - d.r * 1.15, d.y);
+      ctx.closePath();
+      ctx.fill();
+    } else if (d.kind === "head") {
+      ctx.globalAlpha = 1.0;
+      const haloR = d.r * 3.2;
+      const grad = ctx.createRadialGradient(d.x, d.y, d.r * 0.2, d.x, d.y, haloR);
+      grad.addColorStop(0.0, "#ffffff");
+      grad.addColorStop(0.28, d.col);
+      grad.addColorStop(1.0, "rgba(0,0,0,0)");
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, haloR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r * 0.65, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+// ── Render Loop (WebGL Scissor Viewports OR Automatic Zero-WebGL Canvas2D 3D Engine) ──
 function animate(nowMs) {
   requestAnimationFrame(animate);
   const dt = Math.min(0.08, (nowMs - state.lastTickMs) / 1000.0);
@@ -1893,34 +2185,57 @@ function animate(nowMs) {
     syncingControls = false;
   }
 
-  // Resize WebGL canvas if stage changed
   const stageRect = elStageWrap.getBoundingClientRect();
   const w = Math.floor(stageRect.width);
   const h = Math.floor(stageRect.height);
-  if (elCanvas.width !== Math.floor(w * renderer.getPixelRatio()) || elCanvas.height !== Math.floor(h * renderer.getPixelRatio())) {
-    renderer.setSize(w, h, false);
-  }
 
-  renderer.setScissorTest(false);
-  renderer.setClearColor(0x07090e, 0);
-  renderer.clear();
-  renderer.setScissorTest(true);
+  if (renderer) {
+    if (elCanvas.width !== Math.floor(w * renderer.getPixelRatio()) || elCanvas.height !== Math.floor(h * renderer.getPixelRatio())) {
+      renderer.setSize(w, h, false);
+    }
+    renderer.setScissorTest(false);
+    renderer.setClearColor(0x07090e, 0);
+    renderer.clear();
+    renderer.setScissorTest(true);
 
-  for (const p of panels) {
-    if (p.cellEl.classList.contains("hidden")) continue;
-    p.controls.update();
-    const r = p.cellEl.getBoundingClientRect();
-    const vx = r.left - stageRect.left;
-    const vy = stageRect.bottom - r.bottom;
-    const vw = r.width;
-    const vh = r.height;
-    if (vw <= 2 || vh <= 2) continue;
+    for (const p of panels) {
+      if (p.cellEl.classList.contains("hidden")) continue;
+      p.controls.update();
+      const r = p.cellEl.getBoundingClientRect();
+      const vx = r.left - stageRect.left;
+      const vy = stageRect.bottom - r.bottom;
+      const vw = r.width, vh = r.height;
+      if (vw <= 2 || vh <= 2) continue;
 
-    p.camera.aspect = vw / vh;
-    p.camera.updateProjectionMatrix();
-    renderer.setViewport(vx, vy, vw, vh);
-    renderer.setScissor(vx, vy, vw, vh);
-    renderer.render(p.scene, p.camera);
+      p.camera.aspect = vw / vh;
+      p.camera.zoom = Math.min(1.18, Math.max(0.78, (vw / vh) * 0.92));
+      p.camera.updateProjectionMatrix();
+      renderer.setViewport(vx, vy, vw, vh);
+      renderer.setScissor(vx, vy, vw, vh);
+      renderer.render(p.scene, p.camera);
+    }
+  } else if (ctx2d) {
+    if (elCanvas.width !== Math.floor(w * dpr) || elCanvas.height !== Math.floor(h * dpr)) {
+      elCanvas.width = Math.floor(w * dpr);
+      elCanvas.height = Math.floor(h * dpr);
+    }
+    ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx2d.clearRect(0, 0, w, h);
+
+    for (const p of panels) {
+      if (p.cellEl.classList.contains("hidden")) continue;
+      p.controls.update();
+      const r = p.cellEl.getBoundingClientRect();
+      const vx = r.left - stageRect.left;
+      const vyTop = r.top - stageRect.top;
+      const vw = r.width, vh = r.height;
+      if (vw <= 2 || vh <= 2) continue;
+
+      p.camera.aspect = vw / vh;
+      p.camera.zoom = Math.min(1.18, Math.max(0.78, (vw / vh) * 0.92));
+      p.camera.updateProjectionMatrix();
+      renderPanelCanvas2D(ctx2d, p, vx, vyTop, vw, vh);
+    }
   }
 }
 

@@ -162,6 +162,7 @@ def _compute_ambiguity_stats(
     return {
         "id": entry["id"],
         "regime": entry["regime"],
+        "category": entry.get("category", entry["object"]),
         "object": entry["object"],
         "n_candidates": m,
         "n_seeds": k,
@@ -373,9 +374,9 @@ def _format_summary_markdown(
             "| :--- | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
-    for obj in ("nut", "die", "red plug"):
+    for cat in ("nut", "die", "plug"):
         for reg in ("many", "single"):
-            rows = [s for s in stats_list if s["object"] == obj and s["regime"] == reg]
+            rows = [s for s in stats_list if s.get("category", s["object"]) == cat and s["regime"] == reg]
             if not rows:
                 continue
             ts = float(np.mean([r["terminal_spread_mm"] for r in rows]))
@@ -384,7 +385,7 @@ def _format_summary_markdown(
             dh_xy = float(np.mean([r["distinct_cands_hit_xy"] for r in rows]))
             dh_ray = float(np.mean([r["distinct_cands_hit_ray12deg"] for r in rows]))
             lines.append(
-                f"| `{obj}` | **{reg.upper()}** | `{ts:.1f}` | `{af:.1f}°` | `{hr * 100:.1f}%` | `{dh_xy:.2f}` / `{dh_ray:.2f}` |"
+                f"| `{cat}` | **{reg.upper()}** | `{ts:.1f}` | `{af:.1f}°` | `{hr * 100:.1f}%` | `{dh_xy:.2f}` / `{dh_ray:.2f}` |"
             )
     lines.append("")
     return "\n".join(lines)

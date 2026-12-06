@@ -252,3 +252,128 @@ def test_step_reward_stage_gating_and_rescore(tmp_path: Path) -> None:
     assert scored[3]["lift"] > 0.0 and scored[3]["reach"] == 0.0 and scored[3]["move"] == 0.0
     assert scored[4]["move"] > 0.0
     assert scored[5]["place"] == PLACED and scored[5]["done"] and scored[5]["success"]
+
+
+def test_multi_seed_variance_card_and_posthoc_sim_stats(tmp_path: Path) -> None:
+    import math
+
+    from lerobot.probes.sim_stats import benjamini_hochberg, compare_binary_counts, compare_sim_summaries, compare_two_samples
+    from lerobot.scripts.compare_sim_stats import format_comparison_markdown, resolve_sim_summary
+
+    # 1. Exact 8-vs-8 non-overlapping permutation p-value = 2 / (16 choose 8) = 2 / 12870
+    cmp_clean = compare_two_samples(
+        [-1.0, -0.9, -1.1, -1.05, -0.95, -1.02, -0.98, -1.01],
+        [3.1, 3.3, 3.0, 3.2, 3.15, 3.25, 3.05, 3.18],
+    )
+    assert cmp_clean["p_perm"] == round(2.0 / math.comb(16, 8), 6)
+    assert cmp_clean["wins"] == 64 and cmp_clean["losses"] == 0 and cmp_clean["win_prob"] == 1.0
+    assert cmp_clean["t_welch"] > 50.0 and cmp_clean["p_welch"] < 1e-6
+
+    # 2. Moderated Welch-t tames accidental tiny-SD blowups when prior_var reflects true tier noise
+    cmp_tiny_sd = compare_two_samples(
+        [-1.45, -1.42, -1.40, -1.43],
+        [-1.25, -1.22, -1.20, -1.23],
+        prior_var=2.25,
+        prior_df=1.0,
+    )
+    assert cmp_tiny_sd["p_welch"] < 0.001
+    assert cmp_tiny_sd["p_mod"] > 0.40  # regularized against tier variance -> not a false alarm
+
+    # 3. Fisher exact 1/8 -> 6/8 lifts is < 0.05 (whereas 1/4 -> 4/4 is > 0.10)
+    assert compare_binary_counts(1, 8, 6, 8)["p_fisher"] < 0.05
+    assert compare_binary_counts(1, 4, 4, 4)["p_fisher"] > 0.10
+
+    # 4. Benjamini-Hochberg preserves None and monotone order
+    q = benjamini_hochberg([0.002, None, 0.04, 0.20])
+    assert q[1] is None and q[0] < q[2] < q[3]
+
+    # 5. End-to-end 8-seed summary + rl_card.png + /api/sim-stats + compare_sim_stats resolver
+    def _make_8seed_step(run_root: Path, step: int, lift_k_near: int, base_ret: float) -> Path:
+        sim_dir = run_root / "validation" / f"step_{step:08d}" / "sim"
+        for layout, is_near in (("plug_box_yellow_p1", False), ("plug_box_yellow_near_p1", True)):
+            ldir = sim_dir / layout
+            (ldir / "videos").mkdir(parents=True)
+            events = []
+            for ep in range(8):
+                lifted = is_near and (ep < lift_k_near)
+                ret_v = (3.2 + 0.1 * ep) if lifted else (base_ret - 0.15 * ep)
+                rl = {
+                    "ret": ret_v,
+                    "return_per_obj": ret_v,
+                    "rate_per_s": ret_v / 15.0,
+                    "time": 0.0,
+                    "reach": -0.2 if lifted else ret_v,
+                    "bonus": (ret_v + 0.2) if lifted else 0.0,
+                    "contact": 1.2 if lifted else 0.0,
+                    "lift": 1.4 if lifted else 0.0,
+                    "move": 0.8 if lifted else 0.0,
+                    "place": 0.0,
+                    "progress": ret_v,
+                    "progress_per_obj": ret_v,
+                    "cost": -0.2 if lifted else ret_v,
+                    "cost_per_s": -0.01,
+                    "torque": 0.0,
+                    "table": 0.0,
+                    "drop": 0.0,
+                    "potential0": 0.05,
+                    "end_potential": 0.6 if lifted else 0.05,
+                    "peak_potential": 0.6 if lifted else 0.1,
+                    "placed_fraction": 0.0,
+                    "drops": 0.0,
+                    "off_desk": 0.0,
+                    "seconds": 15.0,
+                    "min_d_tip_cm": 1.2 if lifted else (4.5 + 0.2 * ep),
+                    "mean_d_tip_cm": 3.0 if lifted else 8.0,
+                    "end_d_tip_cm": 2.0 if lifted else 9.0,
+                    "contact_s": 5.0 if lifted else 0.0,
+                    "lifted_s": 3.5 if lifted else 0.0,
+                    "max_lift_cm": 5.2 if lifted else 0.0,
+                    "min_d_goal_cm": 8.0,
+                    "max_table_n": 2.0,
+                    "table_contact_s": 0.1,
+                    "max_torque_x_threshold": 0.3,
+                }
+                events.append(
+                    {
+                        "episode": ep,
+                        "success": False,
+                        "reward": 0.4 if lifted else 0.1,
+                        "stage": "lifted" if lifted else "approach",
+                        "events": [{"t": 2.0, "cursor": 2 if lifted else 1, "why": "stage"}],
+                        "rl": rl,
+                    }
+                )
+            (ldir / "subtask_events.json").write_text(json.dumps(events))
+        _run_summary(sim_dir)
+        return sim_dir
+
+    run_dir = tmp_path / "exp"
+    sim_400 = _make_8seed_step(run_dir, 400, lift_k_near=1, base_ret=-1.2)
+    sim_800 = _make_8seed_step(run_dir, 800, lift_k_near=7, base_ret=-1.1)
+
+    assert (sim_800 / "rl_card.png").is_file()
+    sum_800 = json.loads((sim_800 / "summary.json").read_text())
+    near_layout = sum_800["layouts"]["plug_box_yellow_near"]
+    assert near_layout["episodes"] == 8 and near_layout["lift_count"] == 7
+    assert len(near_layout["rl_seeds"]) == 8
+    assert sum_800["rl"]["se"]["mean"]["ret"] > 0.0
+    assert "±" in (sim_800 / "summary.md").read_text()
+
+    resolved_400, lbl_400 = resolve_sim_summary(run_dir / "validation" / "step_00000400")
+    assert resolved_400 == sim_400 / "summary.json" and lbl_400 == "exp@400"
+    rep = compare_sim_summaries(json.loads(resolved_400.read_text()), sum_800, metric="ret")
+    near_row = next(s for s in rep["scenes"] if s["scene"] == "plug_box_yellow_near")
+    assert near_row["lift"]["k_a"] == 1 and near_row["lift"]["k_b"] == 7
+    assert near_row["lift"]["p_fisher"] < 0.02
+    assert near_row["p_perm"] < 0.02 and near_row["q_perm"] < 0.05
+    md = format_comparison_markdown(rep, label_a=lbl_400, label_b="exp@800")
+    assert "plug_box_yellow_near" in md and "1/8→7/8" in md
+
+    sources = resolve_compare_sources([run_dir / "validation" / "step_00000400", run_dir / "validation" / "step_00000800"])
+    server, base = _serve(make_compare_handler(sources))
+    try:
+        api_rep = json.loads(urlopen(f"{base}/api/sim-stats?probe=sim&base=0&step_base=400&other=1&step_other=800&metric=ret").read())
+        assert api_rep["overall"]["n_scenes"] == 2
+        assert next(s for s in api_rep["scenes"] if s["scene"] == "plug_box_yellow_near")["p_perm"] == near_row["p_perm"]
+    finally:
+        server.shutdown()

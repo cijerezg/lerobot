@@ -105,9 +105,13 @@ uv run python -m lerobot.rl.inference_async --config_path=config_rl.yaml
 MUJOCO_GL=egl uv run python -m lerobot.rl.inference_async --config_path=config_rl_sim.yaml [--env.robot.scene=twin_l1_tape_basket_right_p1]
 uv run rerun "$(ls -dt outputs/train/$(date +%F)/*rebot-sim-nail* | head -1)/rerun.rrd"
 
-Every layout on one checkpoint (what the chase runs on the DGX): `<run>/validation/step_<step>/sim/<layout>/{rerun.rrd,subtask_events.json}` + `sim/summary.md` (staged reward per episode, per-scene and per-tier means; `sim_nail/` dirs are the pre-2026-10-22 nail-only eval). `LAYOUTS="twin_l1_tape_basket_right_p1 twin_l2_pill_case_p1"` and `SIM_EVAL_ARGS="--env.robot.episodes=1 --env.processor.reset.control_time_s=20"` for a short run:
+Every layout on one checkpoint (what the chase runs on the DGX; default `small_layouts` = 16 core scenes × 8 seeds = 128 eps; pass `LAYOUTS="$(uv run python -c 'from lerobot.robots.rebot_b601_sim.tasks import main; main()' small_full_layouts)"` for all 36 single-object scenes, or `small_all_layouts` for all 48): `<run>/validation/step_<step>/sim/<layout>/{subtask_events.json,rl_rewards_ep*.json,videos/}` + `sim/{summary.md,summary.json,rl_card.png}` (per-scene means, SD/SE, seed dots, and lift counts). Locally on a fast GPU use `PARALLEL=8` (or `12`):
 
-lerobot/scripts/run_sim_eval.sh outputs/runs/<run>/checkpoints/<step>/pretrained_model
+PARALLEL=8 lerobot/scripts/run_sim_eval.sh outputs/runs/<run>/checkpoints/<step>/pretrained_model
+
+Post-hoc scene-by-scene statistical comparison between two checkpoints or runs (Welch t, empirical-Bayes moderated t, exact two-sample permutation p + BH-FDR q, seed win-loss, and Fisher exact lift p; also shown live inside `compare_probes` on the Sim tab):
+
+uv run python -m lerobot.scripts.compare_sim_stats outputs/runs/<run_a>/checkpoints/<step> outputs/runs/<run_b>/checkpoints/<step> [--metric ret] [--sort p_perm]
 
 Two checkpoints side by side in one rerun viewer (A top row, B bottom row, shared time axis: wrist, top, depth, joints, subtask events). Paths: checkpoint step dir, `validation/step_X`, `sim`, layout dir or `.rrd`; `--layout ep2` picks the layout, `--save x.rrd` writes the merged file instead of opening the viewer:
 
@@ -231,6 +235,17 @@ Uses `policy.pretrained_path` in `config_rl.yaml`. Captures separate image/state
 ```
 
 Pick a geometry (raw cosines are ~1 everywhere; robot- or episode-centered shows the structure) and a measure (cosine, L2 distance, norm ratio), an episode, then slide through frames: cameras, the within-episode matrix, the frame's profile against the background level, the ranked matches in other episodes (top 5 episodes per category) and the aligned cross-episode grid follow. The grid centers the selected frame and its match and compares the two episodes at offsets of ±Δ·span seconds (Δ 1–8 s, 11×11 or 15×15). Sampling is one frame every `repr_stride_s` (2 s); whole episodes are kept while they fit `repr_max_frames` (1600 → about 18 three-minute episodes); constant text doubles captures. `max_episodes` is per robot and counts training episodes; held-out (val) episodes go first under `repr_holdout_episodes` (default all). The report shows the stride and median gap. Changing the stride or frame budget needs recollection.
+
+## Token orbits (3D multi-layer token trajectories)
+
+Extracts 6 DiT layers (`L02`, `L05` own-stream + `L09`, `L16`, `L24`, `L33` joint blocks) across 629 clickable tokens (`13×13` top/wrist/depth patches, 6-step `pos/vel/torque` state, 60-step action chunk, prompt text, history/future video) over curated 1-cycle and 2-cycle `approach → grasp → move → release` clips (`lerobot/adhocs/token_orbits/clips.json`), writing a self-contained bundle to `outputs/analysis/token_orbits/latest` (`lerobot/adhocs/token_orbits/README.md`). Viewer serves at http://127.0.0.1:8774 with zero GPU usage.
+
+```bash
+uv run python lerobot/adhocs/token_orbits/extract.py \
+    --checkpoint outputs/runs/rebot-flux3-tidy-20261204/checkpoints/001400/pretrained_model
+# Optional flags: --out DIR, --caption-mode fixed, --sampling-step -1, --layers 1 4 8 15 23 32, --dry-run-cpu
+uv run python lerobot/adhocs/token_orbits/serve.py [--bundle outputs/analysis/token_orbits/latest] [--port 8774]
+```
 
 ## Probe compare
 

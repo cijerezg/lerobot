@@ -37,7 +37,8 @@ def main() -> None:
             super().__init__(*h_args, directory=str(bundle_dir), **h_kwargs)
 
         def do_GET(self):
-            if self.path in ("/", "/index.html", "/orbits.html") or self.path.startswith("/?"):
+            clean_path = self.path.split("?", 1)[0]
+            if clean_path in ("/", "/index.html", "/orbits.html"):
                 data = HTML_PATH.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -46,6 +47,16 @@ def main() -> None:
                 self.end_headers()
                 self.wfile.write(data)
                 return
+            if clean_path.startswith("/vendor/"):
+                vfile = HERE / clean_path.lstrip("/")
+                if vfile.is_file():
+                    data = vfile.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
             return super().do_GET()
 
         def log_message(self, fmt, *log_args):
