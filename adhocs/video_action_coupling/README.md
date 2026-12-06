@@ -7,6 +7,13 @@ Tests causal cross-modal coupling in FLUX 3 (`flux3_rl`) across 20 strictly out-
 
 ## Run
 
+1. Interactive 3D Plotly + Synced MP4 Explorer (`index.html`):
+```bash
+uv run python lerobot/adhocs/video_action_coupling/build_explorer.py \
+    --checkpoint outputs/runs/rebot-flux3-tidy-20261204/checkpoints/001400/pretrained_model
+```
+
+2. Full 8-seed quantitative sweep (`summary.json` / `summary.md`):
 ```bash
 uv run python lerobot/adhocs/video_action_coupling/run.py \
     --checkpoint outputs/runs/rebot-flux3-tidy-20261204/checkpoints/001400/pretrained_model \

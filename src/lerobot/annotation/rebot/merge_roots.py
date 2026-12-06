@@ -112,7 +112,8 @@ def main():
         for e, rows in sw["episodes"].items():
             windows[str(int(e) + ep_off)] = [{**w, "from_index": w["from_index"] + frame_off, "to_index": w["to_index"] + frame_off} for w in rows]
         provenance += [{**p, "episode_index": p["episode_index"] + ep_off, "merged_from": str(r)} for p in json.loads((r / "meta/provenance.json").read_text())]
-        traces.append(np.load(r / "meta/speed_hybrid_v1_trace.npz"))
+        if (r / "meta/speed_hybrid_v1_trace.npz").exists():
+            traces.append(np.load(r / "meta/speed_hybrid_v1_trace.npz"))
         ep_off += info["total_episodes"]
         frame_off += info["total_frames"]
 
@@ -124,11 +125,13 @@ def main():
     pd.DataFrame({"task_index": range(len(tasks))}, index=pd.Index(tasks, name="task")).to_parquet(meta / "tasks.parquet")
     pd.DataFrame({"subtask_index": range(len(subtasks))}, index=pd.Index(subtasks, name="subtask")).to_parquet(meta / "subtasks.parquet")
 
-    # the trace has one entry per state transition: n - 1 per root, joined by one invalid transition across the boundary
-    gap = {k: np.full(1, np.nan if np.issubdtype(t.dtype, np.floating) else 0, dtype=t.dtype) for k in traces[0].files if (t := traces[0][k]).ndim}
-    merged = {k: np.concatenate([x for t in traces for x in (gap[k], t[k])][1:]) for k in gap}
-    np.savez_compressed(meta / "speed_hybrid_v1_trace.npz", **merged, native_rate_hz=traces[0]["native_rate_hz"])
-    assert all(len(v) == frame_off - 1 for v in merged.values())
+    if traces:
+        assert len(traces) == len(roots), "speed_hybrid_v1_trace.npz present in only some roots"
+        # the trace has one entry per state transition: n - 1 per root, joined by one invalid transition across the boundary
+        gap = {k: np.full(1, np.nan if np.issubdtype(t.dtype, np.floating) else 0, dtype=t.dtype) for k in traces[0].files if (t := traces[0][k]).ndim}
+        merged = {k: np.concatenate([x for t in traces for x in (gap[k], t[k])][1:]) for k in gap}
+        np.savez_compressed(meta / "speed_hybrid_v1_trace.npz", **merged, native_rate_hz=traces[0]["native_rate_hz"])
+        assert all(len(v) == frame_off - 1 for v in merged.values())
 
     first_sw = json.loads((roots[0] / "meta/subtask_windows.json").read_text())
     first_sw["annotator"] = [json.loads((r / "meta/subtask_windows.json").read_text())["annotator"] for r in roots]
