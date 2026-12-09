@@ -1,0 +1,46 @@
+{
+ "layout": "plug_box_blue_neutral_left_p1",
+ "tier": "small_neutral",
+ "note": "blue plug right, box left of the middle, turned a quarter; arm starts neutral_left (plug_box_blue_p1)",
+ "generator": "scripts/sim_builders/small_objects/build_small_neutral_starts.py",
+ "objects": {
+  "plug_blue": {
+   "xy": [
+    0.38,
+    -0.22
+   ],
+   "yaw_deg": -30
+  },
+  "plug_box": {
+   "xy": [
+    0.36,
+    0.08
+   ],
+   "yaw_deg": 0
+  }
+ },
+ "start": {
+  "level": "neutral_left",
+  "base": "plug_box_blue_p1",
+  "start_deg": [
+   32.0,
+   -95.0,
+   -65.0,
+   35.0,
+   0.0,
+   0.0,
+   -50.0
+  ],
+  "object": "plug_blue",
+  "neutral_pose": "neutral_left",
+  "tip_to_object_mm": 432,
+  "tip_left_of_object_mm": 424,
+  "tip_height_mm": 68,
+  "finger_tilt_deg": 22,
+  "arm_contact_mm": null,
+  "observed_state_error_deg": 0.0,
+  "object_moved_mm": 0.53,
+  "first_subtask": "approach blue plug",
+  "reward_at_start": 0.0
+ }
+}

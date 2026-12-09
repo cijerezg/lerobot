@@ -1,0 +1,46 @@
+{
+ "layout": "nut_peg_right_neutral_left_p1",
+ "tier": "small_neutral",
+ "note": "nut far middle, holder right, turned round; arm starts neutral_left (nut_peg_right_p1)",
+ "generator": "scripts/sim_builders/small_objects/build_small_neutral_starts.py",
+ "objects": {
+  "nut": {
+   "xy": [
+    0.44,
+    -0.05
+   ],
+   "yaw_deg": 0
+  },
+  "nut_holder": {
+   "xy": [
+    0.37,
+    -0.22
+   ],
+   "yaw_deg": -120
+  }
+ },
+ "start": {
+  "level": "neutral_left",
+  "base": "nut_peg_right_p1",
+  "start_deg": [
+   32.0,
+   -95.0,
+   -65.0,
+   35.0,
+   0.0,
+   0.0,
+   -50.0
+  ],
+  "object": "nut",
+  "neutral_pose": "neutral_left",
+  "tip_to_object_mm": 286,
+  "tip_left_of_object_mm": 254,
+  "tip_height_mm": 68,
+  "finger_tilt_deg": 22,
+  "arm_contact_mm": null,
+  "observed_state_error_deg": 0.0,
+  "object_moved_mm": 0.51,
+  "first_subtask": "approach nut",
+  "reward_at_start": 0.0
+ }
+}

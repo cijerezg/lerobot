@@ -1,0 +1,46 @@
+{
+ "layout": "screwdriver_case_right_neutral_center_p1",
+ "tier": "small_neutral",
+ "note": "screwdriver far middle, case near right, turned; arm starts neutral_center (screwdriver_case_right_p1)",
+ "generator": "scripts/sim_builders/small_objects/build_small_neutral_starts.py",
+ "objects": {
+  "screwdriver": {
+   "xy": [
+    0.43,
+    -0.03
+   ],
+   "yaw_deg": 20
+  },
+  "screwdriver_case": {
+   "xy": [
+    0.3,
+    -0.24
+   ],
+   "yaw_deg": -70
+  }
+ },
+ "start": {
+  "level": "neutral_center",
+  "base": "screwdriver_case_right_p1",
+  "start_deg": [
+   0.0,
+   -95.0,
+   -65.0,
+   35.0,
+   0.0,
+   0.0,
+   -50.0
+  ],
+  "object": "screwdriver",
+  "neutral_pose": "neutral_center",
+  "tip_to_object_mm": 85,
+  "tip_left_of_object_mm": 30,
+  "tip_height_mm": 68,
+  "finger_tilt_deg": 22,
+  "arm_contact_mm": null,
+  "observed_state_error_deg": 0.0,
+  "object_moved_mm": 0.53,
+  "first_subtask": "approach screwdriver",
+  "reward_at_start": 0.0
+ }
+}

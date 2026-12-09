@@ -64,9 +64,9 @@ from .scorer import TaskScorer
 from .tube_task import tube_peg_scorer
 from .twin_tasks import FoldKitScorer, pick_place_scorer, sequence_scorer
 
-TIERS = ("easy", "hard", "twin_l1", "twin_l2", "twin_l3", "twin_l4", "tube", "choice", "tube_half", "tube_near", "small", "small_near", "small_turned")
+TIERS = ("easy", "hard", "twin_l1", "twin_l2", "twin_l3", "twin_l4", "tube", "choice", "tube_half", "tube_near", "small", "small_near", "small_turned", "small_neutral")
 TWIN_TIERS = TIERS[2:6]
-TIER_TIME_S = {"twin_l1": 30.0, "twin_l2": 45.0, "twin_l3": 90.0, "twin_l4": 120.0, "tube": 45.0, "choice": 30.0, "small": 25.0, "small_near": 15.0, "small_turned": 15.0}  # episode budget per tier; small/nut overridden in _small_task
+TIER_TIME_S = {"twin_l1": 30.0, "twin_l2": 45.0, "twin_l3": 90.0, "twin_l4": 120.0, "tube": 45.0, "choice": 30.0, "small": 25.0, "small_near": 15.0, "small_turned": 15.0, "small_neutral": 30.0}  # episode budget per tier; small/nut overridden in _small_task
 # res600 run at 60 s: L1 successes finished by 25 s, L2 by 50 s (one), L4 sequences cannot finish in 60 s. Old tiers keep the config's value.
 SCENES_DIR = Path(__file__).resolve().parent / "scenes"
 
@@ -266,7 +266,12 @@ def _small_task(*objects: str, tier: str = "small") -> Task:
     n = len(objects)
     is_nut = objects[0] == "nut"
     full_s = 35.0 if is_nut else 25.0
-    first_s = (20.0 if is_nut else 15.0) if tier != "small" else full_s
+    if tier == "small_neutral":
+        first_s = 35.0 if is_nut else 30.0
+    elif tier != "small":
+        first_s = 20.0 if is_nut else 15.0
+    else:
+        first_s = full_s
     steps = tuple(step for o in objects for noun, place, _ in [_SMALL[o]]
                   for step in (f"approach {noun}", f"grasp {noun}", f"move {noun} {place}", f"release {noun}")) + ("return home",)
     bodies = tuple(o if o.startswith("plug") or i == 0 else f"{o}_{i + 1}" for i, o in enumerate(objects))
@@ -294,13 +299,41 @@ _SMALL_LAYOUTS = {
 # start pose (``start_deg``). SMALL_LAYOUTS = 16-scene core set for 8-seed per-checkpoint eval (1 park + 2 near + 1 turned per family, 305 sim-s/pass -> ~124 min at 8 seeds on Spark);
 # SMALL_FULL_LAYOUTS = all 36 single-object scenes (12 base x 3 starts); SMALL_ALL_LAYOUTS = all 48 including multi-object.
 TASKS.update({name + level: _small_task(*objects, tier="small" + level) for name, objects in _SMALL_LAYOUTS.items() for level in ("", "_near", "_turned")})
-SMALL_ALL_LAYOUTS = tuple(name for name, task in TASKS.items() if task.tier.startswith("small"))
+SMALL_ALL_LAYOUTS = tuple(name + level for name, objects in _SMALL_LAYOUTS.items() for level in ("", "_near", "_turned"))
 SMALL_FULL_LAYOUTS = tuple(name + level for name, objects in _SMALL_LAYOUTS.items() if len(objects) == 1 for level in ("", "_near", "_turned"))
 SMALL_LAYOUTS = (
     "die_cup_across", "die_cup_across_near", "die_cup_left_near", "die_cup_across_turned",
     "plug_box_yellow", "plug_box_yellow_near", "plug_box_red_near", "plug_box_yellow_turned",
     "screwdriver_case_across", "screwdriver_case_across_near", "screwdriver_case_left_near", "screwdriver_case_across_turned",
     "nut_peg_right", "nut_peg_right_near", "nut_peg_left_near", "nut_peg_right_turned",
+)
+# Neutral-start robust eval set (2026-12-09, scripts/sim_builders/small_objects/build_small_neutral_starts.py):
+# 24 scenes = 12 single-object base layouts x 2 object-agnostic neutral start poses (park + raised neutral_center/left/right,
+# 17-45 cm from object, 30s non-nut / 35s nut on neutral starts, 25s/35s on park -> 730 sim-s/pass).
+_SMALL_NEUTRAL_PAIRS = (
+    ("die_cup_left",            "neutral_right",  "neutral_center"),
+    ("die_cup_right",           "neutral_left",   "park"),
+    ("die_cup_across",          "neutral_left",   "neutral_center"),
+    ("plug_box_yellow",         "neutral_right",  "park"),
+    ("plug_box_blue",           "neutral_left",   "neutral_center"),
+    ("plug_box_red",            "neutral_right",  "neutral_left"),
+    ("screwdriver_case_left",   "neutral_right",  "park"),
+    ("screwdriver_case_right",  "neutral_left",   "neutral_center"),
+    ("screwdriver_case_across", "neutral_left",   "park"),
+    ("nut_peg_left",            "neutral_right",  "neutral_center"),
+    ("nut_peg_right",           "neutral_left",   "park"),
+    ("nut_peg_across",          "neutral_center", "park"),
+)
+TASKS.update({
+    f"{base}_{pose}": _small_task(*_SMALL_LAYOUTS[base], tier="small_neutral")
+    for base, p1, p2 in _SMALL_NEUTRAL_PAIRS
+    for pose in (p1, p2)
+    if pose != "park"
+})
+SMALL_NEUTRAL_LAYOUTS = tuple(
+    base if pose == "park" else f"{base}_{pose}"
+    for base, p1, p2 in _SMALL_NEUTRAL_PAIRS
+    for pose in (p1, p2)
 )
 
 
@@ -374,6 +407,8 @@ def main() -> None:
         print(" ".join(eval_layouts(SMALL_FULL_LAYOUTS)))
     elif sys.argv[1] == "small_all_layouts":
         print(" ".join(eval_layouts(SMALL_ALL_LAYOUTS)))
+    elif sys.argv[1] == "small_neutral_layouts":
+        print(" ".join(eval_layouts(SMALL_NEUTRAL_LAYOUTS)))
     elif sys.argv[1] == "choice_layouts":
         print(" ".join(eval_layouts(CHOICE_LAYOUTS)))
     elif sys.argv[1] == "overrides":
