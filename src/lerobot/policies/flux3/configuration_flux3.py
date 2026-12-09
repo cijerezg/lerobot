@@ -236,6 +236,7 @@ class Flux3Config(PreTrainedConfig):
 
     # --- selective freezing & encoder residency ---
     freeze_text_stem: bool = False  # txt_in, txt_mode_blocks, early_stream_modulations.txt
+    freeze_video_emb: bool = False  # emb_in.video, emb_in.video_cond
     freeze_video_stem: bool = False  # emb_in.video*, content_mode_blocks.video*, early_stream_modulations.video*
     freeze_action_stem: bool = False  # content_mode_blocks.<mod>*, early_stream_modulations.<mod>* (keeps emb_in trainable)
     freeze_conditioning_heads: bool = False  # time_in, vector_in, final_layer.video_cond, final_layer.<mod>_cond

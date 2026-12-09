@@ -7,6 +7,7 @@ training or probe path; the probe suite does not import it.
 
 | folder | question | date |
 |---|---|---|
+| `ros2_bridge/` | what does the follower look like from ROS 2? read-only node that publishes the seven joints on `/joint_states` | 2026-12-07 |
 | `joint_onset_trace/` | does the model know a joint move (wrist roll at the clipper grasp), and does it apply it on the robot? per-checkpoint | 2026-10-17 |
 | `intervention_episode_reps/` | along one robot episode, how do representations and the model's intended chunk change across an off phase, an operator intervention and the recovery? representations + action-trace probes on the episode with the deployed prompt | 2026-10-20 |
 | `object_coverage/` | where on the table, and at what angle, have the clippers, headphone case, bit kit and bits been seen in the internal data? grid readout of one top frame per grasp segment by vision agents, coverage plots + empty cells | 2026-10-26 |

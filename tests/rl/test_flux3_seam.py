@@ -688,6 +688,35 @@ def test_stem_freeze_survives_backbone_unfreeze_and_skips_checkpointing(monkeypa
         param = dict(policy.dit.named_parameters())[name]
         assert param.grad is None, f"permanently frozen param {name} leaked a grad tensor"
 
+    # freeze_video_emb=True with freeze_video_stem=False freezes emb_in.video* while training 5-block video stems
+    cfg_vid_blocks = runtime_config(
+        **{
+            **{k: getattr(cfg, k) for k in ("action_representation", "canvas_hw", "chunk_size", "n_action_steps", "future_video_stride", "text_fixed_length", "gradient_checkpointing", "freeze_text_stem", "freeze_conditioning_heads", "freeze_single_blocks", "normalization_stats", "dit_config", "input_features")},
+            "freeze_video_emb": True,
+            "freeze_video_stem": False,
+        }
+    )
+    policy_vb = Flux3Policy(cfg_vid_blocks)
+    trainer.freeze_model(policy_vb, SimpleNamespace(policy=cfg_vid_blocks))
+    assert not policy_vb.dit.emb_in["video"].weight.requires_grad
+    assert not policy_vb.dit.emb_in["video_cond"].weight.requires_grad
+    assert all(p.requires_grad for p in policy_vb.dit.content_mode_blocks["video"].parameters())
+    assert all(p.requires_grad for p in policy_vb.dit.content_mode_blocks["video_cond"].parameters())
+    assert all(p.requires_grad for p in policy_vb.dit.early_stream_modulations["video"].parameters())
+    assert all(p.requires_grad for p in policy_vb.dit.early_stream_modulations["video_cond"].parameters())
+
+    checkpointed_blocks.clear()
+    policy_vb.train()
+    loss_vb, _ = policy_vb(batch)
+    loss_vb.backward()
+    assert torch.isfinite(loss_vb)
+    assert policy_vb.dit.emb_in["video"].weight.grad is None
+    assert policy_vb.dit.emb_in["video_cond"].weight.grad is None
+    assert policy_vb.dit.content_mode_blocks["video"][0] in checkpointed_blocks
+    assert policy_vb.dit.content_mode_blocks["video_cond"][0] in checkpointed_blocks
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy_vb.dit.content_mode_blocks["video"].parameters())
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy_vb.dit.content_mode_blocks["video_cond"].parameters())
+
 
 def test_warm_and_offload_text_encoder_pins_encoder_to_cpu_and_caches_captions(monkeypatch):
     from torch import nn

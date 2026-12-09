@@ -1,0 +1,1501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Phase Cylinder · FLUX 3 33-Layer Factorization &amp; Chord Probe</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cellipse cx='12' cy='7' rx='8' ry='3.2' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Cellipse cx='12' cy='17' rx='8' ry='3.2' fill='none' stroke='%23fbbf24' stroke-width='2'/%3E%3Cline x1='4' y1='7' x2='4' y2='17' stroke='%2394a3b8' stroke-width='1.5' stroke-dasharray='2 2'/%3E%3Cline x1='20' y1='7' x2='20' y2='17' stroke='%2394a3b8' stroke-width='1.5' stroke-dasharray='2 2'/%3E%3C/svg%3E">
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.min.js",
+    "three/addons/controls/OrbitControls.js": "./vendor/OrbitControls.js"
+  }
+}
+</script>
+<style>
+  :root {
+    --bg: #06080f;
+    --panel: #0c101b;
+    --panel-2: #111726;
+    --border: #1e293b;
+    --border-hi: #334155;
+    --fg: #e2e8f0;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --cyan: #38bdf8;
+    --teal: #2dd4bf;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --coral: #fb7185;
+    --violet: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--fg);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 12px; overflow: hidden; user-select: none;
+  }
+  .app {
+    display: grid;
+    grid-template-columns: 310px 1fr 370px;
+    grid-template-rows: 44px 1fr 68px;
+    width: 100vw; height: 100vh;
+  }
+  header {
+    grid-column: 1 / -1;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; background: var(--panel);
+    border-bottom: 1px solid var(--border); gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand h1 { font-size: 13.5px; font-weight: 650; margin: 0; letter-spacing: -0.01em; white-space: nowrap; }
+  .pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: var(--panel-2); border: 1px solid var(--border-hi); color: var(--cyan);
+    white-space: nowrap;
+  }
+  .pill.warn { color: var(--amber); border-color: rgba(251, 191, 36, 0.4); }
+  .hdr-metrics { display: flex; align-items: center; gap: 10px; font-family: ui-monospace, monospace; font-size: 11px; }
+  .hdr-kv { padding: 3px 8px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--border); }
+  .hdr-kv b { color: #fff; }
+
+  /* Left Sidebar: Token + Object + View Controls */
+  .sidebar-left {
+    background: var(--panel); border-right: 1px solid var(--border);
+    overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 11px;
+  }
+  /* Right Sidebar: 3 Exact R^D Metric Suites + Chord/FK Inspector */
+  .sidebar-right {
+    background: var(--panel); border-left: 1px solid var(--border);
+    overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px;
+  }
+  section.card {
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px;
+  }
+  .sec-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 7px; font-size: 11px; font-weight: 650;
+    text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted);
+  }
+  .sec-hdr span.sub { font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--dim); font-family: ui-monospace, monospace; }
+
+  select, button.btn {
+    background: #0b101d; color: var(--fg); border: 1px solid var(--border-hi);
+    border-radius: 6px; padding: 5px 8px; font-size: 11.5px; cursor: pointer;
+  }
+  select { width: 100%; }
+  button.btn:hover { border-color: var(--cyan); }
+  button.btn.active { background: rgba(56, 189, 248, 0.16); border-color: var(--cyan); color: #fff; }
+
+  .obj-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .obj-chip {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 5px 8px; border-radius: 6px; background: #0b101d;
+    border: 1px solid var(--border); cursor: pointer; font-size: 11.5px;
+  }
+  .obj-chip.on { border-color: var(--border-hi); background: rgba(255,255,255,0.03); }
+  .obj-chip.off { opacity: 0.38; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+
+  .seg {
+    display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
+    background: #080b13; border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px;
+  }
+  .seg button {
+    background: transparent; border: 0; color: var(--muted);
+    font-size: 11px; padding: 4px 4px; border-radius: 4px; cursor: pointer; font-weight: 550;
+  }
+  .seg button.on { background: #1e293b; color: #fff; }
+
+  .switches { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-top: 7px; }
+  .sw {
+    display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted);
+    padding: 4px 6px; border-radius: 5px; background: #090d16; border: 1px solid var(--border); cursor: pointer;
+  }
+  .sw.on { color: var(--fg); border-color: var(--border-hi); }
+  .sw i { width: 8px; height: 8px; border-radius: 2px; background: var(--dim); display: inline-block; }
+  .sw.on i { background: var(--teal); box-shadow: 0 0 6px var(--teal); }
+
+  /* Camera Strip & Patch Pickers */
+  .cam-trio { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .cam-box { position: relative; aspect-ratio: 1 / 1; border-radius: 5px; overflow: hidden; border: 1px solid var(--border); cursor: crosshair; }
+  .cam-box canvas { width: 100%; height: 100%; display: block; }
+  .cam-lbl {
+    position: absolute; left: 4px; top: 3px; font-size: 9.5px; font-family: ui-monospace, monospace;
+    background: rgba(6, 8, 15, 0.78); padding: 1px 4px; border-radius: 3px; pointer-events: none; color: #cbd5e1;
+  }
+
+  /* State 3x6 & Action 60 bar */
+  .state-grid { display: grid; grid-template-columns: 42px repeat(6, 1fr); gap: 3px; align-items: center; font-family: ui-monospace, monospace; font-size: 10px; }
+  .st-cell {
+    height: 18px; border-radius: 3px; background: #090d16; border: 1px solid var(--border);
+    cursor: pointer; display: flex; align-items: center; justify-content: center; color: var(--muted);
+  }
+  .st-cell:hover { border-color: var(--cyan); }
+  .st-cell.sel { background: var(--cyan); color: #030712; font-weight: 700; border-color: #fff; }
+
+  .act-bar { display: grid; grid-template-columns: repeat(20, 1fr); gap: 2px; margin-top: 4px; }
+  .act-cell { height: 13px; border-radius: 2px; background: #090d16; border: 1px solid #182234; cursor: pointer; }
+  .act-cell:hover { border-color: var(--cyan); }
+  .act-cell.sel { background: var(--cyan); border-color: #fff; }
+
+  .chip-wrap { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tok-chip {
+    font-family: ui-monospace, monospace; font-size: 10.5px; padding: 2px 6px;
+    border-radius: 4px; background: #090d16; border: 1px solid var(--border);
+    color: var(--muted); cursor: pointer;
+  }
+  .tok-chip:hover { border-color: var(--cyan); color: var(--fg); }
+  .tok-chip.sel { background: var(--cyan); color: #030712; font-weight: 700; border-color: #fff; }
+
+  /* Center 3D Stage */
+  .stage-center { position: relative; background: radial-gradient(circle at 50% 45%, #0e1628 0%, #05070d 78%); overflow: hidden; }
+  #cv-3d { width: 100%; height: 100%; display: block; }
+  .stage-hud-top {
+    position: absolute; top: 12px; left: 14px; right: 14px;
+    display: flex; justify-content: space-between; align-items: flex-start; pointer-events: none;
+  }
+  .hud-card {
+    background: rgba(10, 14, 24, 0.84); backdrop-filter: blur(8px);
+    border: 1px solid var(--border-hi); border-radius: 8px; padding: 8px 11px;
+    pointer-events: auto;
+  }
+  .hud-title { font-size: 13px; font-weight: 650; color: #fff; display: flex; align-items: center; gap: 8px; }
+  .hud-sub { font-size: 11px; color: var(--muted); margin-top: 2px; font-family: ui-monospace, monospace; }
+  .phase-legend { display: flex; gap: 10px; font-size: 11px; font-family: ui-monospace, monospace; }
+
+  #loading-overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; background: rgba(6, 8, 15, 0.92);
+    z-index: 30; gap: 8px; font-family: ui-monospace, monospace;
+  }
+
+  /* Bottom 33-Layer Continuous Morph Scrubber */
+  footer {
+    grid-column: 1 / -1; background: var(--panel); border-top: 1px solid var(--border);
+    padding: 8px 16px; display: flex; align-items: center; gap: 14px;
+  }
+  .layer-track-wrap { flex: 1; display: flex; flex-direction: column; gap: 4px; }
+  .layer-band {
+    display: flex; justify-content: space-between; font-family: ui-monospace, monospace;
+    font-size: 10.5px; color: var(--muted);
+  }
+  input[type="range"] { width: 100%; accent-color: var(--cyan); cursor: pointer; margin: 0; }
+
+  canvas.metric-cv { width: 100%; display: block; border-radius: 5px; background: #070a12; border: 1px solid #162032; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Top Header -->
+  <header>
+    <div class="brand">
+      <h1>FLUX 3 · 33-Layer Phase Cylinder &amp; Chord Probe</h1>
+      <span id="ckpt-pill" class="pill">Loading bundle…</span>
+      <span id="tok-pill" class="pill" style="color:var(--teal)">Token: a[00]</span>
+    </div>
+    <div class="hdr-metrics">
+      <div class="hdr-kv" title="Fraction of 4-object ring variance in R^D explained by a single shared manipulation clock">Clock: <b id="kv-phase">--</b></div>
+      <div class="hdr-kv" title="Fraction of variance in R^D separating the 4 object rings">Object Axis: <b id="kv-obj">--</b></div>
+      <div class="hdr-kv" title="Cross-object cyclic velocity cosine in R^D (+1 = all 4 objects orbit in lockstep)">Lockstep cos: <b id="kv-lock">--</b></div>
+      <div class="hdr-kv" title="Orthogonality in R^D between Object subspace and Phase ring plane (1.00 = right cylinder)">Phase⊥Obj: <b id="kv-ortho">--</b></div>
+      <div class="hdr-kv" title="Top-3 SVD variance captured by this 3D view">3D Fit: <b id="kv-3d">--</b></div>
+    </div>
+  </header>
+
+  <!-- Left Panel: Token Picker + Objects + 3D Display Options -->
+  <aside class="sidebar-left">
+    <section class="card">
+      <div class="sec-hdr"><span>1. Tracked Token</span><span class="sub" id="tok-kind-lbl">629 tokens</span></div>
+      <select id="preset-select" title="Curated high-signal tokens"></select>
+
+      <div style="margin-top:8px;">
+        <div class="sec-hdr" style="margin-bottom:4px;"><span>Live Input Strip · Click 13×13 Patch</span><span class="sub" id="strip-src-lbl">nut_1</span></div>
+        <div class="cam-trio">
+          <div class="cam-box" title="Click any Top-Cam (0s) spatial token"><canvas id="cv-top" width="156" height="156"></canvas><span class="cam-lbl">Top 0s</span></div>
+          <div class="cam-box" title="Click any Wrist-Cam (0s) spatial token"><canvas id="cv-wri" width="156" height="156"></canvas><span class="cam-lbl">Wrist 0s</span></div>
+          <div class="cam-box" title="Click any 3D Wrist-Depth (0s) spatial token"><canvas id="cv-dep" width="156" height="156"></canvas><span class="cam-lbl">Depth 0s</span></div>
+        </div>
+      </div>
+
+      <div style="margin-top:8px;">
+        <div class="sec-hdr" style="margin-bottom:4px;"><span>Proprio State (pos / vel / trq)</span><span class="sub">-4s → 0s</span></div>
+        <div id="state-grid" class="state-grid"></div>
+      </div>
+
+      <div style="margin-top:8px;">
+        <div class="sec-hdr" style="margin-bottom:3px;"><span>Action Chunk (60 steps · 2.0s)</span><span class="sub" id="act-hover-lbl">+0.03s..+2.0s</span></div>
+        <div id="act-bar" class="act-bar"></div>
+      </div>
+
+      <div style="margin-top:8px;">
+        <div class="sec-hdr" style="margin-bottom:4px;"><span>Prompt, History &amp; Future Video</span></div>
+        <div id="extra-chips" class="chip-wrap"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="sec-hdr"><span>2. Objects &amp; Tube Geometry</span><span class="sub">5 cycles/obj</span></div>
+      <div id="obj-grid" class="obj-grid"></div>
+
+      <div style="margin-top:8px;">
+        <div class="sec-hdr" style="margin-bottom:4px;"><span>Ring Color Mode</span></div>
+        <div class="seg" id="seg-color">
+          <button data-val="object" class="on">By Object</button>
+          <button data-val="phase">By Phase (12h–9h)</button>
+        </div>
+      </div>
+
+      <div class="switches">
+        <div class="sw on" id="sw-tubes" title="Translucent tube thickness = cross-episode spread across 5 table positions"><i></i>Variance Tubes</div>
+        <div class="sw on" id="sw-rungs" title="Vertical pillars linking all 4 objects at Approach, Grasp, Move, Release"><i></i>Phase Pillars</div>
+        <div class="sw" id="sw-cycles" title="Show all 20 individual episode loops inside the tubes"><i></i>20 Raw Cycles</div>
+        <div class="sw on" id="sw-chord" title="Overlay Euclidean chord vs f_alpha = (1-a)f_1 + a f_2 blend curve"><i></i>Chord Probe</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="sec-hdr"><span>3. Euclidean Chord Probe (t₁ → t₂)</span></div>
+      <select id="chord-select"></select>
+      <div style="margin-top:7px; display:flex; align-items:center; gap:7px;">
+        <button class="btn" id="btn-alpha-play" style="padding:3px 8px;">▶ α</button>
+        <input id="alpha-slider" type="range" min="0" max="12" step="1" value="6" />
+        <span id="alpha-lbl" style="font-family:ui-monospace,monospace; width:54px; text-align:right;">α=0.50</span>
+      </div>
+      <div id="chord-desc" style="margin-top:6px; font-size:11px; color:var(--muted); line-height:1.35;"></div>
+    </section>
+  </aside>
+
+  <!-- Center 3D Viewport -->
+  <main class="stage-center">
+    <canvas id="cv-3d"></canvas>
+    <div class="stage-hud-top">
+      <div class="hud-card">
+        <div class="hud-title">
+          <span id="hud-layer-title">L33 · Joint 28/28</span>
+          <span id="hud-stage-badge" class="pill">late-joint</span>
+        </div>
+        <div class="hud-sub" id="hud-token-sub">act[00] +0.03s · Drag to orbit · Scroll to zoom · Keys: Space (morph layers), [ / ] (α)</div>
+      </div>
+      <div class="hud-card phase-legend">
+        <span><b style="color:#38bdf8">● 12h</b> Approach</span>
+        <span><b style="color:#34d399">● 3h</b> Grasp</span>
+        <span><b style="color:#fbbf24">● 6h</b> Move</span>
+        <span><b style="color:#a78bfa">● 9h</b> Release</span>
+        <span><b style="color:#ffffff">╌</b> Chord</span>
+        <span><b style="color:#fb7185">━</b> h(f_α)</span>
+      </div>
+    </div>
+    <div id="loading-overlay">
+      <div style="font-size:14px; color:var(--cyan);" id="loading-msg">Loading 33-layer Phase Cylinder bundle…</div>
+    </div>
+  </main>
+
+  <!-- Right Panel: 3 Concrete Measurements -->
+  <aside class="sidebar-right">
+    <section class="card">
+      <div class="sec-hdr">
+        <span>M1 · Factorization Across 33 Layers</span>
+        <span class="sub">Click chart → jump layer</span>
+      </div>
+      <canvas id="cv-m1" class="metric-cv" width="340" height="122"></canvas>
+      <div style="display:flex; justify-content:space-between; font-size:10.5px; color:var(--muted); margin-top:4px; font-family:ui-monospace,monospace;">
+        <span><b style="color:#38bdf8">■</b> Clock %  <b style="color:#fbbf24">■</b> Obj %  <b style="color:#475569">■</b> Tangle</span>
+        <span><b style="color:#34d399">━</b> Lock cos  <b style="color:#e2e8f0">╌</b> Phase⊥Obj</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="sec-hdr">
+        <span>M2 · Position Invariance (Tube Tightness)</span>
+        <span class="sub" id="m2-val-lbl">SNR = Ring / Spread</span>
+      </div>
+      <canvas id="cv-m2" class="metric-cv" width="340" height="112"></canvas>
+    </section>
+
+    <section class="card">
+      <div class="sec-hdr">
+        <span>M3 · f_α Blend Pullback &amp; Phase Cliff</span>
+        <span class="sub" id="m3-pull-lbl">Pullback: --</span>
+      </div>
+      <canvas id="cv-m3" class="metric-cv" width="340" height="118"></canvas>
+      <div style="display:flex; justify-content:space-between; font-size:10.5px; color:var(--muted); margin-top:4px; font-family:ui-monospace,monospace;">
+        <span><b style="color:#fb7185">━</b> Chord Progress(α)</span>
+        <span><b style="color:#2dd4bf">━</b> Pullback %</span>
+        <span><b style="color:#fbbf24">▮</b> Jump ‖∂h/∂α‖</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="sec-hdr">
+        <span>Decoded 3D Robot FK Chunk @ f_α</span>
+        <span class="sub" id="fk-grip-lbl">60-step EE (cm)</span>
+      </div>
+      <canvas id="cv-fk" class="metric-cv" width="340" height="138" title="Drag to orbit real 3D robot workspace (cm)"></canvas>
+    </section>
+  </aside>
+
+  <!-- Bottom 33-Layer Scrubber -->
+  <footer>
+    <button class="btn" id="btn-layer-play" style="min-width:108px; font-family:ui-monospace,monospace;">▶ Morph L01→33</button>
+    <div class="layer-track-wrap">
+      <div class="layer-band">
+        <span style="color:var(--amber)">L01–L05 · Modality-Isolated Stream Blocks (Own 1..5)</span>
+        <span id="footer-layer-readout" style="color:#fff; font-weight:700;">L33 · Joint 28/28</span>
+        <span style="color:var(--cyan)">L06–L33 · Cross-Modal Joint DiT Blocks (Joint 1..28)</span>
+      </div>
+      <input id="layer-slider" type="range" min="0" max="32" step="0.05" value="32" />
+    </div>
+  </footer>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+const PHASE_COLORS = ["#38bdf8", "#34d399", "#fbbf24", "#a78bfa"]; // approach, grasp, move, release
+
+const state = {
+  meta: null,
+  buf: null,          // unpacked Float32 views per binary section
+  tokenIdx: 0,
+  layerFloat: 32.0,   // continuous [0 .. L-1]
+  chordIdx: 0,
+  alphaIdx: 6,        // 0 .. M-1
+  activeObjs: new Set([0, 1, 2, 3]),
+  colorMode: "object", // 'object' | 'phase'
+  showTubes: true,
+  showRungs: true,
+  showCycles: false,
+  showChord: true,
+  playLayer: false,
+  playAlpha: false,
+  fkCam: { yaw: -0.68, pitch: 0.44 },
+  stripCache: new Map(),
+};
+
+// Fast IEEE-754 float16 -> float32 decode table
+const F16_TAB = new Float32Array(65536);
+(function initF16() {
+  const buf = new ArrayBuffer(4);
+  const f32 = new Float32Array(buf);
+  const u32 = new Uint32Array(buf);
+  for (let i = 0; i < 65536; i++) {
+    const s = (i & 0x8000) << 16;
+    const e = (i >> 10) & 0x1f;
+    const m = i & 0x03ff;
+    if (e === 0) {
+      if (m === 0) { u32[0] = s; }
+      else {
+        let mm = m, ee = -14;
+        while ((mm & 0x0400) === 0) { mm <<= 1; ee--; }
+        mm &= 0x03ff;
+        u32[0] = s | ((ee + 127) << 23) | (mm << 13);
+      }
+    } else if (e === 31) {
+      u32[0] = s | 0x7f800000 | (m << 13);
+    } else {
+      u32[0] = s | ((e - 15 + 127) << 23) | (m << 13);
+    }
+    F16_TAB[i] = f32[0];
+  }
+})();
+
+function decodeSection(u16, offset, count) {
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) out[i] = F16_TAB[u16[offset + i]];
+  return out;
+}
+
+// ── Three.js Scene (with automatic Canvas2D 3D fallback if headless / WebGL disabled) ──
+const cv3d = document.getElementById("cv-3d");
+let renderer = null, scene = null, camera = null, controls = null, dynGroup = null;
+let fallbackCtx = null;
+const fallbackCam = { yaw: -0.65, pitch: 0.42, dist: 3.9 };
+
+try {
+  renderer = new THREE.WebGLRenderer({ canvas: cv3d, antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.1;
+
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(40, 1, 0.05, 100);
+  camera.position.set(2.45, -2.65, 1.85);
+  camera.up.set(0, 0, 1); // Z = Cylinder Object Axis (up!), X-Y = Manipulation Clock Plane!
+
+  controls = new OrbitControls(camera, cv3d);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.target.set(0, 0, 0);
+
+  scene.add(new THREE.AmbientLight(0xdbeafe, 0.75));
+  const key = new THREE.DirectionalLight(0xffffff, 1.15);
+  key.position.set(3, -3, 5);
+  scene.add(key);
+  const rim = new THREE.DirectionalLight(0x38bdf8, 0.65);
+  rim.position.set(-4, 3, -2);
+  scene.add(rim);
+
+  scene.add(buildReferenceClockCage());
+  dynGroup = new THREE.Group();
+  scene.add(dynGroup);
+} catch (err) {
+  console.warn("[phase_cylinder] WebGL unavailable, using Canvas2D 3D engine:", err);
+  fallbackCtx = cv3d.getContext("2d");
+  setupFallbackOrbit(cv3d, fallbackCam);
+}
+
+function buildReferenceClockCage() {
+  const g = new THREE.Group();
+  // Basal clock circle at z = -1.05 + concentric inner ring + 12h/3h/6h/9h spokes
+  const zBase = -1.05;
+  for (const rad of [1.0, 0.5]) {
+    const pts = [];
+    for (let i = 0; i <= 64; i++) {
+      const a = (i / 64) * Math.PI * 2;
+      pts.push(new THREE.Vector3(Math.sin(a) * rad, Math.cos(a) * rad, zBase));
+    }
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    g.add(new THREE.Line(geo, new THREE.LineBasicMaterial({ color: rad === 1 ? 0x26354d : 0x172033 })));
+  }
+  const spokeColors = [0x38bdf8, 0x34d399, 0xfbbf24, 0xa78bfa];
+  const dirs = [[0, 1], [1, 0], [0, -1], [-1, 0]]; // 12h(+Y), 3h(+X), 6h(-Y), 9h(-X)
+  dirs.forEach(([dx, dy], idx) => {
+    const geo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 0, zBase),
+      new THREE.Vector3(dx * 1.18, dy * 1.18, zBase),
+    ]);
+    g.add(new THREE.Line(geo, new THREE.LineBasicMaterial({ color: spokeColors[idx], transparent: true, opacity: 0.45 })));
+  });
+  // Central vertical cylinder spine (hollow center axis!)
+  const spineGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0, -1.05),
+    new THREE.Vector3(0, 0, 1.05),
+  ]);
+  const spine = new THREE.Line(spineGeo, new THREE.LineDashedMaterial({ color: 0x334155, dashSize: 0.06, gapSize: 0.05 }));
+  spine.computeLineDistances();
+  g.add(spine);
+  return g;
+}
+
+function setupFallbackOrbit(cv, cam) {
+  let drag = false, lx = 0, ly = 0;
+  cv.addEventListener("pointerdown", e => { drag = true; lx = e.clientX; ly = e.clientY; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener("pointermove", e => {
+    if (!drag) return;
+    cam.yaw += (e.clientX - lx) * 0.009;
+    cam.pitch = Math.max(-0.2, Math.min(1.35, cam.pitch + (e.clientY - ly) * 0.009));
+    lx = e.clientX; ly = e.clientY;
+    rebuild3DGeometry();
+  });
+  cv.addEventListener("pointerup", () => { drag = false; });
+}
+
+// ── Interpolated Tensor Accessors at Continuous Layer lFloat ──
+function layerPair() {
+  const L = state.meta.dims.L;
+  const lf = Math.max(0, Math.min(L - 1, state.layerFloat));
+  const l0 = Math.floor(lf);
+  const l1 = Math.min(L - 1, l0 + 1);
+  return { l0, l1, frac: lf - l0, lRound: Math.round(lf) };
+}
+
+function getMeanRingPts(oIdx, tokIdx) {
+  const { O, P, N } = state.meta.dims;
+  const { l0, l1, frac } = layerPair();
+  const arr = state.buf.mean_xyz; // [L, O, P, N, 3]
+  const strideL = O * P * N * 3;
+  const strideO = P * N * 3;
+  const strideP = N * 3;
+  const pts = [];
+  for (let p = 0; p < P; p++) {
+    const base0 = l0 * strideL + oIdx * strideO + p * strideP + tokIdx * 3;
+    const base1 = l1 * strideL + oIdx * strideO + p * strideP + tokIdx * 3;
+    pts.push([
+      arr[base0] * (1 - frac) + arr[base1] * frac,
+      arr[base0 + 1] * (1 - frac) + arr[base1 + 1] * frac,
+      arr[base0 + 2] * (1 - frac) + arr[base1 + 2] * frac,
+    ]);
+  }
+  return pts;
+}
+
+function getTubeRads(oIdx, tokIdx) {
+  const { O, P, N } = state.meta.dims;
+  const { l0, l1, frac } = layerPair();
+  const arr = state.buf.tube_rad; // [L, O, P, N]
+  const strideL = O * P * N, strideO = P * N, strideP = N;
+  const rads = [];
+  for (let p = 0; p < P; p++) {
+    const r0 = arr[l0 * strideL + oIdx * strideO + p * strideP + tokIdx];
+    const r1 = arr[l1 * strideL + oIdx * strideO + p * strideP + tokIdx];
+    rads.push(r0 * (1 - frac) + r1 * frac);
+  }
+  return rads;
+}
+
+function getCyclePts(cIdx, tokIdx) {
+  const { C, P, N } = state.meta.dims;
+  const { l0, l1, frac } = layerPair();
+  const arr = state.buf.cycle_xyz; // [L, C, P, N, 3]
+  const strideL = C * P * N * 3, strideC = P * N * 3, strideP = N * 3;
+  const pts = [];
+  for (let p = 0; p < P; p++) {
+    const b0 = l0 * strideL + cIdx * strideC + p * strideP + tokIdx * 3;
+    const b1 = l1 * strideL + cIdx * strideC + p * strideP + tokIdx * 3;
+    pts.push([
+      arr[b0] * (1 - frac) + arr[b1] * frac,
+      arr[b0 + 1] * (1 - frac) + arr[b1 + 1] * frac,
+      arr[b0 + 2] * (1 - frac) + arr[b1 + 2] * frac,
+    ]);
+  }
+  return pts;
+}
+
+function getChordPts(bIdx, tokIdx) {
+  const { B, M, N } = state.meta.dims;
+  const { l0, l1, frac } = layerPair();
+  const arr = state.buf.chord_xyz; // [L, B, M, N, 3]
+  const strideL = B * M * N * 3, strideB = M * N * 3, strideM = N * 3;
+  const pts = [];
+  for (let m = 0; m < M; m++) {
+    const b0 = l0 * strideL + bIdx * strideB + m * strideM + tokIdx * 3;
+    const b1 = l1 * strideL + bIdx * strideB + m * strideM + tokIdx * 3;
+    pts.push([
+      arr[b0] * (1 - frac) + arr[b1] * frac,
+      arr[b0 + 1] * (1 - frac) + arr[b1 + 1] * frac,
+      arr[b0 + 2] * (1 - frac) + arr[b1 + 2] * frac,
+    ]);
+  }
+  return pts;
+}
+
+// Build a custom variable-radius closed 3D tube mesh around CatmullRomCurve3!
+function buildVariableTubeMesh(pts3, rads, hexColor, colorByPhase) {
+  const vecs = pts3.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+  const curve = new THREE.CatmullRomCurve3(vecs, true, "centripetal", 0.5);
+  const segs = 96, radial = 12;
+  const frames = curve.computeFrenetFrames(segs, true);
+  const positions = [];
+  const normals = [];
+  const colors = [];
+  const indices = [];
+  const baseCol = new THREE.Color(hexColor);
+  const phCols = PHASE_COLORS.map(c => new THREE.Color(c));
+  const P = rads.length;
+
+  for (let i = 0; i <= segs; i++) {
+    const u = i / segs;
+    const center = curve.getPointAt(u % 1);
+    const Nv = frames.normals[i % segs];
+    const Bv = frames.binormals[i % segs];
+
+    // Smoothly interpolate cross-episode spread radius around the closed loop
+    const pf = (u * P) % P;
+    const p0 = Math.floor(pf) % P;
+    const p1 = (p0 + 1) % P;
+    const f = pf - Math.floor(pf);
+    const rawR = rads[p0] * (1 - f) + rads[p1] * f;
+    const r = Math.max(0.018, Math.min(0.32, rawR * 0.42));
+
+    let ringCol = baseCol;
+    if (colorByPhase) {
+      const phPos = (u * 4) % 4;
+      const ph0 = Math.floor(phPos) % 4;
+      const ph1 = (ph0 + 1) % 4;
+      ringCol = phCols[ph0].clone().lerp(phCols[ph1], phPos - Math.floor(phPos));
+    }
+
+    for (let j = 0; j <= radial; j++) {
+      const th = (j / radial) * Math.PI * 2;
+      const nx = Math.cos(th) * Nv.x + Math.sin(th) * Bv.x;
+      const ny = Math.cos(th) * Nv.y + Math.sin(th) * Bv.y;
+      const nz = Math.cos(th) * Nv.z + Math.sin(th) * Bv.z;
+      positions.push(center.x + r * nx, center.y + r * ny, center.z + r * nz);
+      normals.push(nx, ny, nz);
+      colors.push(ringCol.r, ringCol.g, ringCol.b);
+    }
+  }
+
+  for (let i = 0; i < segs; i++) {
+    for (let j = 0; j < radial; j++) {
+      const a = i * (radial + 1) + j;
+      const b = (i + 1) * (radial + 1) + j;
+      const c = (i + 1) * (radial + 1) + (j + 1);
+      const d = i * (radial + 1) + (j + 1);
+      indices.push(a, b, d, b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+
+  const mat = new THREE.MeshPhysicalMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.23,
+    roughness: 0.25,
+    metalness: 0.05,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  return new THREE.Mesh(geo, mat);
+}
+
+function buildCoreRingMesh(pts3, hexColor, colorByPhase, radius = 0.017) {
+  const vecs = pts3.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+  const curve = new THREE.CatmullRomCurve3(vecs, true, "centripetal", 0.5);
+  const geo = new THREE.TubeGeometry(curve, 96, radius, 8, true);
+  if (colorByPhase) {
+    const pos = geo.attributes.position;
+    const cols = new Float32Array(pos.count * 3);
+    const phCols = PHASE_COLORS.map(c => new THREE.Color(c));
+    const radialPlus1 = 9;
+    for (let i = 0; i < pos.count; i++) {
+      const segIdx = Math.floor(i / radialPlus1);
+      const u = (segIdx / 96);
+      const phPos = (u * 4) % 4;
+      const ph0 = Math.floor(phPos) % 4;
+      const ph1 = (ph0 + 1) % 4;
+      const c = phCols[ph0].clone().lerp(phCols[ph1], phPos - Math.floor(phPos));
+      cols[i * 3] = c.r; cols[i * 3 + 1] = c.g; cols[i * 3 + 2] = c.b;
+    }
+    geo.setAttribute("color", new THREE.BufferAttribute(cols, 3));
+    return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, emissive: 0x111827, roughness: 0.3 }));
+  }
+  return new THREE.Mesh(
+    geo,
+    new THREE.MeshStandardMaterial({ color: hexColor, emissive: hexColor, emissiveIntensity: 0.32, roughness: 0.3 })
+  );
+}
+
+function clearGroup(g) {
+  while (g.children.length) {
+    const ch = g.children.pop();
+    if (ch.geometry) ch.geometry.dispose();
+    if (ch.material) {
+      if (Array.isArray(ch.material)) ch.material.forEach(m => m.dispose());
+      else ch.material.dispose();
+    }
+  }
+}
+
+function rebuild3DGeometry() {
+  if (!state.meta) return;
+  const { O, P, K_ph } = state.meta.dims;
+  const tok = state.tokenIdx;
+  const objs = state.meta.objects;
+
+  if (fallbackCtx) {
+    renderFallback2D();
+    return;
+  }
+
+  clearGroup(dynGroup);
+  const ringPtsByObj = {};
+
+  // 1. 4 Object Mean Rings + Translucent Variance Tubes + Phase Landmark Beads
+  for (let o = 0; o < O; o++) {
+    if (!state.activeObjs.has(o)) continue;
+    const pts = getMeanRingPts(o, tok);
+    ringPtsByObj[o] = pts;
+    const spread = Math.hypot(pts[0][0] - pts[P >> 1][0], pts[0][1] - pts[P >> 1][1], pts[0][2] - pts[P >> 1][2]);
+    if (spread < 1e-4) {
+      const sGeo = new THREE.SphereGeometry(0.045, 14, 14);
+      const sMat = new THREE.MeshStandardMaterial({ color: objs[o].color, emissive: objs[o].color, emissiveIntensity: 0.4 });
+      const sp = new THREE.Mesh(sGeo, sMat);
+      sp.position.set(pts[0][0], pts[0][1], pts[0][2]);
+      dynGroup.add(sp);
+      continue;
+    }
+
+    const byPhase = state.colorMode === "phase";
+    dynGroup.add(buildCoreRingMesh(pts, objs[o].color, byPhase, 0.017));
+    if (state.showTubes) {
+      const rads = getTubeRads(o, tok);
+      dynGroup.add(buildVariableTubeMesh(pts, rads, objs[o].color, byPhase));
+    }
+
+    // 4 Stage Onset Beads (Approach=0, Grasp=K_ph, Move=2*K_ph, Release=3*K_ph)
+    for (let ph = 0; ph < 4; ph++) {
+      const pTick = ph * K_ph;
+      const sp = new THREE.Mesh(
+        new THREE.SphereGeometry(0.032, 12, 12),
+        new THREE.MeshStandardMaterial({ color: PHASE_COLORS[ph], emissive: PHASE_COLORS[ph], emissiveIntensity: 0.5 })
+      );
+      sp.position.set(pts[pTick][0], pts[pTick][1], pts[pTick][2]);
+      dynGroup.add(sp);
+    }
+  }
+
+  // 2. Optional Vertical Phase Pillars (linking active objects at 12h, 3h, 6h, 9h)
+  if (state.showRungs) {
+    const activeList = [0, 1, 2, 3].filter(o => ringPtsByObj[o]);
+    if (activeList.length >= 2) {
+      for (let ph = 0; ph < 4; ph++) {
+        const pTick = ph * K_ph + Math.floor(K_ph / 2);
+        const pillarPts = activeList.map(o => {
+          const p = ringPtsByObj[o][pTick];
+          return new THREE.Vector3(p[0], p[1], p[2]);
+        });
+        const lGeo = new THREE.BufferGeometry().setFromPoints(pillarPts);
+        const line = new THREE.Line(
+          lGeo,
+          new THREE.LineDashedMaterial({ color: PHASE_COLORS[ph], dashSize: 0.05, gapSize: 0.035, transparent: true, opacity: 0.7 })
+        );
+        line.computeLineDistances();
+        dynGroup.add(line);
+      }
+    }
+  }
+
+  // 3. Optional 20 Individual Episode Threads
+  if (state.showCycles) {
+    state.meta.cycles.forEach((cyc, cIdx) => {
+      const oIdx = objs.findIndex(o => o.id === cyc.object);
+      if (!state.activeObjs.has(oIdx)) return;
+      const cPts = getCyclePts(cIdx, tok);
+      const vecs = cPts.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+      vecs.push(vecs[0].clone());
+      const geo = new THREE.BufferGeometry().setFromPoints(vecs);
+      dynGroup.add(new THREE.Line(geo, new THREE.LineBasicMaterial({ color: objs[oIdx].color, transparent: true, opacity: 0.34 })));
+    });
+  }
+
+  // 4. Euclidean Chord vs f_alpha = (1 - alpha) f_1 + alpha f_2 Probe!
+  if (state.showChord) {
+    const chPts = getChordPts(state.chordIdx, tok);
+    const M = chPts.length;
+    const pA = new THREE.Vector3(...chPts[0]);
+    const pB = new THREE.Vector3(...chPts[M - 1]);
+    if (pA.distanceTo(pB) > 1e-4) {
+      // Straight Euclidean chord across hollow interior
+      const eucGeo = new THREE.BufferGeometry().setFromPoints([pA, pB]);
+      const eucLine = new THREE.Line(eucGeo, new THREE.LineDashedMaterial({ color: 0xf8fafc, dashSize: 0.055, gapSize: 0.04 }));
+      eucLine.computeLineDistances();
+      dynGroup.add(eucLine);
+
+      // Actual h_l(f_alpha) curve pushed through FLUX 3
+      const blendVecs = chPts.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+      const blendCurve = new THREE.CatmullRomCurve3(blendVecs, false, "centripetal", 0.5);
+      const blendTube = new THREE.Mesh(
+        new THREE.TubeGeometry(blendCurve, 64, 0.024, 10, false),
+        new THREE.MeshStandardMaterial({ color: 0xfb7185, emissive: 0xfb7185, emissiveIntensity: 0.55, roughness: 0.25 })
+      );
+      dynGroup.add(blendTube);
+
+      // Radial pullback spokes from straight Euclidean chord -> actual h_l(f_alpha)
+      for (let m = 1; m < M - 1; m++) {
+        const a = m / (M - 1);
+        const onChord = pA.clone().lerp(pB, a);
+        const onBlend = blendVecs[m];
+        const spk = new THREE.BufferGeometry().setFromPoints([onChord, onBlend]);
+        dynGroup.add(new THREE.Line(spk, new THREE.LineBasicMaterial({ color: 0xfb7185, transparent: true, opacity: 0.42 })));
+      }
+
+      // Endpoint & current alpha beads
+      const mCur = Math.min(M - 1, state.alphaIdx);
+      const aCur = mCur / (M - 1);
+      const curEuc = pA.clone().lerp(pB, aCur);
+      const curAct = blendVecs[mCur];
+
+      const beadAct = new THREE.Mesh(
+        new THREE.SphereGeometry(0.052, 16, 16),
+        new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xfb7185, emissiveIntensity: 0.9 })
+      );
+      beadAct.position.copy(curAct);
+      dynGroup.add(beadAct);
+
+      const beadEuc = new THREE.Mesh(
+        new THREE.SphereGeometry(0.032, 12, 12),
+        new THREE.MeshBasicMaterial({ color: 0x94a3b8 })
+      );
+      beadEuc.position.copy(curEuc);
+      dynGroup.add(beadEuc);
+    }
+  }
+}
+
+// Canvas2D 3D fallback renderer when WebGL is disabled
+function renderFallback2D() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const r = cv3d.getBoundingClientRect();
+  if (cv3d.width !== Math.floor(r.width * dpr) || cv3d.height !== Math.floor(r.height * dpr)) {
+    cv3d.width = Math.floor(r.width * dpr);
+    cv3d.height = Math.floor(r.height * dpr);
+  }
+  const ctx = fallbackCtx;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const w = r.width, h = r.height;
+  ctx.fillStyle = "#06080f";
+  ctx.fillRect(0, 0, w, h);
+
+  const cy = Math.cos(fallbackCam.yaw), sy = Math.sin(fallbackCam.yaw);
+  const cp = Math.cos(fallbackCam.pitch), sp = Math.sin(fallbackCam.pitch);
+  const fov = Math.min(w, h) * 0.88;
+  const proj = (x, y, z) => {
+    const x1 = x * cy - y * sy;
+    const y1 = x * sy + y * cy;
+    const z2 = z * cp - y1 * sp;
+    const dep = y1 * cp + z * sp + fallbackCam.dist;
+    const sc = fov / Math.max(dep, 0.4);
+    return [w * 0.5 + x1 * sc, h * 0.52 - z2 * sc];
+  };
+
+  const { O } = state.meta.dims;
+  for (let o = 0; o < O; o++) {
+    if (!state.activeObjs.has(o)) continue;
+    const pts = getMeanRingPts(o, state.tokenIdx);
+    ctx.strokeStyle = state.meta.objects[o].color;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const [sx, sy] = proj(p[0], p[1], p[2]);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    });
+    ctx.closePath();
+    ctx.stroke();
+  }
+  if (state.showChord) {
+    const chPts = getChordPts(state.chordIdx, state.tokenIdx);
+    ctx.strokeStyle = "rgba(248,250,252,0.65)";
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    const a0 = proj(...chPts[0]), a1 = proj(...chPts[chPts.length - 1]);
+    ctx.moveTo(a0[0], a0[1]); ctx.lineTo(a1[0], a1[1]); ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = "#fb7185";
+    ctx.lineWidth = 3.0;
+    ctx.beginPath();
+    chPts.forEach((p, i) => {
+      const [sx, sy] = proj(p[0], p[1], p[2]);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    });
+    ctx.stroke();
+  }
+}
+
+// ── Right Sidebar Metric Charts (Exact R^D Measurements Across All 33 Layers) ──
+function drawMetricsAndReadouts() {
+  if (!state.meta) return;
+  const { L, O, M, N } = state.meta.dims;
+  const tok = state.tokenIdx;
+  const { lRound } = layerPair();
+  const lDesc = state.meta.layers[lRound];
+
+  // Header exact R^D badges at current layer
+  const phSh = state.buf.phase_share[lRound * N + tok];
+  const obSh = state.buf.obj_share[lRound * N + tok];
+  const lock = state.buf.phase_lock_cos[lRound * N + tok];
+  const orth = state.buf.axis_ortho[lRound * N + tok];
+  const fit3 = state.buf.var_3d_share[lRound * N + tok];
+
+  document.getElementById("kv-phase").textContent = `${Math.round(phSh * 100)}%`;
+  document.getElementById("kv-obj").textContent = `${Math.round(obSh * 100)}%`;
+  document.getElementById("kv-lock").textContent = lock.toFixed(2);
+  document.getElementById("kv-ortho").textContent = orth.toFixed(2);
+  document.getElementById("kv-3d").textContent = `${Math.round(fit3 * 100)}%`;
+
+  document.getElementById("hud-layer-title").textContent = lDesc.label;
+  document.getElementById("hud-stage-badge").textContent = lDesc.stage;
+  document.getElementById("footer-layer-readout").textContent = lDesc.label;
+  const tokMeta = state.meta.tokens[tok];
+  document.getElementById("tok-pill").textContent = `Token: ${tokMeta.short}`;
+  document.getElementById("tok-kind-lbl").textContent = tokMeta.group;
+  document.getElementById("hud-token-sub").textContent = `${tokMeta.label} · Drag to orbit · Space = morph 33 layers · [ / ] = scrub α`;
+
+  drawM1Factorization(L, N, tok);
+  drawM2Invariance(L, O, N, tok);
+  drawM3Chord(L, M, N, tok, lRound);
+  drawFKWorkspace();
+  drawLiveFrameStrip();
+}
+
+function drawM1Factorization(L, N, tok) {
+  const cv = document.getElementById("cv-m1");
+  const ctx = cv.getContext("2d");
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  const pad = { l: 28, r: 10, t: 10, b: 18 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  const barW = pw / L;
+
+  // Stacked bars across all 33 layers: Phase Clock (cyan) + Object Axis (amber) + Tangle (slate)
+  for (let l = 0; l < L; l++) {
+    const p = state.buf.phase_share[l * N + tok];
+    const o = state.buf.obj_share[l * N + tok];
+    const t = state.buf.tangle_share[l * N + tok];
+    const sum = Math.max(p + o + t, 1e-5);
+    const hp = (p / sum) * ph, ho = (o / sum) * ph, ht = (t / sum) * ph;
+    const x = pad.l + l * barW;
+    ctx.fillStyle = "rgba(56, 189, 248, 0.55)";
+    ctx.fillRect(x, pad.t + ph - hp, Math.max(1, barW - 1), hp);
+    ctx.fillStyle = "rgba(251, 191, 36, 0.55)";
+    ctx.fillRect(x, pad.t + ph - hp - ho, Math.max(1, barW - 1), ho);
+    ctx.fillStyle = "rgba(71, 85, 105, 0.45)";
+    ctx.fillRect(x, pad.t + ph - hp - ho - ht, Math.max(1, barW - 1), ht);
+  }
+
+  // Own->Joint boundary at l = 5
+  const xJoint = pad.l + 5 * barW;
+  ctx.strokeStyle = "rgba(251,191,36,0.5)";
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(xJoint, pad.t); ctx.lineTo(xJoint, pad.t + ph); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Lockstep cosine curve (emerald) & Orthogonality curve (white dashed)
+  const plotLine = (arr, color, dash = []) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 1.9; ctx.setLineDash(dash);
+    ctx.beginPath();
+    for (let l = 0; l < L; l++) {
+      const v = Math.max(0, Math.min(1, arr[l * N + tok]));
+      const x = pad.l + (l + 0.5) * barW;
+      const y = pad.t + ph * (1 - v);
+      if (l === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  plotLine(state.buf.phase_lock_cos, "#34d399");
+  plotLine(state.buf.axis_ortho, "#e2e8f0", [3, 3]);
+
+  // Current layer cursor
+  const cx = pad.l + (state.layerFloat + 0.5) * barW;
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(cx, pad.t - 2); ctx.lineTo(cx, pad.t + ph + 2); ctx.stroke();
+
+  ctx.fillStyle = "#94a3b8"; ctx.font = "10px ui-monospace, monospace";
+  ctx.fillText("1.0", 4, pad.t + 8);
+  ctx.fillText("0.0", 4, pad.t + ph);
+  ctx.fillText("L01", pad.l, h - 4);
+  ctx.fillText("L06(Joint)", xJoint - 12, h - 4);
+  ctx.fillText(`L${L}`, pad.l + pw - 20, h - 4);
+}
+
+function drawM2Invariance(L, O, N, tok) {
+  const cv = document.getElementById("cv-m2");
+  const ctx = cv.getContext("2d");
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  const pad = { l: 28, r: 10, t: 10, b: 18 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+
+  let maxSnr = 1.5;
+  for (let l = 0; l < L; l++) {
+    for (let o = 0; o < O; o++) {
+      maxSnr = Math.max(maxSnr, state.buf.tube_snr[(l * O + o) * N + tok]);
+    }
+  }
+
+  state.meta.objects.forEach((obj, o) => {
+    if (!state.activeObjs.has(o)) return;
+    ctx.strokeStyle = obj.color;
+    ctx.lineWidth = 1.9;
+    ctx.beginPath();
+    for (let l = 0; l < L; l++) {
+      const v = state.buf.tube_snr[(l * O + o) * N + tok] / maxSnr;
+      const x = pad.l + (l / Math.max(L - 1, 1)) * pw;
+      const y = pad.t + ph * (1 - v);
+      if (l === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  });
+
+  const { lRound } = layerPair();
+  let curMean = 0, cnt = 0;
+  for (let o = 0; o < O; o++) {
+    if (state.activeObjs.has(o)) { curMean += state.buf.tube_snr[(lRound * O + o) * N + tok]; cnt++; }
+  }
+  document.getElementById("m2-val-lbl").textContent = `Mean SNR: ${(cnt ? curMean / cnt : 0).toFixed(2)}×`;
+
+  const cx = pad.l + (state.layerFloat / Math.max(L - 1, 1)) * pw;
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(cx, pad.t); ctx.lineTo(cx, pad.t + ph); ctx.stroke();
+
+  ctx.fillStyle = "#94a3b8"; ctx.font = "10px ui-monospace, monospace";
+  ctx.fillText(`${maxSnr.toFixed(1)}×`, 2, pad.t + 8);
+  ctx.fillText("0×", 8, pad.t + ph);
+  ctx.fillText("L01 (fat tube)", pad.l, h - 4);
+  ctx.fillText(`L${L} (tight wire)`, pad.l + pw - 90, h - 4);
+}
+
+function drawM3Chord(L, M, N, tok, lRound) {
+  const cv = document.getElementById("cv-m3");
+  const ctx = cv.getContext("2d");
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  const pad = { l: 28, r: 10, t: 10, b: 18 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  const B = state.meta.dims.B;
+  const b = state.chordIdx;
+
+  // Diagonal reference line (pure linear Euclidean chord: progress == alpha)
+  ctx.strokeStyle = "rgba(148,163,184,0.45)";
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath(); ctx.moveTo(pad.l, pad.t + ph); ctx.lineTo(pad.l + pw, pad.t); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Jump speed bars ||dh / d_alpha||
+  let maxSpd = 2.2;
+  for (let m = 0; m < M - 1; m++) {
+    maxSpd = Math.max(maxSpd, state.buf.chord_speed[((lRound * B + b) * (M - 1) + m) * N + tok]);
+  }
+  const bw = pw / (M - 1);
+  for (let m = 0; m < M - 1; m++) {
+    const spd = state.buf.chord_speed[((lRound * B + b) * (M - 1) + m) * N + tok];
+    const bh = Math.min(1, spd / maxSpd) * ph * 0.55;
+    ctx.fillStyle = "rgba(251, 191, 36, 0.28)";
+    ctx.fillRect(pad.l + m * bw + 1, pad.t + ph - bh, Math.max(1, bw - 2), bh);
+  }
+
+  // Pullback curve (teal) & Chord progress S-curve (coral)
+  const drawAlphaCurve = (arr, color) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 2.1;
+    ctx.beginPath();
+    for (let m = 0; m < M; m++) {
+      const v = Math.max(0, Math.min(1.08, arr[((lRound * B + b) * M + m) * N + tok]));
+      const x = pad.l + (m / (M - 1)) * pw;
+      const y = pad.t + ph * (1 - Math.min(1, v));
+      if (m === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  };
+  drawAlphaCurve(state.buf.chord_pullback, "#2dd4bf");
+  drawAlphaCurve(state.buf.chord_prog, "#fb7185");
+
+  const curPull = state.buf.chord_pullback[((lRound * B + b) * M + state.alphaIdx) * N + tok];
+  document.getElementById("m3-pull-lbl").textContent = `Pullback @ α: ${Math.round(curPull * 100)}%`;
+
+  const ax = pad.l + (state.alphaIdx / (M - 1)) * pw;
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(ax, pad.t); ctx.lineTo(ax, pad.t + ph); ctx.stroke();
+
+  ctx.fillStyle = "#94a3b8"; ctx.font = "10px ui-monospace, monospace";
+  ctx.fillText("1.0", 4, pad.t + 8);
+  ctx.fillText("0.0", 4, pad.t + ph);
+  ctx.fillText("α=0 (t₁)", pad.l, h - 4);
+  ctx.fillText("α=0.5", pad.l + pw * 0.45, h - 4);
+  ctx.fillText("α=1 (t₂)", pad.l + pw - 44, h - 4);
+}
+
+// ── Decoded Physical 3D Robot FK Workspace View ──
+function drawFKWorkspace() {
+  const cv = document.getElementById("cv-fk");
+  const ctx = cv.getContext("2d");
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const ch = state.meta.chords[state.chordIdx];
+  const steps = ch.steps;
+  // Compute bounding center across all alpha chunks in cm
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, minZ = 1e9, maxZ = -1e9;
+  steps.forEach(st => st.pred_fk_cm.forEach(p => {
+    minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+    minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+    minZ = Math.min(minZ, p[2]); maxZ = Math.max(maxZ, p[2]);
+  }));
+  const cx = (minX + maxX) * 0.5, cy = (minY + maxY) * 0.5, cz = (minZ + maxZ) * 0.5;
+  const span = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 6.0) * 0.62;
+
+  const cyaw = Math.cos(state.fkCam.yaw), syaw = Math.sin(state.fkCam.yaw);
+  const cp = Math.cos(state.fkCam.pitch), sp = Math.sin(state.fkCam.pitch);
+  const fov = Math.min(w, h) * 1.15;
+  const proj = (p) => {
+    const nx = (p[0] - cx) / span, ny = (p[1] - cy) / span, nz = (p[2] - cz) / span;
+    const x1 = nx * cyaw - ny * syaw;
+    const y1 = nx * syaw + ny * cyaw;
+    const z2 = nz * cp - y1 * sp;
+    const dep = y1 * cp + nz * sp + 3.2;
+    const sc = fov / Math.max(dep, 0.5);
+    return [w * 0.5 + x1 * sc, h * 0.55 - z2 * sc];
+  };
+
+  // Faint sheet of all 13 alpha chunks
+  steps.forEach((st, idx) => {
+    ctx.strokeStyle = idx === 0 ? "#38bdf8" : (idx === steps.length - 1 ? "#fbbf24" : "rgba(148,163,184,0.20)");
+    ctx.lineWidth = (idx === 0 || idx === steps.length - 1) ? 1.8 : 1.0;
+    ctx.beginPath();
+    st.pred_fk_cm.forEach((p, k) => {
+      const [sx, sy] = proj(p);
+      if (k === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    });
+    ctx.stroke();
+  });
+
+  // Active alpha decoded 60-step chunk!
+  const cur = steps[state.alphaIdx];
+  ctx.strokeStyle = "#fb7185";
+  ctx.lineWidth = 2.8;
+  ctx.beginPath();
+  cur.pred_fk_cm.forEach((p, k) => {
+    const [sx, sy] = proj(p);
+    if (k === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+  });
+  ctx.stroke();
+
+  const [sx0, sy0] = proj(cur.pred_fk_cm[0]);
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(sx0, sy0, 3.5, 0, Math.PI * 2); ctx.fill();
+
+  const gEnd = cur.pred_grip[cur.pred_grip.length - 1];
+  document.getElementById("fk-grip-lbl").textContent = `α=${cur.alpha.toFixed(2)} · grip=${Math.round(gEnd * 100)}%`;
+
+  ctx.fillStyle = "#94a3b8"; ctx.font = "10px ui-monospace, monospace";
+  ctx.fillText("t₁ chunk", 8, h - 6);
+  ctx.fillStyle = "#fb7185"; ctx.fillText(`f_α (${cur.ee_now_cm[2].toFixed(1)}cm Z)`, 74, h - 6);
+  ctx.fillStyle = "#fbbf24"; ctx.fillText("t₂ chunk", w - 58, h - 6);
+}
+
+// ── Live 3-Panel [Top | Wrist | Depth] Camera Strip & 13x13 Spatial Token Overlay ──
+function drawLiveFrameStrip() {
+  const ch = state.meta.chords[state.chordIdx];
+  const step = ch.steps[state.alphaIdx];
+  const imgUrl = step.img;
+  document.getElementById("strip-src-lbl").textContent = `${ch.id} @ α=${step.alpha.toFixed(2)}`;
+
+  const renderImg = (img) => {
+    const side = state.meta.thumb_side;
+    const cvs = [document.getElementById("cv-top"), document.getElementById("cv-wri"), document.getElementById("cv-dep")];
+    const kinds = ["img_top", "img_wrist", "depth_wrist"];
+    const tok = state.meta.tokens[state.tokenIdx];
+    cvs.forEach((cv, panelIdx) => {
+      const ctx = cv.getContext("2d");
+      ctx.clearRect(0, 0, side, side);
+      ctx.drawImage(img, panelIdx * side, 0, side, side, 0, 0, side, side);
+      // Subtle 13x13 grid
+      const cell = side / 13;
+      ctx.strokeStyle = "rgba(255,255,255,0.10)";
+      ctx.lineWidth = 0.7;
+      for (let i = 1; i < 13; i++) {
+        ctx.beginPath(); ctx.moveTo(i * cell, 0); ctx.lineTo(i * cell, side); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, i * cell); ctx.lineTo(side, i * cell); ctx.stroke();
+      }
+      if (tok.kind === kinds[panelIdx] && tok.grid_rc) {
+        const [r, c] = tok.grid_rc;
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 2.2;
+        ctx.strokeRect(c * cell + 1, r * cell + 1, cell - 2, cell - 2);
+      }
+    });
+  };
+
+  if (state.stripCache.has(imgUrl)) {
+    const cached = state.stripCache.get(imgUrl);
+    if (cached.complete) renderImg(cached);
+    return;
+  }
+  const im = new Image();
+  state.stripCache.set(imgUrl, im);
+  im.onload = () => renderImg(im);
+  im.src = imgUrl;
+}
+
+// ── UI Initialization & Event Binding ──
+function selectToken(tokId) {
+  state.tokenIdx = tokId;
+  document.querySelectorAll(".st-cell, .act-cell, .tok-chip").forEach(el => {
+    el.classList.toggle("sel", Number(el.dataset.tid) === tokId);
+  });
+  const presetEl = document.getElementById("preset-select");
+  const match = state.meta.presets.find(p => p.token === tokId);
+  if (match) presetEl.value = String(tokId);
+  rebuild3DGeometry();
+  drawMetricsAndReadouts();
+}
+
+function initUI() {
+  const meta = state.meta;
+
+  // Header badge
+  const ckptPill = document.getElementById("ckpt-pill");
+  ckptPill.textContent = meta.checkpoint_label;
+  if (meta.mode === "dry_run_cpu") ckptPill.classList.add("warn");
+
+  // Layer slider max
+  const elLayer = document.getElementById("layer-slider");
+  elLayer.max = String(meta.dims.L - 1);
+  elLayer.value = String(meta.dims.L - 1);
+  state.layerFloat = meta.dims.L - 1;
+
+  // Token presets
+  const elPreset = document.getElementById("preset-select");
+  meta.presets.forEach(p => {
+    const opt = document.createElement("option");
+    opt.value = String(p.token);
+    opt.textContent = p.name;
+    elPreset.appendChild(opt);
+  });
+  state.tokenIdx = meta.presets[0].token;
+  elPreset.addEventListener("change", () => selectToken(Number(elPreset.value)));
+
+  // 13x13 Camera/Depth patch clickers
+  [["cv-top", "img_top"], ["cv-wri", "img_wrist"], ["cv-dep", "depth_wrist"]].forEach(([cid, kind]) => {
+    const cv = document.getElementById(cid);
+    cv.addEventListener("click", e => {
+      const r = cv.getBoundingClientRect();
+      const col = Math.min(12, Math.max(0, Math.floor(((e.clientX - r.left) / r.width) * 13)));
+      const row = Math.min(12, Math.max(0, Math.floor(((e.clientY - r.top) / r.height) * 13)));
+      const found = meta.tokens.find(t => t.kind === kind && t.grid_rc && t.grid_rc[0] === row && t.grid_rc[1] === col);
+      if (found) selectToken(found.id);
+    });
+  });
+
+  // Proprio 3x6 grid
+  const stTokens = meta.tokens.filter(t => t.kind === "state");
+  const stGrid = document.getElementById("state-grid");
+  ["pos", "vel", "torque"].forEach(part => {
+    const lbl = document.createElement("div");
+    lbl.style.color = "var(--muted)";
+    lbl.textContent = part === "torque" ? "trq" : part;
+    stGrid.appendChild(lbl);
+    stTokens.filter(t => t.state_part === part).forEach(t => {
+      const cell = document.createElement("div");
+      cell.className = "st-cell";
+      cell.dataset.tid = String(t.id);
+      cell.title = t.label;
+      cell.textContent = t.age.replace("s", "");
+      cell.addEventListener("click", () => selectToken(t.id));
+      stGrid.appendChild(cell);
+    });
+  });
+
+  // Action 60 bar
+  const actBar = document.getElementById("act-bar");
+  meta.tokens.filter(t => t.kind === "action").forEach(t => {
+    const c = document.createElement("div");
+    c.className = "act-cell";
+    c.dataset.tid = String(t.id);
+    c.title = t.label;
+    c.addEventListener("mouseenter", () => { document.getElementById("act-hover-lbl").textContent = t.short + " " + t.age; });
+    c.addEventListener("click", () => selectToken(t.id));
+    actBar.appendChild(c);
+  });
+
+  // Prompt key slots + History + Future Video chips
+  const extraWrap = document.getElementById("extra-chips");
+  const keyTextIds = new Set([7, 10, 14, 16, 17, 27, 32]);
+  meta.tokens.filter(t => (t.kind === "text" && keyTextIds.has(t.text_idx)) || t.kind === "history_vid" || t.kind === "future_vid")
+    .forEach(t => {
+      const ch = document.createElement("span");
+      ch.className = "tok-chip";
+      ch.dataset.tid = String(t.id);
+      ch.title = t.label;
+      ch.textContent = t.short;
+      ch.addEventListener("click", () => selectToken(t.id));
+      extraWrap.appendChild(ch);
+    });
+
+  // Objects 2x2 chips
+  const objGrid = document.getElementById("obj-grid");
+  meta.objects.forEach((obj, oIdx) => {
+    const el = document.createElement("div");
+    el.className = "obj-chip on";
+    el.innerHTML = `<span><i class="dot" style="background:${obj.color}"></i>${obj.label}</span><span style="color:var(--dim);font-family:ui-monospace,monospace;">×5</span>`;
+    el.addEventListener("click", () => {
+      if (state.activeObjs.has(oIdx) && state.activeObjs.size > 1) state.activeObjs.delete(oIdx);
+      else state.activeObjs.add(oIdx);
+      el.className = `obj-chip ${state.activeObjs.has(oIdx) ? "on" : "off"}`;
+      rebuild3DGeometry();
+      drawMetricsAndReadouts();
+    });
+    objGrid.appendChild(el);
+  });
+
+  // Color mode & switches
+  document.querySelectorAll("#seg-color button").forEach(b => {
+    b.addEventListener("click", () => {
+      state.colorMode = b.dataset.val;
+      document.querySelectorAll("#seg-color button").forEach(x => x.classList.toggle("on", x === b));
+      rebuild3DGeometry();
+    });
+  });
+
+  const bindSwitch = (id, key) => {
+    const el = document.getElementById(id);
+    el.addEventListener("click", () => {
+      state[key] = !state[key];
+      el.classList.toggle("on", state[key]);
+      rebuild3DGeometry();
+    });
+  };
+  bindSwitch("sw-tubes", "showTubes");
+  bindSwitch("sw-rungs", "showRungs");
+  bindSwitch("sw-cycles", "showCycles");
+  bindSwitch("sw-chord", "showChord");
+
+  // Chord Probe selector & alpha slider
+  const elChord = document.getElementById("chord-select");
+  meta.chords.forEach((ch, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(idx);
+    opt.textContent = ch.label;
+    elChord.appendChild(opt);
+  });
+  const elAlpha = document.getElementById("alpha-slider");
+  elAlpha.max = String(meta.dims.M - 1);
+  state.alphaIdx = Math.floor((meta.dims.M - 1) / 2);
+  elAlpha.value = String(state.alphaIdx);
+
+  const syncChordUI = () => {
+    const ch = meta.chords[state.chordIdx];
+    const st = ch.steps[state.alphaIdx];
+    document.getElementById("alpha-lbl").textContent = `α=${st.alpha.toFixed(2)}`;
+    document.getElementById("chord-desc").textContent = ch.desc;
+    rebuild3DGeometry();
+    drawMetricsAndReadouts();
+  };
+  elChord.addEventListener("change", () => { state.chordIdx = Number(elChord.value); syncChordUI(); });
+  elAlpha.addEventListener("input", () => { state.playAlpha = false; state.alphaIdx = Number(elAlpha.value); syncChordUI(); });
+
+  document.getElementById("btn-alpha-play").addEventListener("click", () => {
+    state.playAlpha = !state.playAlpha;
+    document.getElementById("btn-alpha-play").textContent = state.playAlpha ? "⏸ α" : "▶ α";
+  });
+
+  // Layer scrubber & play button
+  elLayer.addEventListener("input", () => {
+    state.playLayer = false;
+    document.getElementById("btn-layer-play").textContent = "▶ Morph L01→33";
+    state.layerFloat = Number(elLayer.value);
+    rebuild3DGeometry();
+    drawMetricsAndReadouts();
+  });
+  document.getElementById("btn-layer-play").addEventListener("click", () => {
+    state.playLayer = !state.playLayer;
+    document.getElementById("btn-layer-play").textContent = state.playLayer ? "⏸ Morphing…" : "▶ Morph L01→33";
+  });
+
+  // Click M1 or M2 layer chart to jump directly to that layer
+  ["cv-m1", "cv-m2"].forEach(cid => {
+    const cv = document.getElementById(cid);
+    cv.style.cursor = "pointer";
+    cv.addEventListener("click", e => {
+      const r = cv.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (e.clientX - r.left - 28) / (r.width - 38)));
+      state.layerFloat = frac * (meta.dims.L - 1);
+      elLayer.value = String(state.layerFloat);
+      rebuild3DGeometry();
+      drawMetricsAndReadouts();
+    });
+  });
+
+  // Click M3 alpha chart to jump alpha
+  const cvM3 = document.getElementById("cv-m3");
+  cvM3.style.cursor = "pointer";
+  cvM3.addEventListener("click", e => {
+    const r = cvM3.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - r.left - 28) / (r.width - 38)));
+    state.alphaIdx = Math.round(frac * (meta.dims.M - 1));
+    elAlpha.value = String(state.alphaIdx);
+    syncChordUI();
+  });
+
+  // Orbit FK mini-canvas
+  setupFallbackOrbit(document.getElementById("cv-fk"), state.fkCam);
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", e => {
+    if (e.code === "Space") {
+      e.preventDefault();
+      document.getElementById("btn-layer-play").click();
+    } else if (e.key === "[" || e.key === "]") {
+      state.alphaIdx = Math.max(0, Math.min(meta.dims.M - 1, state.alphaIdx + (e.key === "]" ? 1 : -1)));
+      elAlpha.value = String(state.alphaIdx);
+      syncChordUI();
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      state.layerFloat = Math.max(0, Math.min(meta.dims.L - 1, Math.round(state.layerFloat) + (e.key === "ArrowRight" ? 1 : -1)));
+      elLayer.value = String(state.layerFloat);
+      rebuild3DGeometry();
+      drawMetricsAndReadouts();
+    }
+  });
+
+  syncChordUI();
+  selectToken(state.tokenIdx);
+}
+
+// ── Load Bundle & Start 60 FPS Render Loop ──
+async function boot() {
+  try {
+    const [metaRes, binRes] = await Promise.all([fetch("./meta.json"), fetch("./cylinder.bin")]);
+    if (!metaRes.ok || !binRes.ok) throw new Error(`HTTP ${metaRes.status} / ${binRes.status}`);
+    const meta = await metaRes.json();
+    const ab = await binRes.arrayBuffer();
+    const u16 = new Uint16Array(ab);
+
+    const buf = {};
+    let cursor = 0;
+    for (const sec of meta.binary_layout.sections) {
+      const count = sec.shape.reduce((a, b) => a * b, 1);
+      buf[sec.name] = decodeSection(u16, cursor, count);
+      cursor += count;
+    }
+
+    state.meta = meta;
+    state.buf = buf;
+    document.getElementById("loading-overlay").style.display = "none";
+    initUI();
+  } catch (err) {
+    document.getElementById("loading-msg").innerHTML = `<span style="color:#fb7185">Failed to load bundle: ${err.message}</span>`;
+    console.error(err);
+  }
+}
+
+let lastT = performance.now();
+let alphaTimer = 0;
+function animate(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+
+  if (state.meta) {
+    let dirty = false;
+    if (state.playLayer) {
+      state.layerFloat += dt * 3.8;
+      if (state.layerFloat >= state.meta.dims.L - 1) state.layerFloat = 0;
+      document.getElementById("layer-slider").value = String(state.layerFloat);
+      dirty = true;
+    }
+    if (state.playAlpha) {
+      alphaTimer += dt;
+      if (alphaTimer > 0.22) {
+        alphaTimer = 0;
+        state.alphaIdx = (state.alphaIdx + 1) % state.meta.dims.M;
+        document.getElementById("alpha-slider").value = String(state.alphaIdx);
+        document.getElementById("alpha-lbl").textContent = `α=${state.meta.chords[state.chordIdx].steps[state.alphaIdx].alpha.toFixed(2)}`;
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      rebuild3DGeometry();
+      drawMetricsAndReadouts();
+    }
+  }
+
+  if (renderer && scene && camera) {
+    const r = cv3d.parentElement.getBoundingClientRect();
+    if (cv3d.clientWidth !== Math.floor(r.width) || cv3d.clientHeight !== Math.floor(r.height)) {
+      renderer.setSize(r.width, r.height, false);
+      camera.aspect = r.width / Math.max(r.height, 1);
+      camera.updateProjectionMatrix();
+    }
+    controls.update();
+    renderer.render(scene, camera);
+  }
+  requestAnimationFrame(animate);
+}
+
+boot();
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>

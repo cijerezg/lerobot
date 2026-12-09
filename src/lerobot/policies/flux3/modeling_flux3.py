@@ -266,11 +266,11 @@ class Flux3Policy(PreTrainedPolicy):
         prefixes: list[str] = []
         if cfg.freeze_text_stem:
             prefixes.extend(("txt_in.", "txt_mode_blocks.", "early_stream_modulations.txt."))
+        if cfg.freeze_video_emb or cfg.freeze_video_stem:
+            prefixes.extend(("emb_in.video.", "emb_in.video_cond."))
         if cfg.freeze_video_stem:
             prefixes.extend(
                 (
-                    "emb_in.video.",
-                    "emb_in.video_cond.",
                     "content_mode_blocks.video.",
                     "content_mode_blocks.video_cond.",
                     "early_stream_modulations.video.",

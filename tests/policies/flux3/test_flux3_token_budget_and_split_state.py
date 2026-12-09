@@ -247,7 +247,9 @@ def test_workspace_flux3_configs_parse_and_align_lookbacks(cfg_name: str):
     assert p.future_video_stride == 6
     assert p.future_cameras == ["observation.images.wrist"]
     assert p.future_latent_hw == (13, 13)
-    assert p.video_loss_weight == pytest.approx(0.04)
+    assert p.video_loss_weight == pytest.approx(2.0)
+    assert p.freeze_video_emb is True
+    assert p.freeze_video_stem is False
 
     fps = float(cfg.env.fps)
     per_key = p.memory.history_offsets(fps)
@@ -382,18 +384,18 @@ def test_val_loss_prepacked_option_a_input_swap(fake_text_encoder, patch_vae, tm
     for key in ("val_swap_image", "val_swap_depth", "val_swap_state", "val_swap_velocity", "val_swap_torque"):
         assert m1[key] > 0.0, f"{key} was zero"
 
-    # Verify workspace config_rl.yaml parses into 31 contrasts (10 trq + 8 vel + 5 img + 5 dep + 3 state)
+    # Verify workspace config_rl.yaml parses into 20 contrasts (4 per factor across trq/vel/img/dep/state)
     repo_root = Path(__file__).resolve().parents[4]
     real_cfg = TrainRLServerPipelineConfig.from_pretrained(str(repo_root / "config_rl.yaml"))
     contrasts = _parse_targeted_swap_pairs(
         real_cfg.probe_parameters.input_swap_pairs,
-        9084,
+        6717,
         1,
         use_wrist_depth=True,
         state_dim=21,
         action_dim=7,
         enabled_factors={"state", "image", "depth", "velocity", "torque"},
     )
-    assert len(contrasts) == 31
+    assert len(contrasts) == 20
     by_factor = {f: sum(1 for _, _, cf in contrasts if cf == f) for f in ("image", "depth", "state", "velocity", "torque")}
-    assert by_factor == {"image": 5, "depth": 5, "state": 3, "velocity": 8, "torque": 10}
+    assert by_factor == {"image": 4, "depth": 4, "state": 4, "velocity": 4, "torque": 4}
