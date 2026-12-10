@@ -236,16 +236,6 @@ Uses `policy.pretrained_path` in `config_rl.yaml`. Captures separate image/state
 
 Pick a geometry (raw cosines are ~1 everywhere; robot- or episode-centered shows the structure) and a measure (cosine, L2 distance, norm ratio), an episode, then slide through frames: cameras, the within-episode matrix, the frame's profile against the background level, the ranked matches in other episodes (top 5 episodes per category) and the aligned cross-episode grid follow. The grid centers the selected frame and its match and compares the two episodes at offsets of ±Δ·span seconds (Δ 1–8 s, 11×11 or 15×15). Sampling is one frame every `repr_stride_s` (2 s); whole episodes are kept while they fit `repr_max_frames` (1600 → about 18 three-minute episodes); constant text doubles captures. `max_episodes` is per robot and counts training episodes; held-out (val) episodes go first under `repr_holdout_episodes` (default all). The report shows the stride and median gap. Changing the stride or frame budget needs recollection.
 
-## Token orbits (3D multi-layer token trajectories)
-
-Extracts 6 DiT layers (`L02`, `L05` own-stream + `L09`, `L16`, `L24`, `L33` joint blocks) across 629 clickable tokens (`13×13` top/wrist/depth patches, 6-step `pos/vel/torque` state, 60-step action chunk, prompt text, history/future video) over curated 1-cycle and 2-cycle `approach → grasp → move → release` clips (`lerobot/adhocs/token_orbits/clips.json`), writing a self-contained bundle to `outputs/analysis/token_orbits/latest` (`lerobot/adhocs/token_orbits/README.md`). Viewer serves at http://127.0.0.1:8774 with zero GPU usage.
-
-```bash
-uv run python lerobot/adhocs/token_orbits/extract.py \
-    --checkpoint outputs/runs/rebot-flux3-tidy-20261204/checkpoints/001400/pretrained_model
-# Optional flags: --out DIR, --caption-mode fixed, --sampling-step -1, --layers 1 4 8 15 23 32, --dry-run-cpu
-uv run python lerobot/adhocs/token_orbits/serve.py [--bundle outputs/analysis/token_orbits/latest] [--port 8774]
-```
 
 ## Probe compare
 
