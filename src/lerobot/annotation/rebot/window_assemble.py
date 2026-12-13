@@ -29,7 +29,7 @@ from lerobot.annotation.rebot.tip_motion import measure, tip
 HORIZON = 30  # frames the policy predicts ahead (1 s)
 WORK = Path(sys.argv[1])
 
-rows, mistakes = [], []
+rows, mistakes, sub_episodes = [], [], []
 for path in sorted(WORK.glob("*/labels.json")):
     name = path.parent.name
     doc = json.loads(path.read_text())
@@ -38,12 +38,60 @@ for path in sorted(WORK.glob("*/labels.json")):
     segments = sorted(doc["segments"], key=lambda s: s["start"])
     assert segments[0]["start"] == window["start"] and segments[-1]["end"] == window["end"], name
     assert all(a["end"] == b["start"] for a, b in zip(segments, segments[1:])), name
+    win_mistakes = doc.get("mistakes", [])
+    win_subs = sorted(doc.get("sub_episodes", []), key=lambda u: u["start"])
     for s in segments:
         # a mistake covers the whole motion, from its start to the event frame
-        touched = [m["type"] for m in doc["mistakes"] if m["start"] < s["end"] and m["event_frame"] >= s["start"]]
+        touched = [m["type"] for m in win_mistakes if m["start"] < s["end"] and m["event_frame"] >= s["start"]]
+        failed_sub = any(
+            u.get("outcome") == "mistake" and u["start"] < s["end"] and u["end"] > s["start"]
+            for u in win_subs
+        )
         rows.append({"window": name, "root": window["root"], "episode": window["episode"], **s,
-                     "speed": signals.tip_speed_cm_s.loc[s["start"]:s["end"] - 1].mean(), "mistake": ", ".join(touched)})
-    mistakes += [{"window": name, **m} for m in doc["mistakes"]]
+                     "speed": signals.tip_speed_cm_s.loc[s["start"]:s["end"] - 1].mean(),
+                     "mistake": ", ".join(touched), "in_failed_sub": failed_sub})
+    mistakes += [{"window": name, "root": window["root"], "episode": window["episode"], **m} for m in win_mistakes]
+    for idx_u, u in enumerate(win_subs):
+        u_mistakes = [m["type"] for m in win_mistakes if m["start"] < u["end"] and m["event_frame"] >= u["start"]]
+        first_cls_in_u = next((s["class"] for s in segments if s["start"] >= u["start"] and s["start"] < u["end"]), "")
+        continues_prev = bool(u.get("continues_prev")) or (
+            idx_u == 0 and int(u["start"]) == int(window["start"]) and int(window["start"]) > 0 and first_cls_in_u in ("move", "release", "adjust", "push in")
+        )
+        entry = {
+            "window": name,
+            "root": window["root"],
+            "episode": window["episode"],
+            "start": int(u["start"]),
+            "end": int(u["end"]),
+            "piece": str(u.get("piece", "")),
+            "target_coords": str(u.get("target_coords", "")),
+            "outcome": str(u["outcome"]),
+            "placed": u["outcome"] == "success",
+            "had_mistake": bool(u_mistakes) or u["outcome"] == "mistake",
+            "mistake_types": ", ".join(u_mistakes),
+            "note": str(u.get("note", "")),
+        }
+        if (
+            continues_prev
+            and sub_episodes
+            and sub_episodes[-1]["root"] == entry["root"]
+            and sub_episodes[-1]["episode"] == entry["episode"]
+            and sub_episodes[-1]["end"] == entry["start"]
+        ):
+            prev_u = sub_episodes[-1]
+            prev_u["window"] = f"{prev_u['window']}..{name}"
+            prev_u["end"] = entry["end"]
+            if entry["target_coords"]:
+                prev_u["target_coords"] = entry["target_coords"]
+            prev_u["outcome"] = entry["outcome"]
+            prev_u["placed"] = entry["placed"]
+            prev_u["had_mistake"] = prev_u["had_mistake"] or entry["had_mistake"]
+            comb_m = [x for x in (prev_u["mistake_types"], entry["mistake_types"]) if x]
+            prev_u["mistake_types"] = ", ".join(comb_m)
+            comb_n = [x for x in (prev_u["note"], entry["note"]) if x]
+            prev_u["note"] = " | ".join(comb_n)
+        else:
+            sub_episodes.append(entry)
 
 table = pd.DataFrame(rows)
 tips = {key: tip(*key) for key in set(zip(table.root, table.episode))}
@@ -53,7 +101,9 @@ quality = []
 for i, r in table.iterrows():
     good = r.quality == "high" and not r.mistake
     if r["class"] == "release":
-        good = good and i > 0 and table.root[i - 1] == r.root and table.episode[i - 1] == r.episode and table.end[i - 1] == r.start and table["class"][i - 1] == "move" and quality[i - 1] == "high"
+        good = good and not r.in_failed_sub and i > 0 and table.root[i - 1] == r.root and table.episode[i - 1] == r.episode and table.end[i - 1] == r.start and table["class"][i - 1] == "move" and quality[i - 1] == "high"
+    elif r["class"] in ("adjust", "push in"):
+        good = good and not r.in_failed_sub
     quality.append("high" if good else None)
 table["quality"] = quality
 # a class with fewer than 30 segments has no cuts and gets no speed label (rubric section 3)
@@ -86,6 +136,13 @@ for name, part in table.groupby("window"):
     lines.append("")
 lines += ["## Mistakes", "", "| window | motion (start - event) | label on frames | type | note |", "|---|---|---|---|---|"]
 lines += [f"| {m['window']} | {m['start']}-{m['event_frame']} | {m['start'] - HORIZON}-{m['event_frame']} | {m['type']} | {m['note'].replace('|', '/')} |" for m in mistakes]
+if sub_episodes:
+    lines += ["", "## Sub-episodes (critic units)", "", "| window | episode | frames | piece | target_coords | outcome | had_mistake | mistakes | note |", "|---|---|---|---|---|---|---|---|---|"]
+    lines += [
+        f"| {u['window']} | {u['episode']} | {u['start']}-{u['end']} | {u['piece']} | {u['target_coords']} | {u['outcome']} | {u['had_mistake']} | {u['mistake_types']} | {u['note'].replace('|', '/')} |"
+        for u in sub_episodes
+    ]
+    (WORK / "sub_episodes.json").write_text(json.dumps(sub_episodes, indent=1))
 (WORK / "mistakes.json").write_text(json.dumps(mistakes, indent=1))
 table.to_json(WORK / "table.json", orient="records")
 (WORK / "review.md").write_text("\n".join(lines) + "\n")
@@ -94,3 +151,6 @@ print(table.groupby("class").agg(n=("speed", "size"), high=("quality", lambda q:
                                  p10=("speed", lambda v: v.quantile(0.1)), p50=("speed", "median"), p90=("speed", lambda v: v.quantile(0.9))).round(1))
 print(table.groupby("window").agg(n=("speed", "size"), high=("quality", lambda q: (q == "high").sum())))
 print(per_frame.groupby("window").agg(frames=("high", "size"), high=("high", "sum"), mistake=("mistake", lambda m: (m != "").sum())))
+if sub_episodes:
+    sub_df = pd.DataFrame(sub_episodes)
+    print(sub_df.groupby("outcome").agg(units=("start", "size"), with_mistake=("had_mistake", "sum")))

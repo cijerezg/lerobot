@@ -17,6 +17,7 @@ read off the frames.
 | mistake | span | type (section 4) | frames + signals |
 | quality | segment | high, or nothing | frames decide, tip path as support (section 5) |
 | tip target | frame | offset to the next gripper event | computed (section 6) |
+| sub-episode (Lego) | unit | piece, target coords, `success` / `mistake` | frames + mistakes (section 2.1) |
 
 Not labelled any more: precision, contact strategy, control mode, quality grades 1-4, quality spans and their causes.
 
@@ -56,7 +57,30 @@ every episode (list below; a new object or place gets a new line there).
   pass).
 - Segments tile the episode with no gap. Idle stretches and aimless motion are cut before labelling, as before; an
   episode ends when its last useful step is done.
-- The task string stays the operator's short goal ("tidy up the table").
+- The task string stays the operator's short goal ("tidy up the table", or "build on the green board" for Lego).
+
+### 2.1 Lego board assembly (`build on the green board`, 2026-12-13)
+
+- **Board coordinate system (`8 x 16` green baseplate):**
+  - One yellow `2x2` L-corner piece (3 studs) is glued to a corner of the green board. **`(0, 0)`** is the outermost corner stud *under* that yellow piece, **`x ∈ 0..15`** runs along the **long 16-stud edge** away from `(0, 0)`, and **`y ∈ 0..7`** runs along the **short 8-stud edge** away from `(0, 0)` (so the glued yellow L-piece itself covers `(0, 0)`, `(1, 0)` and `(0, 1)`).
+  - Verify stud coordinates against the piece size: a `WxL` brick placed axis-aligned covers `(x1, y1)-(x2, y2)` with `x1 <= x2`, `y1 <= y2`, and `{x2 - x1 + 1, y2 - y1 + 1} == {W, L}`.
+- **Piece naming & duplicates:**
+  - Format `<color> <WxL>` with `W <= L`: e.g. `white 2x6`, `white 2x4`, `white 2x3`, `white 2x2`, `white 1x6`, `white 1x4`, `tan 2x4`, `tan 2x3`, `brown 2x4`, `brown 2x2`, `light blue 2x4`, `light blue 2x2`, `green 2x4`, `green 2x2`, `yellow 2x2`, `grey 2x2`, `white 2x2 corner`, `light blue 2x2 corner`, `yellow 2x2 corner`, `grey 2x2 corner`.
+  - On `approach` and `grasp`, when duplicate loose pieces of the same `<color> <WxL>` sit on the table, disambiguate relative to the green board in the fixed top-camera view (`north of the green board` = upper part of top view, `south of the green board` = lower/near-robot part, `west of the green board` = left, `east of the green board` = right). Once grasped (`move`, `release`, `adjust`, `push in`), omit the location phrase.
+- **Grasp orientation on `approach` and `grasp`:**
+  - For rectangular bricks (`W < L`): append **`along long side`** when the two finger pads contact/run parallel to the long faces (narrow 1- or 2-stud grip span, `grip_angle` during hold typically `-5°..-48°`), or **`along short side`** when the finger pads contact the two short ends (wide 3-, 4- or 6-stud grip span, `grip_angle` during hold typically `-65°..-155°`).
+  - Omit `along ...` on symmetric `2x2` squares and `2x2 corner` pieces.
+- **Lego step sequence (per piece):**
+  1. `approach`: `approach <piece>[ <location>][ along long side | along short side]` (end of previous step to ~2.5 s before hold starts).
+  2. `grasp`: `grasp <piece>[ <location>][ along long side | along short side]` (~2.5 s before hold starts to hold starts).
+  3. `move`: `move <piece> to (x1, y1)-(x2, y2)[ on top of <color WxL> | second layer | third layer]` (hold starts until the piece arrives on the target studs, ~0.5–1 s before fingers open). For a `2x2 corner` piece (3 studs), write `move <piece> to (x1, y1)-(x2, y2) open (xo, yo)` naming the empty stud of its `2x2` box. When stacking above Layer 1, add `on top of <color WxL>` if resting cleanly on one piece, or `second layer` / `third layer` if spanning multiple pieces.
+  4. `release`: `release <piece>` (fingers open to leave the piece on the studs, until fingers clear or begin adjusting / closing to push).
+  5. `adjust` *(optional)*: `adjust <piece>` (fingers nudge, tap or align the released piece into stud alignment without lifting/carrying it elsewhere).
+  6. `push in`: `push in <piece>` (gripper closes — typically near `0°` as a plunger — and presses down onto the piece to snap it onto the studs, including multi-spot taps along a long brick, until the arm lifts away for the next piece or `return home`).
+  7. `return home`: `return home` (at episode end when the arm parks).
+- **Sub-episodes (critic units):**
+  - Each piece attempt forms one sub-episode (`meta/sub_episodes.parquet`), spanning from the start of `approach` (or retry `grasp`) through the end of `push in` (or end of `release`/`adjust` if no push follows, or end of a failed attempt when abandoned or dropped before switching pieces / parking).
+  - `outcome` is `"success"` when the piece ends seated on its target studs on the board at the end of the sub-episode, and `"mistake"` when the attempt fails to seat the piece (missed/abandoned grasp, dropped off-target, or knocked off). All non-`return home` frames belong to a sub-episode.
 
 ## 3. Speed
 

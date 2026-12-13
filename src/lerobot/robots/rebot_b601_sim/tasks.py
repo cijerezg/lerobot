@@ -64,9 +64,9 @@ from .scorer import TaskScorer
 from .tube_task import tube_peg_scorer
 from .twin_tasks import FoldKitScorer, pick_place_scorer, sequence_scorer
 
-TIERS = ("easy", "hard", "twin_l1", "twin_l2", "twin_l3", "twin_l4", "tube", "choice", "tube_half", "tube_near", "small", "small_near", "small_turned", "small_neutral")
+TIERS = ("easy", "hard", "twin_l1", "twin_l2", "twin_l3", "twin_l4", "tube", "choice", "tube_half", "tube_near", "small", "small_near", "small_turned", "small_neutral", "lego")
 TWIN_TIERS = TIERS[2:6]
-TIER_TIME_S = {"twin_l1": 30.0, "twin_l2": 45.0, "twin_l3": 90.0, "twin_l4": 120.0, "tube": 45.0, "choice": 30.0, "small": 25.0, "small_near": 15.0, "small_turned": 15.0, "small_neutral": 30.0}  # episode budget per tier; small/nut overridden in _small_task
+TIER_TIME_S = {"twin_l1": 30.0, "twin_l2": 45.0, "twin_l3": 90.0, "twin_l4": 120.0, "tube": 45.0, "choice": 30.0, "small": 25.0, "small_near": 15.0, "small_turned": 15.0, "small_neutral": 30.0, "lego": 30.0}  # episode budget per tier; small/nut overridden in _small_task
 # res600 run at 60 s: L1 successes finished by 25 s, L2 by 50 s (one), L4 sequences cannot finish in 60 s. Old tiers keep the config's value.
 SCENES_DIR = Path(__file__).resolve().parent / "scenes"
 
@@ -348,6 +348,46 @@ TASKS.update({f"choice_{pair}_ask_{asked.split('_')[0]}": _choice_task(asked, ot
               for pair, (a, b) in _CHOICE_PAIRS.items() for asked, other in ((a, b), (b, a))})
 CHOICE_LAYOUTS = tuple(name for name in TASKS if name.startswith("choice_"))
 
+
+def _lego_task(*bodies: str, tier: str = "lego") -> Task:
+    """LEGO task ("put the white pieces in the green board"): place one or more white LEGO pieces on ``lego_board`` in any order."""
+    n = len(bodies)
+    steps = tuple(
+        step
+        for _ in bodies
+        for step in ("approach white piece", "grasp white piece", "move white piece to green board", "release white piece")
+    ) + ("return home",)
+    cursors = tuple(tuple(4 * i + c for c in (1, 1, 2, 2, 3, 4)) for i in range(n))
+    regions = ("lego_board_region",) * n
+    scorer = (
+        pick_place_scorer(bodies[0], cursors[0], region=regions[0])
+        if n == 1
+        else sequence_scorer(bodies, cursors, any_order=True, regions=regions)
+    )
+    return Task(
+        tier=tier,
+        task="put the white pieces in the green board",
+        sheet_id=None,
+        eval_subtasks=steps,
+        eval_subtask_precisions=(3, 3, 3, 3) * n + (1,),
+        eval_subtask_contacts=("na", "top-pinch", "na", "drop") * n + ("na",),
+        scorer=scorer,
+        time_s=30.0 * n,
+        robot=_SMALL_ROBOT,
+    )
+
+
+_LEGO_LAYOUTS = {
+    "lego_single_2x4": ("lego_white_2x4",),
+    "lego_single_2x6": ("lego_white_2x6",),
+    "lego_single_2x2": ("lego_white_2x2",),
+    "lego_white_three": ("lego_white_2x6", "lego_white_2x4", "lego_white_2x2"),
+    "lego_clutter_simple": ("lego_white_2x6", "lego_white_2x2"),
+    "lego_clutter_full": ("lego_white_2x6", "lego_white_2x4", "lego_white_2x2", "lego_white_corner"),
+}
+TASKS.update({name: _lego_task(*bodies) for name, bodies in _LEGO_LAYOUTS.items()})
+LEGO_LAYOUTS = tuple(_LEGO_LAYOUTS)
+
 # The eval set (run_sim_eval.sh): the twin levels in order; a layout runs through its placements twin_<...>_p<k> on disk (``variants``).
 LAYOUTS = tuple(name for name in TASKS if name.startswith("twin_"))
 
@@ -387,6 +427,8 @@ def config_layouts(config_path: str) -> list[str]:
         return eval_layouts(TUBE_LAYOUTS)
     if tier == "choice":
         return eval_layouts(CHOICE_LAYOUTS)
+    if tier == "lego":
+        return eval_layouts(LEGO_LAYOUTS)
     return eval_layouts(LAYOUTS)
 
 
@@ -411,6 +453,8 @@ def main() -> None:
         print(" ".join(eval_layouts(SMALL_NEUTRAL_LAYOUTS)))
     elif sys.argv[1] == "choice_layouts":
         print(" ".join(eval_layouts(CHOICE_LAYOUTS)))
+    elif sys.argv[1] == "lego_layouts":
+        print(" ".join(eval_layouts(LEGO_LAYOUTS)))
     elif sys.argv[1] == "overrides":
         print("\n".join(task_for(sys.argv[2]).overrides()))
 

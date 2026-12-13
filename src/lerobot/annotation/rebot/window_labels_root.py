@@ -32,23 +32,31 @@ if __name__ == "__main__":
     table = pd.DataFrame(json.loads((work / "table.json").read_text()))
     frames = pd.read_csv(work / "frames.csv", keep_default_na=False)
     windows = json.loads((work / "windows.json").read_text())
+    sub_episodes_all = json.loads((work / "sub_episodes.json").read_text()) if (work / "sub_episodes.json").exists() else []
     frames["root"] = frames.window.map(lambda w: windows[w]["root"])
     frames["episode"] = frames.window.map(lambda w: windows[w]["episode"])
     for root, root_table in table.groupby("root"):
         episodes = pd.read_parquet(WORKSPACE / root / "meta/episodes/chunk-000/file-000.parquet").set_index("episode_index")
-        rows, speed = [], []
+        rows, speed, seg_qualities, high_runs, sub_rows = [], [], [], [], []
+        root_subs = [u for u in sub_episodes_all if u["root"] == root]
         for episode, t in root_table.groupby("episode"):
             t = t.sort_values("start")
             n = int(episodes.loc[episode, "length"])
             assert t.start.iloc[0] == 0 and t.end.iloc[-1] == n and (t.start.values[1:] == t.end.values[:-1]).all(), (root, episode)
             segments = []
+            ep_quals = []
+            window = None
             for s in t.itertuples():
+                is_high = s.quality == "high"
                 if segments and s.window != window and segments[-1]["subtask"] == s.subtask:
                     segments[-1]["to_index"] = s.end
+                    ep_quals[-1] = 5 if (ep_quals[-1] == 5 and is_high) else -1
                 else:
                     segments.append(dict(from_index=s.start, to_index=s.end, subtask=s.subtask, what_happens=s.evidence))
+                    ep_quals.append(5 if is_high else -1)
                 window = s.window
                 speed.append(dict(episode=episode, from_index=s.start, to_index=s.end, level=s.level or "normal"))
+            seg_qualities.extend(ep_quals)
             f = frames[(frames.root == root) & (frames.episode == episode)].sort_values("frame")
             assert (f.frame.values == range(n)).all(), (root, episode)
             run = (f.mistake != f.mistake.shift()).cumsum()
@@ -57,6 +65,25 @@ if __name__ == "__main__":
                 for _, g in f.groupby(run)
                 if g.mistake.iloc[0]
             ]
+            hrun = (f.high != f.high.shift()).cumsum()
+            for _, g in f.groupby(hrun):
+                if bool(g.high.iloc[0]):
+                    high_runs.append(dict(episode=episode, from_index=int(g.frame.iloc[0]), to_index=int(g.frame.iloc[-1]) + 1))
+            ep_subs = sorted([u for u in root_subs if int(u["episode"]) == int(episode)], key=lambda u: u["start"])
+            for ui, u in enumerate(ep_subs):
+                sub_rows.append(dict(
+                    episode=episode,
+                    unit_index=ui,
+                    from_index=int(u["start"]),
+                    to_index=int(u["end"]),
+                    piece=u["piece"],
+                    target_coords=u["target_coords"],
+                    outcome=u["outcome"],
+                    placed=bool(u["placed"]),
+                    had_mistake=bool(u["had_mistake"]),
+                    mistake_types=u["mistake_types"],
+                    note=u["note"],
+                ))
             rows.append(
                 dict(
                     source=root,
@@ -74,7 +101,9 @@ if __name__ == "__main__":
         out = WORKSPACE / (root + args.suffix)
         build(rows, out, annotator=f"{work}/table.json")
         path = out / "meta/episode_metadata.parquet"
-        pd.read_parquet(path).assign(quality=-1).to_parquet(path, index=False)
+        em = pd.read_parquet(path)
+        assert len(em) == len(seg_qualities), (len(em), len(seg_qualities))
+        em.assign(quality=seg_qualities).to_parquet(path, index=False)
         # rows are in episode order, so the new episode index is the position in ``rows``
         new = pd.read_parquet(out / "meta/episodes/chunk-000/file-000.parquet").set_index("episode_index")
         index = {r["episode"]: i for i, r in enumerate(rows)}
@@ -88,4 +117,35 @@ if __name__ == "__main__":
                 level=speed.level,
             )
         ).to_parquet(out / "meta/speed_level.parquet", index=False)
+        if high_runs:
+            hdf = pd.DataFrame(high_runs)
+            hoff = hdf.episode.map(lambda e: int(new.loc[index[e], "dataset_from_index"]))
+            pd.DataFrame(
+                dict(
+                    episode_index=hdf.episode.map(index),
+                    from_index=hdf.from_index + hoff,
+                    to_index=hdf.to_index + hoff,
+                    high=True,
+                )
+            ).to_parquet(out / "meta/quality_high.parquet", index=False)
+        else:
+            pd.DataFrame(columns=["episode_index", "from_index", "to_index", "high"]).to_parquet(out / "meta/quality_high.parquet", index=False)
+        if sub_rows:
+            sdf = pd.DataFrame(sub_rows)
+            soff = sdf.episode.map(lambda e: int(new.loc[index[e], "dataset_from_index"]))
+            pd.DataFrame(
+                dict(
+                    episode_index=sdf.episode.map(index),
+                    unit_index=sdf.unit_index,
+                    from_index=sdf.from_index + soff,
+                    to_index=sdf.to_index + soff,
+                    piece=sdf.piece,
+                    target_coords=sdf.target_coords,
+                    outcome=sdf.outcome,
+                    placed=sdf.placed,
+                    had_mistake=sdf.had_mistake,
+                    mistake_types=sdf.mistake_types,
+                    note=sdf.note,
+                )
+            ).to_parquet(out / "meta/sub_episodes.parquet", index=False)
         print("DONE", out, len(rows), "episodes")

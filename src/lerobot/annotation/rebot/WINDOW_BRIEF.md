@@ -24,9 +24,10 @@ Two points the earlier passes got wrong:
 
 | file | what |
 |---|---|
-| `window.json` | root, episode, first and last frame (end exclusive) of the window, `episode_frames` = length of the episode (a window that ends before it stops mid-task: the episode goes on, so its last segment is not a return home), `holds` = [start, end) stretches where the gripper is gripping something (torque above 0.4 N*m, until back under 0.15) |
+| `window.json` | root, episode, first and last frame (end exclusive) of the window, `episode_frames` = length of the episode (a window that ends before it stops mid-task: the episode goes on, so its last segment is not a return home), `holds` = [start, end) stretches where the gripper is gripping something, `pushes` = [start, end) stretches where the closed gripper (`> -8 deg`) is low near the board/table |
 | `sheet_*.jpg` | every 10th frame, top view over wrist view, frame index and gripper angle burned in |
-| `signals_*.png` | per frame: gripper angle / command, gripper torque, fingertip speed, distance of the tip to where it is at the next gripper event, wobble, command minus position |
+| `events/event_*.jpg` | full-resolution `640x480` `(top | wrist)` snapshots at each hold release and push midpoint — use these first on Lego windows to count exact `(x, y)` stud coordinates from the glued yellow `(0, 0)` corner! |
+| `signals_*.png` | per frame: gripper angle / command, gripper torque, fingertip speed, distance of the tip to where it is at the next gripper event, wobble, command minus position (orange = hold, blue = closed-gripper low push) |
 | `signals.csv` | the same numbers per frame |
 | `labels_prev.json` | only in a repeat pass: the labels to start from |
 
@@ -57,17 +58,22 @@ uv run python -m lerobot.annotation.rebot.tip_motion <root> <episode> --segments
 {
  "window": "<name>", "episode": 0,
  "segments": [
-  {"start": 0, "end": 0, "class": "approach | grasp | move | release | reposition | return home", "subtask": "approach die",
+  {"start": 0, "end": 0, "class": "approach | grasp | move | release | adjust | push in | reposition | return home", "subtask": "approach die",
    "quality": "high or null",
    "checks": {"centred_in_wrist_view": "mostly | partly | no", "decisive": "yes | no", "first_close_held": "yes | no | n/a"},
    "evidence": "one sentence: what makes it high, or the first thing that rules it out (frames)",
    "note": "anything unsure, or empty"}
  ],
  "mistakes": [{"start": 0, "event_frame": 0, "type": "failed_close", "note": "what happened, what the result is"}],
+ "sub_episodes": [
+  {"start": 0, "end": 0, "piece": "white 2x6", "target_coords": "(0, 2)-(1, 7)", "outcome": "success | mistake", "note": "seated cleanly / missed grasp / dropped off board"}
+ ],
  "objects": "object and place names you used that are not in the rubric's list, or empty",
  "rubric_problems": "any rule in the rubric that did not fit what you saw, or empty"
 }
 ```
+
+(`sub_episodes` is required for Lego passes — rubric section 2.1 — and omitted or `[]` for non-Lego passes. On Lego passes, `sub_episodes` must tile every non-`return home` frame of the window with no gap or overlap: each sub-episode covers one piece attempt from `approach` through the end of `push in`, or through the end of the failed/abandoned attempt, with `"outcome": "success"` if the piece ends seated on the board studs and `"outcome": "mistake"` otherwise.)
 
 Segments tile the whole window (no gap, no overlap; episode frame indices; the first starts at the window start, the
 last ends at the window end). A window that starts or ends mid-episode cuts its first and last segment: label what

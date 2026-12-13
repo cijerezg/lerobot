@@ -19,6 +19,7 @@ WORK = Path(sys.argv[1])
 table = pd.DataFrame(json.loads((WORK / "table.json").read_text()))
 per_frame = pd.read_csv(WORK / "frames.csv", keep_default_na=False)
 mistakes = json.loads((WORK / "mistakes.json").read_text())
+sub_episodes = json.loads((WORK / "sub_episodes.json").read_text()) if (WORK / "sub_episodes.json").exists() else []
 (WORK / "videos").mkdir(exist_ok=True)
 
 
@@ -62,6 +63,11 @@ for name, part in table.groupby("window"):
                   GREEN if label.high[f] else GREY)]
         lines += [(f"MISTAKE  {m['type']}  motion {m['start']}-{m['event_frame']} (label from 1 s before): {m['note']}"[:230], RED)
                   for m in mistakes if m["window"] == name and m["start"] - 30 <= f <= m["event_frame"]]
+        for u in sub_episodes:
+            if u["window"] == name and u["start"] <= f < u["end"]:
+                u_col = GREEN if (u["outcome"] == "success" and not u.get("had_mistake")) else (YELLOW if u["outcome"] == "success" else RED)
+                lines.append((f"SUB-EP  [{u['start']}-{u['end']})  {u['piece']} -> {u['target_coords'] or 'n/a'}   outcome={u['outcome'].upper()}"[:230], u_col))
+                break
         lines.append((f"why: {s.evidence}"[:330], GREY))
         if s.note:
             lines.append((f"unsure: {s.note}"[:230], GREY))

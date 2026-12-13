@@ -68,8 +68,10 @@ REAL_FPS = 30
 
 def place_of(body: str) -> str | None:
     """The marker box an object body belongs in (``nut_holder`` for a nut), None for any other body."""
-    if body.startswith("plug_box") or body.startswith(("dice_cup", "screwdriver_case", "nut_holder")):
+    if body.startswith("plug_box") or body.startswith(("dice_cup", "screwdriver_case", "nut_holder", "lego_board", "lego_dist_")):
         return None
+    if body.startswith("lego_white_"):
+        return "lego_board_region"
     if body.startswith("plug_"):
         return f"plug_box_region_{body.split('_')[1]}"
     return next(
