@@ -1,0 +1,414 @@
+"""Dense staged scorer for ``build on the green board`` (2026-12-13; ``annotation_rubric.md`` section 2.1).
+
+Board coordinate system (8x16 green baseplate ``lego_board``):
+- ``(0, 0)`` is the outermost corner stud under the glued yellow ``2x2`` L-corner at ``(+X_local, +Y_local)``
+  (covering ``(0, 0)``, ``(1, 0)``, ``(0, 1)``).
+- ``x in 0..15`` runs along the long 16-stud edge away from ``(0, 0)`` (``local_x = (7.5 - x) * 8 mm``).
+- ``y in 0..7`` runs along the short 8-stud edge away from ``(0, 0)`` (``local_y = (3.5 - y) * 8 mm``).
+
+Per-piece 5-step rubric script (+ final ``return home`` at cursor ``5 * n``):
+  0: ``approach <piece>[ <location>][ along long side | along short side]``
+  1: ``grasp <piece>[ <location>][ along long side | along short side]``
+  2: ``move <piece> to (x1, y1)-(x2, y2)[ open (xo, yo)][ on top of <piece> | second layer | third layer]``
+  3: ``release <piece>``
+  4: ``push in <piece>``
+
+6-stage physical ladder per piece ``i`` (stage value within piece, subtask cursor ``5 * i + c`` it justifies):
+  approach   0.10 (cursor +1 -> grasp)    finger midpoint within APPROACH_M of the brick (or touching it)
+  contact    0.20 (cursor +1 -> grasp)    a finger tip touches the brick
+  lifted     0.35 (cursor +2 -> move)     touched and brick lifted LIFT_M above its initial rest height
+  at_target  0.60 (cursor +3 -> release)  brick over target (x1, y1)-(x2, y2) within AT_TARGET_XY_M & oriented
+  on_studs   0.80 (cursor +4 -> push in)  released onto target studs within ON_STUDS_XY_M (perched or seated)
+  seated     1.00 (cursor +5 -> next/home) flush past stud domes (|dz| <= SEAT_TOL_Z_M, xy <= SEAT_TOL_XY_M),
+                                           properly oriented, gripper clear for HOLD_S (and lower layers seated)
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+
+import numpy as np
+
+from .easy_tasks import body_surface_distance
+from .scorer import TaskScorer
+from .twin_tasks import APPROACH_M, CONTACT_WINDOW, DESK_X, DESK_Y, DROP_LIFT_M, REST_S, REST_SPEED, DenseScorer
+
+PITCH = 0.008
+BOARD_NX = 16
+BOARD_NY = 8
+PLATE_H = 0.0032
+BOARD_H = PLATE_H
+BRICK_H = 3 * PLATE_H  # 0.0096 m
+
+NAMES = ("approach", "contact", "lifted", "at_target", "on_studs", "seated")
+VALUES = (0.10, 0.20, 0.35, 0.60, 0.80, 1.00)
+CURSORS = (1, 1, 2, 3, 4, 5)
+
+LIFT_M = 0.015
+AT_TARGET_XY_M = 0.014
+ON_STUDS_XY_M = 0.0045
+SEAT_TOL_XY_M = 0.0032
+SEAT_TOL_Z_M = 0.0009      # stud dome peak is +1.90 mm above slab/roof; <= 0.9 mm proves physical stud clutch
+ON_STUDS_Z_LO_M = -0.0012
+ON_STUDS_Z_HI_M = 0.0032
+AT_TARGET_YAW_DEG = 28.0
+ON_STUDS_YAW_DEG = 22.0
+SEAT_YAW_DEG = 15.0
+UPRIGHT_AT_TARGET = 0.85
+UPRIGHT_ON_STUDS = 0.90
+UPRIGHT_SEATED = 0.94
+HOLD_S = 0.40
+
+
+def board_stud_xy(ix: int, iy: int) -> tuple[float, float]:
+    """Board-local (x, y) in metres of stud (ix, iy) from the glued yellow (0, 0) corner."""
+    return (((BOARD_NX - 1) / 2.0 - ix) * PITCH, ((BOARD_NY - 1) / 2.0 - iy) * PITCH)
+
+
+def _periodic_angle_err_deg(delta_rad: float, period_rad: float) -> float:
+    """Smallest absolute angular error in degrees modulo ``period_rad`` (pi/2, pi, or 2*pi)."""
+    wrapped = (delta_rad + 0.5 * period_rad) % period_rad - 0.5 * period_rad
+    return float(np.degrees(abs(wrapped)))
+
+
+@dataclass(frozen=True)
+class LegoPlacement:
+    """Specification of one target LEGO piece placement in ``annotation_rubric.md`` section 2.1 coordinates."""
+
+    body: str
+    piece: str
+    span: tuple[int, int, int, int]
+    open_xy: tuple[int, int] | None = None
+    layer: int = 1
+    on_top_of: str | None = None
+    location: str | None = None
+    grasp_side: str | None = "long"  # "long" | "short" | None (None for 2x2 and 2x2 corner)
+
+    @property
+    def is_corner(self) -> bool:
+        return "corner" in self.piece
+
+    @property
+    def is_square(self) -> bool:
+        x1, y1, x2, y2 = self.span
+        return not self.is_corner and (x2 - x1) == (y2 - y1)
+
+    def slot_geometry(self) -> tuple[float, float, float, float, float]:
+        """Return ``(slot_x, slot_y, expected_z, slot_yaw_rad, yaw_period_rad)`` in ``lego_board`` local frame."""
+        x1, y1, x2, y2 = self.span
+        if not (0 <= x1 <= x2 < BOARD_NX and 0 <= y1 <= y2 < BOARD_NY):
+            raise ValueError(f"Out-of-bounds LEGO stud span {self.span} for {self.body}")
+        sx0, sy0 = board_stud_xy(x1, y1)
+        sx1, sy1 = board_stud_xy(x2, y2)
+        slot_x = 0.5 * (sx0 + sx1)
+        slot_y = 0.5 * (sy0 + sy1)
+        expected_z = BOARD_H + (self.layer - 1) * BRICK_H + BRICK_H / 2.0
+
+        if self.is_corner:
+            if self.open_xy is None:
+                raise ValueError(f"Corner piece {self.body} requires open_xy")
+            yaw_deg = {
+                (x1, y1): 0.0,
+                (x2, y1): 90.0,
+                (x2, y2): 180.0,
+                (x1, y2): -90.0,
+            }[self.open_xy]
+            period = 2.0 * np.pi
+        elif self.is_square:
+            yaw_deg = 0.0
+            period = 0.5 * np.pi
+        else:
+            dx = x2 - x1 + 1
+            dy = y2 - y1 + 1
+            yaw_deg = 0.0 if dx > dy else 90.0
+            period = np.pi
+        return (slot_x, slot_y, expected_z, float(np.radians(yaw_deg)), float(period))
+
+    def subtasks(self) -> tuple[str, str, str, str, str]:
+        """Exact 5-step rubric section 2.1 subtask strings for this piece."""
+        x1, y1, x2, y2 = self.span
+        loc = f" {self.location}" if self.location else ""
+        if self.is_corner or self.is_square:
+            if self.grasp_side is not None:
+                raise ValueError(f"Symmetric/corner piece {self.piece!r} must have grasp_side=None")
+            side = ""
+        else:
+            if self.grasp_side not in ("long", "short"):
+                raise ValueError(f"Rectangular piece {self.piece!r} requires grasp_side in ('long', 'short')")
+            side = f" along {self.grasp_side} side"
+        open_clause = f" open ({self.open_xy[0]}, {self.open_xy[1]})" if self.open_xy is not None else ""
+        if self.on_top_of:
+            layer_clause = f" on top of {self.on_top_of}"
+        elif self.layer == 2:
+            layer_clause = " second layer"
+        elif self.layer == 3:
+            layer_clause = " third layer"
+        else:
+            layer_clause = ""
+        return (
+            f"approach {self.piece}{loc}{side}",
+            f"grasp {self.piece}{loc}{side}",
+            f"move {self.piece} to ({x1}, {y1})-({x2}, {y2}){open_clause}{layer_clause}",
+            f"release {self.piece}",
+            f"push in {self.piece}",
+        )
+
+
+class LegoLadder:
+    """One LEGO piece's 6-stage placement & stud-seating tracker."""
+
+    def __init__(self, scorer: TaskScorer, spec: LegoPlacement, board_name: str = "lego_board") -> None:
+        self.s = scorer
+        self.spec = spec
+        m = scorer.model
+        self.body = m.body(spec.body).id
+        self.board = m.body(board_name).id
+        self.slot_x, self.slot_y, self.expected_z, self.slot_yaw_rad, self.yaw_period_rad = spec.slot_geometry()
+        self.reset()
+
+    def reset(self) -> None:
+        d = self.s.data
+        self.z0 = float(d.xpos[self.body][2])
+        self.xy0 = d.xpos[self.body][:2].copy()
+        self.board_xy0 = d.xpos[self.board][:2].copy()
+        self.d0: float | None = None
+        self.d_slot_at_lift: float | None = None
+        self.contacts: deque[bool] = deque(maxlen=CONTACT_WINDOW)
+        self.lifted_ever = False
+        self.carried_s = 0.0
+        self.last_t: float | None = None
+        self.last_p: np.ndarray | None = None
+        self.rest_since: float | None = None
+        self.drop: dict | None = None
+        self.drops = 0
+        self.frozen = False
+        self.seated_since: float | None = None
+        self.geom_seated = False
+        self.currently_seated = False
+        self.placed = False
+        self.level = 0
+        self.raw: dict = {}
+
+    def update(self, *, support_ok: bool = True) -> tuple[dict[str, bool], dict[str, float]]:
+        s, d = self.s, self.s.data
+        p = d.xpos[self.body]
+        mid = s.midpoint()
+        dist = body_surface_distance(s.model, d, self.body, mid)
+        if self.d0 is None:
+            self.d0 = max(dist, 1e-3)
+
+        touching = s.touching(self.body)
+        tip_set = set(s.tips)
+        contact = bool(touching & tip_set)
+        pinched = tip_set <= touching
+        gripper_touch = bool(touching & s.gripper)
+        self.contacts.append(contact)
+
+        lift = float(p[2] - self.z0)
+        lifted = contact and lift > LIFT_M
+
+        Rb = d.xmat[self.board].reshape(3, 3)
+        Rp = d.xmat[self.body].reshape(3, 3)
+        rel = Rb.T @ (p - d.xpos[self.board])
+        xy_err = float(np.hypot(rel[0] - self.slot_x, rel[1] - self.slot_y))
+        seat_dz = float(rel[2] - self.expected_z)
+
+        # Brick +Z alignment with board +Z (must be stud-side up, not inverted)
+        upright = float(Rp[:, 2] @ Rb[:, 2])
+        rel_R = Rb.T @ Rp
+        brick_yaw = float(np.arctan2(rel_R[1, 0], rel_R[0, 0]))
+        yaw_err_deg = _periodic_angle_err_deg(brick_yaw - self.slot_yaw_rad, self.yaw_period_rad)
+
+        t = s.t
+        dt = 0.0 if self.last_t is None else max(0.0, t - self.last_t)
+        self.last_t = t
+        if lifted:
+            if not self.lifted_ever or self.d_slot_at_lift is None:
+                self.d_slot_at_lift = max(xy_err, 1e-2)
+            self.lifted_ever = True
+            self.carried_s += dt
+            self.frozen = False
+
+        off_desk = not (DESK_X[0] < p[0] < DESK_X[1] and DESK_Y[0] < p[1] < DESK_Y[1])
+        speed = 0.0 if self.last_p is None or dt <= 0 else float(np.linalg.norm(p - self.last_p) / dt)
+        self.last_p = p.copy()
+        self.rest_since = None if (contact or speed > REST_SPEED) else (t if self.rest_since is None else self.rest_since)
+        at_rest = self.rest_since is not None and (t - self.rest_since) >= REST_S
+
+        layer_floor_z = BOARD_H + (self.spec.layer - 1) * BRICK_H
+        at_target = (
+            support_ok
+            and xy_err < AT_TARGET_XY_M
+            and float(rel[2]) > layer_floor_z - 0.002
+            and upright > UPRIGHT_AT_TARGET
+            and yaw_err_deg < AT_TARGET_YAW_DEG
+        )
+        on_studs = (
+            support_ok
+            and not pinched
+            and xy_err < ON_STUDS_XY_M
+            and ON_STUDS_Z_LO_M <= seat_dz <= ON_STUDS_Z_HI_M
+            and upright > UPRIGHT_ON_STUDS
+            and yaw_err_deg < ON_STUDS_YAW_DEG
+        )
+        geom_seated = (
+            support_ok
+            and xy_err <= SEAT_TOL_XY_M
+            and abs(seat_dz) <= SEAT_TOL_Z_M
+            and upright > UPRIGHT_SEATED
+            and yaw_err_deg <= SEAT_YAW_DEG
+        )
+        seated_now = geom_seated and not gripper_touch and speed < REST_SPEED
+        self.geom_seated = geom_seated
+        self.seated_since = None if not seated_now else (t if self.seated_since is None else self.seated_since)
+        hold = 0.0 if self.seated_since is None else (t - self.seated_since)
+        seated = seated_now and hold >= HOLD_S
+        self.currently_seated = seated_now
+        if seated:
+            self.placed = True
+
+        if (
+            self.lifted_ever
+            and not self.placed
+            and not contact
+            and not on_studs
+            and (lift < DROP_LIFT_M or off_desk or at_rest)
+            and xy_err > AT_TARGET_XY_M
+            and not self.frozen
+        ):
+            self.frozen = True
+            self.drops += 1
+            if self.drop is None:
+                self.drop = dict(
+                    t=round(t, 2),
+                    xy=[round(float(p[0]), 4), round(float(p[1]), 4)],
+                    distance_to_slot_m=round(xy_err, 4),
+                    off_desk=off_desk,
+                )
+
+        checks = (
+            dist < APPROACH_M or contact,
+            contact,
+            lifted,
+            at_target,
+            on_studs,
+            seated,
+        )
+        while self.level < len(NAMES) and checks[self.level]:
+            self.level += 1
+        if seated:
+            self.level = len(NAMES)
+
+        board_moved = float(np.linalg.norm(d.xpos[self.board][:2] - self.board_xy0))
+        displaced = float(np.linalg.norm(p[:2] - self.xy0))
+        d_ref = self.d_slot_at_lift or max(xy_err, 0.12)
+        seat_press_prog = float(np.clip(1.0 - max(0.0, abs(seat_dz) - SEAT_TOL_Z_M) / 0.0020, 0.0, 1.0)) if xy_err < ON_STUDS_XY_M else 0.0
+
+        pred = {name: (self.level > k) for k, name in enumerate(NAMES)}
+        prog = dict(
+            approach=1.0 - min(dist / self.d0, 1.0),
+            contact=sum(self.contacts) / CONTACT_WINDOW,
+            lifted=min(max(lift, 0.0) / LIFT_M, 1.0) if contact else 0.0,
+            at_target=(1.0 - min(xy_err / d_ref, 1.0)) if (contact or on_studs) else 0.0,
+            on_studs=0.5 * (1.0 - min(xy_err / AT_TARGET_XY_M, 1.0)) + 0.5 * float(not pinched and xy_err < ON_STUDS_XY_M),
+            seated=0.5 * seat_press_prog + 0.5 * min(hold / HOLD_S, 1.0),
+        )
+        self.raw = dict(
+            level=self.level,
+            d_finger_surface_m=round(dist, 4),
+            contact=contact,
+            pinched=pinched,
+            lift_m=round(lift, 4),
+            xy_err_mm=round(xy_err * 1e3, 2),
+            seat_dz_mm=round(seat_dz * 1e3, 2),
+            yaw_err_deg=round(yaw_err_deg, 1),
+            upright=round(upright, 3),
+            on_studs=on_studs,
+            currently_seated=seated_now,
+            carried_time_s=round(self.carried_s, 2),
+            drops=self.drops,
+            drop=self.drop,
+            off_desk=off_desk,
+            board_moved_m=round(board_moved, 4),
+            displaced_m=round(displaced, 4),
+        )
+        return pred, prog
+
+
+def lego_board_scorer(placements: tuple[LegoPlacement, ...]) -> type[DenseScorer]:
+    """Build a ``DenseScorer`` class grading exact stud-grid placement, ``push in`` seating, and multi-layer stacking."""
+    n = len(placements)
+    assert n >= 1
+
+    class LegoBoardScorer(DenseScorer):
+        STAGES = [
+            (name if n == 1 else f"{p.body}_{name}", round((i + value) / n, 4), 5 * i + cursor)
+            for i, p in enumerate(placements)
+            for name, value, cursor in zip(NAMES, VALUES, CURSORS, strict=True)
+        ]
+        PLACEMENTS = placements
+
+        def _setup(self) -> None:
+            self.ladders = [LegoLadder(self, p) for p in placements]
+
+        def _reset(self) -> None:
+            super()._reset()
+            for ladder in self.ladders:
+                ladder.reset()
+
+        def _predicates(self) -> dict[str, bool]:
+            pred: dict[str, bool] = {}
+            prog: dict[str, float] = {}
+            self.frozen = False
+            for i, (p, ladder) in enumerate(zip(placements, self.ladders, strict=True)):
+                prev_done = True if i == 0 else self.ladders[i - 1].placed
+                lower_ok = all(
+                    self.ladders[j].geom_seated
+                    for j in range(i)
+                    if placements[j].layer < p.layer
+                )
+                if prev_done or self.stage >= i * len(NAMES) - 1:
+                    p_i, g_i = ladder.update(support_ok=lower_ok)
+                    if not ladder.placed:
+                        self.frozen = self.frozen or ladder.frozen
+                else:
+                    ladder.last_t = self.t
+                    p_i = dict.fromkeys(NAMES, False)
+                    g_i = dict.fromkeys(NAMES, 0.0)
+                for name in NAMES:
+                    key = name if n == 1 else f"{p.body}_{name}"
+                    pred[key] = p_i[name]
+                    prog[key] = g_i[name]
+            # Final completion requires every target piece simultaneously seated on its target studs
+            last_key = self.STAGES[-1][0]
+            pred[last_key] = pred[last_key] and all(l.currently_seated and l.placed for l in self.ladders)
+            self.progress = prog
+            return pred
+
+        def extra(self) -> dict:
+            if n == 1:
+                l0 = self.ladders[0]
+                return dict(carried_time_s=round(l0.carried_s, 2), drop=l0.drop, drops=l0.drops, raw=l0.raw)
+            objects = {
+                p.body: dict(
+                    span=list(p.span),
+                    layer=p.layer,
+                    carried_time_s=round(l.carried_s, 2),
+                    drop=l.drop,
+                    drops=l.drops,
+                    placed=l.placed,
+                    currently_seated=l.currently_seated,
+                    raw=l.raw,
+                )
+                for p, l in zip(placements, self.ladders, strict=True)
+            }
+            return dict(
+                carried_time_s=round(sum(l.carried_s for l in self.ladders), 2),
+                objects=objects,
+                drop=next((l.drop for l in self.ladders if l.drop), None),
+                drops=sum(l.drops for l in self.ladders),
+            )
+
+    LegoBoardScorer.__name__ = "Lego_" + "_".join(p.body for p in placements)
+    return LegoBoardScorer

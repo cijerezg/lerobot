@@ -312,7 +312,7 @@ class Flux3Policy(PreTrainedPolicy):
         return frozen_names
 
     def offload_text_encoder(self) -> None:
-        """Move the frozen Qwen3-VL text encoder to CPU while preserving cached GPU context tensors."""
+        """Move the frozen Qwen3-VL text encoder to CPU; the warmed context cache (CPU RAM) is kept."""
         if self.frozen.text_encoder_offloaded:
             return
         self.frozen.text_encoder.to("cpu")
@@ -515,16 +515,22 @@ class Flux3Policy(PreTrainedPolicy):
         return keep
 
     def _context(self, caption: str, device: torch.device) -> tuple[Tensor, Tensor]:
-        """Text context ``(1, L, ctx_dim)`` in the DiT dtype plus its position ids, cached per caption."""
+        """Text context ``(1, L, ctx_dim)`` in the DiT dtype plus its position ids, cached per caption.
+
+        The cache lives in CPU RAM and each call copies the entry to ``device`` (a context is 64 x 20480 bf16 =
+        2.6 MB): Lego subtask texts carry stud coordinates, so a run warms ~5k captions, which on the GPU took
+        ~11 GB and OOMed batch 32 (2026-12-13).
+        """
         hit = self._ctx_cache.get(caption)
-        if hit is None or hit[0].device != device:
-            if len(self._ctx_cache) >= 4096:
+        if hit is None:
+            if len(self._ctx_cache) >= 16384:
                 self._ctx_cache.pop(next(iter(self._ctx_cache)))
             ctx = text_context(
-                self.frozen.text_encoder, caption, device, fixed_length=self.config.text_fixed_length
+                self.frozen.text_encoder, caption, "cpu", fixed_length=self.config.text_fixed_length
             )
-            self._ctx_cache[caption] = (ctx.to(self.dtype_), packing.pack_text(ctx, VEC_DIM)["ctx_ids"])
-        return self._ctx_cache[caption]
+            hit = (ctx.to(self.dtype_), packing.pack_text(ctx, VEC_DIM)["ctx_ids"])
+            self._ctx_cache[caption] = hit
+        return hit[0].to(device, non_blocking=True), hit[1].to(device, non_blocking=True)
 
     def _depth_conditioning(
         self,

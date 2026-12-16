@@ -111,7 +111,11 @@ def _pooled_se_rl(se_dicts: list[dict | None], n_total: int) -> dict | None:
     return out or None
 
 
-_FAMILY_PREFIXES = ("screwdriver_case", "die_cup", "plug_box", "nut_peg", "tube_peg")
+_FAMILY_PREFIXES = (
+    "screwdriver_case", "die_cup", "plug_box", "nut_peg", "tube_peg",
+    "lego_2x6", "lego_2x4", "lego_2x2", "lego_special",
+    "2x6", "2x4", "2x2", "special",
+)
 
 
 def _layout_display_meta(name: str, v: dict) -> tuple[int, str, str]:

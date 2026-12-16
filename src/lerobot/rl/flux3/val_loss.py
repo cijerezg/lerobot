@@ -242,12 +242,17 @@ class ValLoss:
             total_samples,
         )
         subtask_names = _idx_to_subtask_name(val_dataset)
+        inc_qual = bool(getattr(policy_cfg, "caption_include_quality", False))
+        inc_spd = bool(getattr(policy_cfg, "caption_include_speed", True))
+        qual_flags = windows.quality_high(root, n) if inc_qual else None
         captions_all = [
             render_caption(
                 task,
                 subtask_names[int(subtask_idx[idx])],
                 bool(mistake[idx]),
                 SPEED_LEVELS[int(speed[idx])],
+                quality_high=(bool(qual_flags[idx]) if qual_flags is not None else None),
+                include_speed=inc_spd,
             )
             for task, idx in zip(tasks, sample_indices.tolist(), strict=True)
         ]
@@ -486,8 +491,17 @@ class ValLoss:
             m,
         )
         eval_speed = str(getattr(policy_cfg, "eval_speed", "fast"))
+        inc_qual_ev = bool(getattr(policy_cfg, "caption_include_quality", False))
+        inc_spd_ev = bool(getattr(policy_cfg, "caption_include_speed", True))
         eval_captions = [
-            render_caption(task, subtask_names[int(subtask_idx[idx])], False, eval_speed)
+            render_caption(
+                task,
+                subtask_names[int(subtask_idx[idx])],
+                False,
+                eval_speed,
+                quality_high=(True if inc_qual_ev else None),
+                include_speed=inc_spd_ev,
+            )
             for task, idx in zip(swap_tasks, unique_idxs.tolist(), strict=True)
         ]
 

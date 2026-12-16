@@ -303,6 +303,13 @@ class ReplayBuffer:
                 )
 
     def _prepare_image_for_storage(self, tensor: torch.Tensor) -> torch.Tensor:
+        # Check [0, 1] vs [0, 255] float scale BEFORE F_vision.resize: bilinear resize on [0, 1]
+        # float32 overshoots 1.0 by 1-2 ULPs (e.g. 1.00000024) on saturated white pixels, which
+        # previously skipped `* 255.0` and collapsed bright frames to {0, 1} black uint8s.
+        is_unit_float = (
+            tensor.is_floating_point()
+            and (not tensor.numel() or float(tensor.detach().max().item()) <= 1.0 + 1e-3)
+        )
         if self.image_storage_size is not None and tensor.shape[-2:] != self.image_storage_size:
             tensor = F_vision.resize(tensor, self.image_storage_size)
 
@@ -312,15 +319,16 @@ class ReplayBuffer:
             if tensor.is_floating_point():
                 # LeRobot images are normally normalized to [0, 1]. Actor paths can occasionally
                 # hand us byte-scale floats, so preserve those instead of multiplying twice.
-                max_value = float(tensor.detach().max().item()) if tensor.numel() else 1.0
-                if max_value <= 1.0:
+                if is_unit_float:
                     tensor = tensor * 255.0
                 return tensor.round().clamp(0, 255).to(dtype=torch.uint8, device=self.storage_device)
             return tensor.clamp(0, 255).to(dtype=torch.uint8, device=self.storage_device)
 
         if tensor.dtype == torch.uint8:
             tensor = tensor.to(torch.float32) / 255.0
-        return tensor.to(dtype=torch.bfloat16, device=self.storage_device)
+        elif tensor.is_floating_point() and not is_unit_float:
+            tensor = tensor / 255.0
+        return tensor.clamp(0.0, 1.0).to(dtype=torch.bfloat16, device=self.storage_device)
 
     def _prepare_tensor_for_storage(self, key: str, tensor: torch.Tensor) -> torch.Tensor:
         if self._is_image_key(key):

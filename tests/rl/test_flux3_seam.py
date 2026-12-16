@@ -62,6 +62,12 @@ def test_caption():
         "The task is to tidy up the table. The current step is approach nut. No mistakes are made. The speed is slow."
     )
     assert "step is grasp nut. Mistakes are made. The speed is fast." in render_caption("t", "grasp nut", True, "fast")
+    assert render_caption("build on the green board", "push in white 2x6", False, "normal", quality_high=True) == (
+        "The task is to build on the green board. The current step is push in white 2x6. No mistakes are made. The quality is high. The speed is normal."
+    )
+    assert render_caption("build on the green board", "adjust white 2x6", False, "slow", quality_high=False, include_speed=False) == (
+        "The task is to build on the green board. The current step is adjust white 2x6. No mistakes are made. The quality is standard."
+    )
 
 
 def test_training_batch_orders_the_frames_and_marks_windows_past_the_episode_end():
@@ -884,3 +890,39 @@ def test_per_stream_sampler_shift_action_and_post_bw_anchor_encoding():
     reconstructed = unnorm.clone()
     reconstructed[:, :6] += anc_now[None, :6]
     assert torch.allclose(reconstructed, proc_lo, atol=1e-5)
+
+
+def test_uint8_image_storage_handles_resize_ulp_overshoot():
+    """Saturated [0, 1] float32 images that overshoot 1.0 under F_vision.resize must still scale by 255."""
+    import torchvision.transforms.functional as F_vision
+
+    from lerobot.rl.buffer import ReplayBuffer
+
+    # Construct a [3, 480, 640] image in [0, 1] with white regions whose bilinear 448x448 resize exceeds 1.0
+    torch.manual_seed(0)
+    img = torch.rand(3, 480, 640, dtype=torch.float32) * 0.6 + 0.2
+    img[:, 100:300, 150:450] = 1.0
+    assert float(img.max().item()) == 1.0
+    resized = F_vision.resize(img, (448, 448))
+    assert float(resized.max().item()) > 1.0  # reproduces the 1.00000012..1.00000024 ULP overshoot
+
+    buf = ReplayBuffer(
+        capacity=2,
+        device="cpu",
+        state_keys=["observation.images.top"],
+        storage_device="cpu",
+        image_storage_dtype="uint8",
+        image_storage_size=(448, 448),
+    )
+    stored = buf._prepare_image_for_storage(img)
+    assert stored.dtype == torch.uint8
+    assert stored.shape == (3, 448, 448)
+    assert int(stored[:, 120:240, 130:290].min().item()) == 255
+    assert float(stored.float().mean().item()) > 100.0
+
+    # Byte-scale [0, 255] float inputs from online actor paths must NOT be multiplied twice
+    byte_float = img * 200.0
+    stored_byte = buf._prepare_image_for_storage(byte_float)
+    assert stored_byte.dtype == torch.uint8
+    assert int(stored_byte.max().item()) == 200
+

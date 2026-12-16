@@ -583,7 +583,7 @@ def _save_transition_images(
             continue
 
         img_np = img.numpy()
-        if np.nanmax(img_np) <= 1.0:
+        if np.nanmax(img_np) <= 1.0 + 1e-3:
             img_np = img_np * 255.0
         img_np = np.clip(img_np, 0, 255).astype(np.uint8)
         if img_np.ndim == 3 and img_np.shape[-1] == 1:

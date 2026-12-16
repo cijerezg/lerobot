@@ -6,7 +6,9 @@ Reads table.json, frames.csv and mistakes.json of `window_assemble`; writes <wor
 segments in alternating grey, frames labelled high green, frames labelled mistake red (both look 1 s ahead).
 """
 
+from concurrent.futures import ProcessPoolExecutor
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -14,13 +16,6 @@ import av
 import pandas as pd
 
 from lerobot.annotation.review.render_review_videos import CYAN, GREEN, GREY, RED, WHITE, YELLOW, Writer, compose
-
-WORK = Path(sys.argv[1])
-table = pd.DataFrame(json.loads((WORK / "table.json").read_text()))
-per_frame = pd.read_csv(WORK / "frames.csv", keep_default_na=False)
-mistakes = json.loads((WORK / "mistakes.json").read_text())
-sub_episodes = json.loads((WORK / "sub_episodes.json").read_text()) if (WORK / "sub_episodes.json").exists() else []
-(WORK / "videos").mkdir(exist_ok=True)
 
 
 def frames(root, row, cam, start, count):
@@ -40,17 +35,25 @@ def frames(root, row, cam, start, count):
                 break
 
 
-for name, part in table.groupby("window"):
+def _render_one(args):
+    work_str, name = args
+    work = Path(work_str)
+    table = pd.DataFrame(json.loads((work / "table.json").read_text()))
+    part = table[table.window == name]
+    per_frame = pd.read_csv(work / "frames.csv", keep_default_na=False)
+    mistakes = json.loads((work / "mistakes.json").read_text())
+    sub_episodes = json.loads((work / "sub_episodes.json").read_text()) if (work / "sub_episodes.json").exists() else []
     root = Path(part.root.iloc[0])
     episodes = pd.concat(pd.read_parquet(p) for p in (root / "meta/episodes").rglob("*.parquet")).set_index("episode_index")
-    signals = pd.read_csv(WORK / name / "signals.csv").set_index("frame")
+    signals = pd.read_csv(work / name / "signals.csv").set_index("frame")
     episode, start, end = int(part.episode.iloc[0]), int(part.start.min()), int(part.end.max())
     n = end - start
     label = per_frame[per_frame.window == name].set_index("frame")
     timeline = [((s.start - start) / n, (s.end - start) / n, (110, 110, 110) if i % 2 else (70, 70, 70)) for i, s in enumerate(part.itertuples())]
     timeline += [((f - start) / n, (f + 1 - start) / n, (60, 200, 60)) for f in label.index[label.high]]
     timeline += [((f - start) / n, (f + 1 - start) / n, (230, 50, 50)) for f in label.index[label.mistake != ""]]
-    writer = Writer(WORK / "videos" / f"{name}.mp4", 30)
+    out_mp4 = work / "videos" / f"{name}.mp4"
+    writer = Writer(out_mp4, 30)
     row = episodes.loc[episode]
     for i, (top, wrist) in enumerate(zip(frames(root, row, "top", start, n), frames(root, row, "wrist", start, n))):
         f = start + i
@@ -64,7 +67,7 @@ for name, part in table.groupby("window"):
         lines += [(f"MISTAKE  {m['type']}  motion {m['start']}-{m['event_frame']} (label from 1 s before): {m['note']}"[:230], RED)
                   for m in mistakes if m["window"] == name and m["start"] - 30 <= f <= m["event_frame"]]
         for u in sub_episodes:
-            if u["window"] == name and u["start"] <= f < u["end"]:
+            if (u["window"] == name or name in str(u["window"]).split("..")) and int(u["episode"]) == episode and u["start"] <= f < u["end"]:
                 u_col = GREEN if (u["outcome"] == "success" and not u.get("had_mistake")) else (YELLOW if u["outcome"] == "success" else RED)
                 lines.append((f"SUB-EP  [{u['start']}-{u['end']})  {u['piece']} -> {u['target_coords'] or 'n/a'}   outcome={u['outcome'].upper()}"[:230], u_col))
                 break
@@ -74,4 +77,15 @@ for name, part in table.groupby("window"):
         # the colour constants are BGR
         writer.write(compose([top, wrist], [(text, color[::-1]) for text, color in lines], (timeline, i / n), tile_h=480))
     writer.close()
-    print("wrote", writer.path, n, "frames")
+    return f"wrote {out_mp4} {n} frames"
+
+
+if __name__ == "__main__":
+    WORK = Path(sys.argv[1])
+    (WORK / "videos").mkdir(exist_ok=True)
+    table = pd.DataFrame(json.loads((WORK / "table.json").read_text()))
+    names = sorted(table.window.unique().tolist())
+    workers = min(8, max(1, os.cpu_count() or 1))
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for msg in pool.map(_render_one, [(str(WORK), nm) for nm in names]):
+            print(msg, flush=True)

@@ -1,0 +1,193 @@
+{
+ "layout": "lego_2x4_clutter_turned_p1",
+ "tier": "lego_turned",
+ "task": "build on the green board",
+ "eval_subtasks": [
+  "approach white 2x6 along long side",
+  "grasp white 2x6 along long side",
+  "move white 2x6 to (2, 5)-(7, 6)",
+  "release white 2x6",
+  "push in white 2x6",
+  "approach brown 2x4 along long side",
+  "grasp brown 2x4 along long side",
+  "move brown 2x4 to (9, 3)-(12, 4)",
+  "release brown 2x4",
+  "push in brown 2x4",
+  "approach white 2x2",
+  "grasp white 2x2",
+  "move white 2x2 to (10, 3)-(11, 4) on top of brown 2x4",
+  "release white 2x2",
+  "push in white 2x2",
+  "return home"
+ ],
+ "note": "white 2x6 -> (2, 5)-(7, 6), brown 2x4 -> (9, 3)-(12, 4), white 2x2 stacked on brown 2x4 in clutter; arm starts turned (lego_2x4_clutter_p1)",
+ "generator": "scripts/sim_builders/lego/build_lego_starts.py",
+ "objects": {
+  "lego_board": {
+   "xy": [
+    0.37,
+    0.01
+   ],
+   "yaw_deg": 0
+  },
+  "lego_white_2x6": {
+   "xy": [
+    0.39,
+    -0.13
+   ],
+   "yaw_deg": -12
+  },
+  "lego_brown_2x4": {
+   "xy": [
+    0.35,
+    0.13
+   ],
+   "yaw_deg": 10
+  },
+  "lego_white_2x2": {
+   "xy": [
+    0.42,
+    0.11
+   ],
+   "yaw_deg": 30
+  },
+  "lego_dist_green_2x4": {
+   "xy": [
+    0.31,
+    -0.12
+   ],
+   "yaw_deg": 18
+  },
+  "lego_dist_grey_2x4": {
+   "xy": [
+    0.44,
+    -0.09
+   ],
+   "yaw_deg": 65
+  },
+  "lego_dist_tan_2x4": {
+   "xy": [
+    0.29,
+    0.1
+   ],
+   "yaw_deg": -35
+  },
+  "lego_dist_yellow_2x2": {
+   "xy": [
+    0.33,
+    -0.18
+   ],
+   "yaw_deg": 5
+  },
+  "lego_dist_red_tile_2x6": {
+   "xy": [
+    0.46,
+    0.01
+   ],
+   "yaw_deg": 88
+  }
+ },
+ "placements": [
+  {
+   "body": "lego_white_2x6",
+   "piece": "white 2x6",
+   "span": [
+    2,
+    5,
+    7,
+    6
+   ],
+   "open_xy": null,
+   "layer": 1,
+   "on_top_of": null,
+   "location": null,
+   "grasp_side": "long"
+  },
+  {
+   "body": "lego_brown_2x4",
+   "piece": "brown 2x4",
+   "span": [
+    9,
+    3,
+    12,
+    4
+   ],
+   "open_xy": null,
+   "layer": 1,
+   "on_top_of": null,
+   "location": null,
+   "grasp_side": "long"
+  },
+  {
+   "body": "lego_white_2x2",
+   "piece": "white 2x2",
+   "span": [
+    10,
+    3,
+    11,
+    4
+   ],
+   "open_xy": null,
+   "layer": 2,
+   "on_top_of": "brown 2x4",
+   "location": null,
+   "grasp_side": null
+  }
+ ],
+ "start": {
+  "level": "turned",
+  "base": "lego_2x4_clutter_p1",
+  "start_deg": [
+   -6.18,
+   -121.45,
+   -96.44,
+   63.93,
+   13.4,
+   28.53,
+   -94.0
+  ],
+  "object": "lego_white_2x6",
+  "distance": "close",
+  "side": "left",
+  "start_vel": [
+   -4.09,
+   -3.34,
+   -0.33,
+   -2.45,
+   1.54,
+   0.0,
+   0.0
+  ],
+  "tip_speed_mm_s": 39,
+  "tip_to_object_mm": 53,
+  "tip_left_of_object_mm": 45,
+  "tip_height_mm": 32,
+  "finger_tilt_deg": 14,
+  "arm_contact_mm": null,
+  "observed_state_error_deg": 0.32,
+  "observed_vel": [
+   -4.0,
+   -3.3,
+   -0.3,
+   -2.2,
+   1.3,
+   -0.0,
+   0.0
+  ],
+  "max_body_moved_mm": 0.53,
+  "first_subtask": "approach white 2x6 along long side",
+  "reward_at_start": 0.0,
+  "near_from": {
+   "recorded_state": [
+    -11.5,
+    -125.0999984741211,
+    -96.9000015258789,
+    61.20000076293945,
+    15.399999618530273,
+    -16.5,
+    -154.10000610351562
+   ],
+   "recorded_tip_to_object_xy_mm": 4.3
+  }
+ }
+}

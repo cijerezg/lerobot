@@ -1,20 +1,22 @@
-"""Build and verify the LEGO sim environments on the twin desk (tasks.py tier ``lego``).
+"""Build and verify the 16 base LEGO sim environments on the twin desk (tasks.py tier ``lego``).
+The near / wrist-turned start levels (tiers ``lego_near`` / ``lego_turned``) are built afterwards by ``build_lego_starts.py``.
 
     MUJOCO_GL=egl PYTHONSAFEPATH=1 uv run python lerobot/scripts/sim_builders/lego/build_lego_layouts.py
 
-Writes ``scenes/<layout>/scene.xml`` and ``objects.json`` inside ``lerobot/src/lerobot/robots/rebot_b601_sim/scenes/``,
-plus overview sheets and solution videos under ``lerobot/scripts/sim_builders/lego/renders/``.
+Writes ``scenes/<layout>_p1/{scene.xml,objects.json}`` inside ``lerobot/src/lerobot/robots/rebot_b601_sim/scenes/``,
+plus overview sheet ``renders/layouts.png`` and scripted solution videos ``renders/solutions/<layout>_p1.mp4``.
 
 Per layout:
-1. Moves the ``ext`` (top) camera closer (~37 cm above desk, tilted ~12 deg toward the robot)
-   to match the closer gooseneck top-camera framing of the 2026-12-12 ``lego-v1`` recordings.
-2. Runs a 1 s physics settle check (< 1 mm max drift).
-3. Runs scripted top-pinch pick-and-place + **physical stud-grid insertion** of every white
-   LEGO piece onto the 8x16 green board with the task's scorer polled every control tick;
-   passes when ``scorer.reward == 1.0`` AND every brick seats flush onto the studs
-   (``seat_z_mm < 0.8 mm``, i.e. dropped past the 1.85 mm stud domes onto the 3.2 mm plate).
-
-Frame: x toward the far edge / top camera, y to the robot's left. Poses are (x, y, yaw_deg).
+1. Uses the closer gooseneck ``ext`` (top) camera (~37 cm above desk, tilted 12 deg toward the robot)
+   matching the 2026-12-13 ``lego-v1`` recordings, and embeds per-piece target slot markers on ``lego_board``
+   at the exact ``annotation_rubric.md`` section 2.1 ``(x1, y1)-(x2, y2)`` stud coordinates (with ``(0, 0)``
+   at the glued yellow 2x2 L-corner).
+2. Runs a 1 s physics settle check (< 1 mm max drift across board, target bricks, and distractors).
+3. Runs scripted top-pinch pick, stud-grid alignment, release, and closed-gripper plunger ``push in``
+   (including 2nd-layer brick-on-brick stacking) while polling both ``LegoBoardScorer`` and ``StepReward``
+   every control tick; passes only when ``scorer.reward == 1.0``, ``step_reward.success`` is True, final
+   subtask cursor reaches ``return home``, and every brick is seated flush (``|seat_z_mm| < 0.8 mm``,
+   ``grid_err_mm < 2.0 mm``).
 """
 
 from __future__ import annotations
@@ -34,95 +36,166 @@ sys.path.insert(0, str(HERE))
 import lego_objects as LO  # noqa: E402
 import verify_small_objects as V  # noqa: E402
 
+from lerobot.robots.rebot_b601_sim.lego_task import LegoPlacement  # noqa: E402
+from lerobot.robots.rebot_b601_sim.rewards import StepReward  # noqa: E402
 from lerobot.robots.rebot_b601_sim.tasks import task_for  # noqa: E402
 
 V1 = V.V1
 VT = V.VT
+CARRY_Z = 0.072
+OPEN_DEG = -90.0
 
-# Closer top camera matching lego-v1_20261212_* gooseneck framing:
-# pos=(0.45, 0.0, 0.37), tilted ~12 deg toward robot (-x) so the 8x16 board spans ~30% of frame height.
-# Built from the twin ext camera basis (world +x -> image down, +y -> image right) tilted 12 deg toward -x:
+
 def _closer_ext_camera_line() -> str:
+    """Closer gooseneck top camera matching 2026-12-13 lego-v1 framing."""
     tilt = np.radians(12.0)
-    # Camera axes in world frame: right = -y? Wait: verify against twin ext quat (0.696789 0.120356 0.120356 0.696789)
-    # Twin ext has R = Rz(+90 deg) @ Rx(+19.6 deg): camera +x = +y, camera +y = -x*cos + z*sin, camera +z = +x*sin + z*cos
-    # At tilt = 12 deg: q = q_z(+90 deg) * q_x(+12 deg)
     c45, s45 = np.cos(np.pi / 4), np.sin(np.pi / 4)
     ct, st = np.cos(tilt / 2), np.sin(tilt / 2)
-    # Hamilton product (c45, 0, 0, s45) * (ct, st, 0, 0)
     q = (c45 * ct, c45 * st, s45 * st, s45 * ct)
     q_str = " ".join(f"{x:.6f}" for x in q)
     return f'    <camera name="ext" pos="0.44000 0.0 0.37000" quat="{q_str}" fovy="60.730" />\n'
 
 
-# Non-overlapping stud-grid insertion slots on the 8x16 green board (ix_start, iy_start), avoiding the yellow corner (14..15, 0..1)
-GRID_SLOTS: tuple[tuple[int, int], ...] = (
-    (2, 5),   # slot 0: upper-left band, fits up to 2x6 (ix 2..7, iy 5..6)
-    (9, 5),   # slot 1: lower-left band, fits up to 2x6 (ix 9..14, iy 5..6)
-    (2, 1),   # slot 2: upper-right band, fits up to 2x6 (ix 2..7, iy 1..2)
-    (9, 2),   # slot 3: lower-middle band, fits up to 2x4 (ix 9..12, iy 2..3), clear of yellow corner
-)
-
+# 16 base layouts = 4 families x 4 configurations (3 single-piece + 1 multi-piece/stacking/clutter per family).
+# World frame: +x away from robot (down in top view), +y robot's left (right/east in top view), -y robot's right (left/west in top view).
 LAYOUTS: dict[str, dict] = {
-    "lego_single_2x4_p1": dict(
-        note="single white 2x4 brick left of the green board",
-        lego_board=(0.35, -0.04, 0),
-        lego_white_2x4=(0.38, 0.14, 15),
+    # --- Family 1: 2x6 long bricks + 2nd-layer stacking ---
+    "lego_2x6_west_p1": dict(
+        note="white 2x6 west of vertical green board -> (2, 5)-(7, 6)",
+        lego_board=(0.37, 0.03, 0),
+        lego_white_2x6=(0.38, -0.13, -12),
     ),
-    "lego_single_2x6_p1": dict(
-        note="single white 2x6 brick right of the green board",
-        lego_board=(0.35, 0.04, 0),
-        lego_white_2x6=(0.38, -0.14, -10),
+    "lego_2x6_east_p1": dict(
+        note="white 2x6 east of vertical green board -> (5, 1)-(10, 2)",
+        lego_board=(0.37, -0.03, 0),
+        lego_white_2x6=(0.38, 0.13, 15),
     ),
-    "lego_single_2x2_p1": dict(
-        note="single white 2x2 brick near the green board",
-        lego_board=(0.34, 0.02, 0),
-        lego_white_2x2=(0.40, -0.11, 35),
+    "lego_2x6_across_p1": dict(
+        note="white 2x6 west of horizontal green board (yaw -90) -> (1, 2)-(2, 7)",
+        lego_board=(0.36, 0.04, -90),
+        lego_white_2x6=(0.38, -0.14, 20),
     ),
-    "lego_white_three_p1": dict(
-        note="three white bricks (2x6, 2x4, 2x2) around the green board, no distractors",
-        lego_board=(0.35, 0.00, 0),
-        lego_white_2x6=(0.38, -0.14, -15),
-        lego_white_2x4=(0.37, 0.14, 20),
-        lego_white_2x2=(0.43, 0.08, 40),
+    "lego_2x6_stack_p1": dict(
+        note="white 2x6 -> (4, 2)-(9, 3), then light blue 2x4 stacked -> (5, 2)-(8, 3) on top of white 2x6",
+        lego_board=(0.37, 0.00, 0),
+        lego_white_2x6=(0.38, -0.13, -10),
+        lego_light_blue_2x4=(0.38, 0.13, 15),
     ),
-    "lego_clutter_simple_p1": dict(
-        note="two white bricks (2x6, 2x2) with six coloured LEGO distractors around the green board",
-        lego_board=(0.35, 0.02, 0),
-        lego_white_2x6=(0.37, -0.13, -12),
-        lego_white_2x2=(0.39, 0.16, 25),
-        lego_dist_dark_brown_2x4=(0.34, 0.12, 5),
-        lego_dist_grey_2x4=(0.31, -0.13, 25),
-        lego_dist_green_2x4=(0.30, -0.06, -5),
-        lego_dist_tan_2x4=(0.42, -0.18, 70),
-        lego_dist_brown_2x2=(0.42, 0.11, 10),
-        lego_dist_orange_corner=(0.28, 0.08, -20),
+    # --- Family 2: coloured & white 2x4 bricks + 3-piece clutter stacking ---
+    "lego_2x4_white_p1": dict(
+        note="white 2x4 east of vertical green board -> (3, 2)-(6, 3)",
+        lego_board=(0.37, -0.03, 0),
+        lego_white_2x4=(0.38, 0.13, 15),
     ),
-    "lego_clutter_full_p1": dict(
-        note="four white pieces (2x6, 2x4, 2x2, L-corner) with coloured distractors replicating lego-v1",
-        lego_board=(0.35, 0.03, 0),
-        lego_white_2x6=(0.38, -0.13, -15),
-        lego_white_2x4=(0.32, 0.16, 5),
-        lego_white_2x2=(0.42, -0.07, 45),
-        lego_white_corner=(0.36, 0.13, -10),
-        lego_dist_dark_brown_2x4=(0.35, -0.05, 0),
-        lego_dist_dark_brown_2x4_2=(0.39, 0.14, 8),
-        lego_dist_grey_2x4=(0.31, -0.14, 20),
-        lego_dist_grey_2x4_2=(0.31, 0.10, -45),
-        lego_dist_green_2x4=(0.31, -0.08, -5),
-        lego_dist_green_2x4_2=(0.26, -0.06, 10),
-        lego_dist_tan_2x4=(0.35, -0.11, 75),
-        lego_dist_brown_2x2=(0.36, -0.19, 15),
-        lego_dist_brown_2x2_2=(0.41, 0.10, -20),
+    "lego_2x4_blue_p1": dict(
+        note="light blue 2x4 east of vertical green board with coloured distractors -> (2, 2)-(3, 5)",
+        lego_board=(0.37, -0.02, 0),
+        lego_light_blue_2x4=(0.38, 0.13, 35),
+        lego_dist_dark_brown_2x4=(0.34, -0.13, 10),
+        lego_dist_green_2x4=(0.41, -0.13, -20),
+        lego_dist_tan_2x2=(0.30, 0.17, 25),
+        lego_dist_orange_corner=(0.29, -0.09, -15),
+    ),
+    "lego_2x4_brown_p1": dict(
+        note="brown 2x4 west of horizontal green board (yaw -90) -> (8, 3)-(11, 4)",
+        lego_board=(0.36, 0.04, -90),
+        lego_brown_2x4=(0.38, -0.14, -20),
+    ),
+    "lego_2x4_clutter_p1": dict(
+        note="white 2x6 -> (2, 5)-(7, 6), brown 2x4 -> (9, 3)-(12, 4), white 2x2 stacked on brown 2x4 in clutter",
+        lego_board=(0.37, 0.01, 0),
+        lego_white_2x6=(0.39, -0.13, -12),
+        lego_brown_2x4=(0.35, 0.13, 10),
+        lego_white_2x2=(0.42, 0.11, 30),
+        lego_dist_green_2x4=(0.31, -0.12, 18),
+        lego_dist_grey_2x4=(0.44, -0.09, 65),
+        lego_dist_tan_2x4=(0.29, 0.10, -35),
+        lego_dist_yellow_2x2=(0.33, -0.18, 5),
+        lego_dist_red_tile_2x6=(0.46, 0.01, 88),
+    ),
+    # --- Family 3: symmetric 2x2 squares + duplicate-disambiguated 2x2 tower ---
+    "lego_2x2_east_p1": dict(
+        note="white 2x2 east of vertical green board -> (4, 3)-(5, 4)",
+        lego_board=(0.37, -0.03, 0),
+        lego_white_2x2=(0.38, 0.12, 30),
+    ),
+    "lego_2x2_west_p1": dict(
+        note="light blue 2x2 west of vertical green board with distractors -> (8, 5)-(9, 6)",
+        lego_board=(0.37, 0.03, 0),
+        lego_light_blue_2x2=(0.38, -0.12, -20),
+        lego_dist_brown_2x4=(0.36, 0.14, 12),
+        lego_dist_tan_2x4=(0.43, -0.11, 55),
+        lego_dist_green_2x2=(0.31, -0.10, 10),
+    ),
+    "lego_2x2_across_p1": dict(
+        note="brown 2x2 east of horizontal green board (yaw -90) -> (4, 2)-(5, 3)",
+        lego_board=(0.36, -0.04, -90),
+        lego_brown_2x2=(0.38, 0.13, 35),
+    ),
+    "lego_2x2_tower_p1": dict(
+        note="two duplicate white 2x2 bricks (west then east of green board) stacked at (6, 3)-(7, 4)",
+        lego_board=(0.37, 0.00, 0),
+        lego_white_2x2=(0.38, -0.12, 20),
+        lego_white_2x2_2=(0.38, 0.12, -15),
+    ),
+    # --- Family 4: special shapes (2x2 corner, tan 2x3, white 1x6) + 4-piece full clutter build ---
+    "lego_special_corner_p1": dict(
+        note="white 2x2 corner east of vertical green board -> (4, 2)-(5, 3) open (4, 2)",
+        lego_board=(0.37, -0.03, 0),
+        lego_white_corner=(0.37, 0.12, -10),
+    ),
+    "lego_special_2x3_p1": dict(
+        note="tan 2x3 west of vertical green board -> (9, 2)-(11, 3)",
+        lego_board=(0.37, 0.03, 0),
+        lego_tan_2x3=(0.38, -0.12, 15),
+    ),
+    "lego_special_1x6_p1": dict(
+        note="white 1x6 east of vertical green board -> (5, 2)-(10, 2)",
+        lego_board=(0.37, -0.03, 0),
+        lego_white_1x6=(0.38, 0.13, -10),
+    ),
+    "lego_special_four_p1": dict(
+        note="four pieces (white 2x6, green 2x4, white 2x2, white 2x2 corner) in full LEGO clutter",
+        lego_board=(0.37, 0.01, 0),
+        lego_white_2x6=(0.39, -0.13, -15),
+        lego_green_2x4=(0.34, 0.13, 8),
+        lego_white_2x2=(0.42, -0.08, 40),
+        lego_white_corner=(0.40, 0.12, -10),
+        lego_dist_dark_brown_2x4=(0.32, -0.13, 20),
+        lego_dist_grey_2x4=(0.29, 0.09, -40),
+        lego_dist_tan_2x4=(0.44, -0.15, 70),
+        lego_dist_brown_2x2=(0.35, -0.19, 15),
+        lego_dist_light_blue_2x2=(0.44, 0.09, -20),
         lego_dist_grey_2x2=(0.37, 0.19, 30),
-        lego_dist_orange_corner=(0.27, 0.07, 15),
-        lego_dist_red_tile_2x6=(0.45, 0.02, 85),
+        lego_dist_orange_corner=(0.28, -0.06, 15),
+        lego_dist_red_tile_2x6=(0.46, 0.01, 86),
     ),
 }
 
 
-def run_lego_moves(folder: Path, all_bodies: list[str], target_bodies: list[str], poll=None, video: Path | None = None, robot=None):
-    """Scripted top-pinch pick, align to 8 mm stud grid, and press-insert every white LEGO piece onto ``lego_board``."""
+def _target_markers(placements: tuple[LegoPlacement, ...]) -> list[tuple[str, float, float, float]]:
+    markers = []
+    for p in placements:
+        parsed = LO.parse_piece_name(p.body)
+        assert parsed is not None
+        _, _, shape = parsed
+        assert LO.piece_label(p.body) == p.piece, f"{p.body}: label {LO.piece_label(p.body)!r} != {p.piece!r}"
+        sx, sy, ez, syaw_deg = LO.span_slot(*p.span, shape, open_xy=p.open_xy, layer=p.layer)
+        sx2, sy2, ez2, syaw_rad, _ = p.slot_geometry()
+        assert np.allclose([sx, sy, ez, np.radians(syaw_deg)], [sx2, sy2, ez2, syaw_rad], atol=1e-6)
+        markers.append((f"{p.body}_target", sx, sy, ez))
+    return markers
+
+
+def run_lego_moves(
+    folder: Path,
+    all_bodies: list[str],
+    placements: tuple[LegoPlacement, ...],
+    poll=None,
+    video: Path | None = None,
+    robot=None,
+) -> tuple[list[dict], dict]:
+    """Scripted 5-step execution per piece: approach/grasp, move onto (x1, y1)-(x2, y2), release, and plunger push in."""
     scene = V1.Scene(folder / "scene.xml", all_bodies, robot)
     m, d = scene.m, scene.d
     pinch = V.Pinch(folder, all_bodies)
@@ -130,9 +203,14 @@ def run_lego_moves(folder: Path, all_bodies: list[str], target_bodies: list[str]
     m.actuator_forcerange[fingers] = (-V.CAP_N, V.CAP_N)
     renderer = mujoco.Renderer(m, 480, 640) if video is not None else None
     writer = imageio.get_writer(video, fps=V1.FPS) if video is not None else None
-    tick = poll(m, d) if poll is not None else None
     ge = m.body("gripper_end").id
     force: list[float] = []
+
+    for _ in range(int(0.5 / VT.DT)):
+        mujoco.mj_step(m, d)
+
+    tick = poll(m, d) if poll is not None else None
+    sr = StepReward(m, d, V1.FPS)
 
     def go(q, grip_deg: float, seconds: float):
         start = d.ctrl.copy()
@@ -141,8 +219,10 @@ def run_lego_moves(folder: Path, all_bodies: list[str], target_bodies: list[str]
         for i in range(n):
             d.ctrl[:] = start + (goal - start) * min(1.0, (i + 1) / (0.8 * n))
             mujoco.mj_step(m, d)
-            if tick is not None and i % V1.SUBSTEPS == 0:
-                tick()
+            if i % V1.SUBSTEPS == 0:
+                if tick is not None:
+                    tick()
+                sr.step()
             force.append(float(np.abs(d.actuator_force[fingers]).max()))
             if writer is not None and i % V1.SUBSTEPS == 0:
                 shots = []
@@ -160,87 +240,114 @@ def run_lego_moves(folder: Path, all_bodies: list[str], target_bodies: list[str]
 
     def fix(xy, z: float, closing, grip_deg: float):
         bias[:] += np.array([*xy, z]) - d.xpos[ge] - scene.tip_len * (d.xmat[ge].reshape(3, 3) @ scene.approach)
-        reach(xy, z, closing, grip_deg, 0.6)
-
-    for _ in range(int(0.5 / VT.DT)):
-        mujoco.mj_step(m, d)
+        reach(xy, z, closing, grip_deg, 0.5)
 
     board_id = m.body("lego_board").id
     rows = []
-    for idx, bname in enumerate(target_bodies):
+    for p in placements:
+        bname = p.body
         bid = m.body(bname).id
         _, _, shape = LO.parse_piece_name(bname)
         nx, ny, plates, _, _ = LO.SHAPES[shape]
-        ix0, iy0 = GRID_SLOTS[idx % len(GRID_SLOTS)]
-        slot_at = LO.slot_xy(ix0, iy0, nx, ny)
-        slot_yaw_deg = 0.0
+        slot_x, slot_y, expected_z, slot_yaw_rad, _ = p.slot_geometry()
 
         board_xy0 = d.xpos[board_id][:2].copy()
         xy0 = d.xpos[bid][:2].copy()
         z0 = float(d.xpos[bid][2])
         Rb = d.xmat[board_id].reshape(3, 3)
-        goal_xy = (d.xpos[board_id] + Rb @ np.array([slot_at[0], slot_at[1], 0.0]))[:2]
-        grasp_z = 0.003
-        # Hover just above studs (BOARD_H + 1.85 mm stud + brick height), then press cleanly down to seat flush on plate
-        hover_z = float(d.xpos[board_id][2]) + LO.BOARD_H + 0.012
-        insert_z = float(d.xpos[board_id][2]) + LO.BOARD_H + 0.003
-        carry_z = V.CARRY_Z
+        goal_xy = (d.xpos[board_id] + Rb @ np.array([slot_x, slot_y, 0.0]))[:2]
 
+        grasp_z = 0.003
+        layer_floor_z = float(d.xpos[board_id][2]) + LO.BOARD_H + (p.layer - 1) * LO.BRICK_H
+        layer_top_z = layer_floor_z + plates * LO.PLATE_H
+        hover_z = layer_floor_z + 0.015
+        place_z = layer_floor_z + 0.0035
+        release_clear_z = layer_top_z + 0.018
+        push_z = layer_top_z - 0.0015
+        carry_z = max(CARRY_Z, layer_top_z + 0.045)
+
+        axis_offset = 0.0 if p.grasp_side == "short" else np.pi / 2.0
+        candidates = []
+        for sign0 in (1.0, -1.0):
+            a0 = V.yaw_of(d, bid) + axis_offset
+            close0 = sign0 * np.array([np.cos(a0), np.sin(a0), 0.0])
+            # Non-corner bricks are 180-deg symmetric, so either jaw polarity places onto the exact same studs;
+            # corner bricks have a unique notch orientation so jaw polarity must stay consistent from grasp to place.
+            sign1_opts = (sign0,) if p.is_corner else (1.0, -1.0)
+            for sign1 in sign1_opts:
+                a1 = V.yaw_of(d, board_id) + slot_yaw_rad + axis_offset
+                close1 = sign1 * np.array([np.cos(a1), np.sin(a1), 0.0])
+                candidates.append((float(close0 @ close1), close0, close1, a1 - axis_offset))
+        # Prefer smallest wrist rotation between grasp and placement
+        candidates.sort(key=lambda item: -item[0])
         plan = None
-        for sign in (1.0, -1.0):
-            a0 = V.yaw_of(d, bid) + np.pi / 2
-            close0 = sign * np.array([np.cos(a0), np.sin(a0), 0.0])
-            a1 = V.yaw_of(d, board_id) + np.radians(slot_yaw_deg) + np.pi / 2
-            close1 = sign * np.array([np.cos(a1), np.sin(a1), 0.0])
+        for _, close0, close1, brick_yaw in candidates:
             pinch.last = None
             qs = [
                 pinch(xy0, carry_z, close0),
                 pinch(xy0, grasp_z, close0),
                 pinch(goal_xy, carry_z, close1),
-                pinch(goal_xy, insert_z, close1),
+                pinch(goal_xy, place_z, close1),
+                pinch(goal_xy, push_z, close1),
             ]
             if all(q is not None for q in qs):
-                plan = (close0, close1)
+                plan = (close0, close1, brick_yaw)
                 break
-        assert plan is not None, f"no top pinch plan for {bname}"
-        close0, close1 = plan
+        assert plan is not None, f"no top pinch plan for {bname} -> {p.span}"
+        close0, close1, brick_world_yaw = plan
 
+        # 1-2. Approach & grasp
         pinch.last = None
         bias[:] = 0.0
-        reach(xy0, carry_z, close0, V.OPEN_DEG, 1.6)
-        fix(xy0, carry_z, close0, V.OPEN_DEG)
-        reach(xy0, grasp_z, close0, V.OPEN_DEG, 0.9)
-        reach(xy0, grasp_z, close0, V.CLOSE_DEG, 0.7)
+        reach(xy0, carry_z, close0, OPEN_DEG, 1.4)
+        fix(xy0, carry_z, close0, OPEN_DEG)
+        reach(xy0, grasp_z, close0, OPEN_DEG, 0.8)
+        reach(xy0, grasp_z, close0, V.CLOSE_DEG, 0.6)
         k0 = len(force)
-        reach(xy0, grasp_z, close0, V.CLOSE_DEG, 0.3)
-        reach(xy0, carry_z, close0, V.CLOSE_DEG, 0.9)
+        reach(xy0, grasp_z, close0, V.CLOSE_DEG, 0.25)
+        reach(xy0, carry_z, close0, V.CLOSE_DEG, 0.8)
         lift = float(d.xpos[bid][2]) - z0
         hold_force = float(np.median(force[k0:]))
-        reach(goal_xy, carry_z, close1, V.CLOSE_DEG, 1.6)
+
+        # 3. Move to target (x1, y1)-(x2, y2)
+        reach(goal_xy, carry_z, close1, V.CLOSE_DEG, 1.4)
         fix(goal_xy, carry_z, close1, V.CLOSE_DEG)
         held = float(d.xpos[bid][2]) - z0 > 0.01
         off = d.xpos[bid][:2] - goal_xy if held else np.zeros(2)
         tip_xy = goal_xy - off
-        # Align brick precisely over the target stud grid, then lower smoothly onto the studs
-        reach(tip_xy, hover_z, close1, V.CLOSE_DEG, 0.8)
-        for z in np.linspace(hover_z, insert_z, 4)[1:]:
-            reach(tip_xy, float(z), close1, V.CLOSE_DEG, 0.35)
-        reach(tip_xy, insert_z, close1, V.OPEN_DEG, 0.6)
-        reach(tip_xy, carry_z, close1, V.OPEN_DEG, 0.8)
-        # Hold briefly so INSIDE_HOLD_S (0.5 s) completes cleanly
-        reach(tip_xy, carry_z, close1, V.OPEN_DEG, 0.7)
+        reach(tip_xy, hover_z, close1, V.CLOSE_DEG, 0.7)
+        for z in np.linspace(hover_z, place_z, 4)[1:]:
+            reach(tip_xy, float(z), close1, V.CLOSE_DEG, 0.30)
+
+        # 4. Release onto studs (triggers on_studs -> cursor advances to 'push in <piece>')
+        reach(tip_xy, place_z, close1, OPEN_DEG, 0.50)
+        reach(tip_xy, release_clear_z, close1, OPEN_DEG, 0.45)
+
+        # 5. Plunger push in: close jaws to 0 deg and press straight down onto brick roof (2 taps for 6-stud bricks)
+        long_dir = np.array([np.cos(brick_world_yaw), np.sin(brick_world_yaw)])
+        tap_offsets = (-0.012, 0.012) if nx >= 6 else (0.0,)
+        reach(goal_xy + tap_offsets[0] * long_dir, release_clear_z, close1, V.CLOSE_DEG, 0.35)
+        for tap in tap_offsets:
+            tap_xy = goal_xy + tap * long_dir
+            reach(tap_xy, release_clear_z, close1, V.CLOSE_DEG, 0.25)
+            reach(tap_xy, push_z, close1, V.CLOSE_DEG, 0.35)
+            reach(tap_xy, release_clear_z, close1, V.CLOSE_DEG, 0.25)
+        reach(goal_xy, carry_z, close1, V.CLOSE_DEG, 0.55)
+        reach(goal_xy, carry_z, close1, V.CLOSE_DEG, 0.50)  # hold clear >= HOLD_S (0.40 s)
 
         rel = d.xmat[board_id].reshape(3, 3).T @ (d.xpos[bid] - d.xpos[board_id])
-        expected_z = LO.BOARD_H + plates * LO.PLATE_H / 2.0
         seat_z_mm = (float(rel[2]) - expected_z) * 1e3
-        grid_err_mm = float(np.linalg.norm(rel[:2] - np.array(slot_at))) * 1e3
+        grid_err_mm = float(np.hypot(rel[0] - slot_x, rel[1] - slot_y)) * 1e3
         rows.append(
             dict(
                 body=bname,
+                piece=p.piece,
+                span=list(p.span),
+                layer=p.layer,
                 lift_mm=round(lift * 1e3, 1),
                 hold_force_N=round(hold_force, 1),
                 rel_mm=(rel * 1e3).round(2).tolist(),
-                goal_mm=[round(v * 1e3, 2) for v in slot_at],
+                goal_mm=[round(slot_x * 1e3, 2), round(slot_y * 1e3, 2), round(expected_z * 1e3, 2)],
                 seat_z_mm=round(seat_z_mm, 2),
                 grid_err_mm=round(grid_err_mm, 2),
                 board_moved_mm=round(float(np.linalg.norm(d.xpos[board_id][:2] - board_xy0)) * 1e3, 1),
@@ -251,7 +358,7 @@ def run_lego_moves(folder: Path, all_bodies: list[str], target_bodies: list[str]
         renderer.close()
     if writer is not None:
         writer.close()
-    return rows
+    return rows, sr.episode_summary()
 
 
 def scorer_poll(name: str):
@@ -264,7 +371,7 @@ def scorer_poll(name: str):
     return poll, made
 
 
-def main():
+def main() -> None:
     names = sys.argv[1:] or list(LAYOUTS)
     twin = V1.TwinText()
     ext_cam = _closer_ext_camera_line()
@@ -273,9 +380,17 @@ def main():
     (out / "solutions").mkdir(parents=True, exist_ok=True)
     for name in names:
         spec = LAYOUTS[name]
+        task = task_for(name)
+        placements: tuple[LegoPlacement, ...] = task.scorer.PLACEMENTS
+        markers = _target_markers(placements)
         bodies = [b for b in spec if b != "note"]
-        targets = [b for b in bodies if LO.is_target(b)]
-        twin.bodies.update({b: LO.body_xml(b) for b in bodies})
+        assert [p.body for p in placements] == [b for b in bodies if LO.is_target(b)], (
+            f"{name}: target bodies in LAYOUTS must match task placements in script order"
+        )
+        twin.bodies.update({
+            b: LO.body_xml(b, target_markers=markers if b == "lego_board" else ())
+            for b in bodies
+        })
         poses = {
             b: (np.array([spec[b][0], spec[b][1], 0.0005 + LO.rest_z(b)]), V1.quat_z(np.radians(spec[b][2])))
             for b in bodies
@@ -286,42 +401,62 @@ def main():
         xml = twin.scene_xml(f"scene_{name}", bodies, poses)
         xml = re.sub(r'    <camera name="ext"[^\n]*\n', ext_cam, xml, count=1)
         (folder / "scene.xml").write_text(xml)
+
         settle = V1.settle(folder, bodies)
         poll, made = scorer_poll(name)
-        rows = run_lego_moves(
+        rows, rl_summary = run_lego_moves(
             folder,
             bodies,
-            targets,
+            placements,
             poll=poll,
             video=out / "solutions" / f"{name}.mp4",
-            robot=dict(base_flex=dict(task_for(name).robot)["base_flex"]),
+            robot=dict(base_flex=dict(task.robot)["base_flex"]),
         )
         scorer = made["scorer"]
-        seated_ok = all(abs(r["seat_z_mm"]) < 0.8 and r["grid_err_mm"] < 2.5 for r in rows)
-        ok = settle["max_moved_mm"] < 1.0 and scorer.reward == 1.0 and seated_ok
+        seated_ok = all(abs(r["seat_z_mm"]) < 0.8 and r["grid_err_mm"] < 2.0 for r in rows)
+        cursor_ok = scorer.cursor == len(task.eval_subtasks) - 1 and task.eval_subtasks[scorer.cursor] == "return home"
+        rl_ok = bool(rl_summary.get("success")) and rl_summary.get("placed") == len(placements)
+        ok = settle["max_moved_mm"] < 1.0 and scorer.reward == 1.0 and seated_ok and cursor_ok and rl_ok
         ok_all &= ok
+
         meta = dict(
             layout=name,
             tier="lego",
+            task=task.task,
+            eval_subtasks=list(task.eval_subtasks),
             note=spec["note"],
             generator="scripts/sim_builders/lego/build_lego_layouts.py",
             objects={b: dict(xy=list(spec[b][:2]), yaw_deg=spec[b][2]) for b in bodies},
+            placements=[
+                dict(
+                    body=p.body,
+                    piece=p.piece,
+                    span=list(p.span),
+                    open_xy=list(p.open_xy) if p.open_xy else None,
+                    layer=p.layer,
+                    on_top_of=p.on_top_of,
+                    location=p.location,
+                    grasp_side=p.grasp_side,
+                )
+                for p in placements
+            ],
             checks=dict(
                 settle=settle,
                 scripted_moves=rows,
-                scorer=dict(reward=scorer.reward, events=scorer.events, **scorer.extra()),
+                scorer=dict(reward=scorer.reward, cursor=scorer.cursor, events=scorer.events, **scorer.extra()),
+                rl=rl_summary,
             ),
         )
         (folder / "objects.json").write_text(json.dumps(meta, indent=1, default=float) + "\n")
         print(
-            f"{name}: {'ok' if ok else 'FAILED'}  settle {settle['max_moved_mm']} mm  "
-            f"seat_z mm {[r['seat_z_mm'] for r in rows]}  grid_err mm {[r['grid_err_mm'] for r in rows]}  "
-            f"board moved mm {[r['board_moved_mm'] for r in rows]}  reward {scorer.reward}",
+            f"{name:26s}: {'ok' if ok else 'FAILED'}  settle={settle['max_moved_mm']:.2f}mm  "
+            f"seat_z={[r['seat_z_mm'] for r in rows]}mm  grid_err={[r['grid_err_mm'] for r in rows]}mm  "
+            f"reward={scorer.reward}  rl_ret={rl_summary.get('ret')}  rl_ok={rl_ok}",
             flush=True,
         )
         tiles += [(f"{name} ({cam})", img) for cam, img in V1.render(folder).items()]
     if not sys.argv[1:]:
-        V1.sheet(tiles, out / "layouts.png", cols=2, size=(640, 480))
+        V1.sheet(tiles, out / "layouts.png", cols=4, size=(640, 480))
     sys.exit(0 if ok_all else 1)
 
 

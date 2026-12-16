@@ -1,22 +1,30 @@
 """Procedural LEGO System pieces and 8x16 green baseplate for the reBot twin desk,
-with hollow-underside brick geometry and colliding board studs for physical stud insertion.
+with hollow-underside brick geometry and colliding top/board studs for physical stud
+insertion and multi-layer brick-on-brick stacking.
 
-Models the pieces seen in the 2026-12-12 ``cijerezg/lego-v1`` recordings
-("put the white pieces in the green board"):
-- 8x16 green baseplate (63.8 x 127.8 x 3.2 mm slab + 1.7 mm studs) with the
-  yellow/tan 2x2 L-corner marker on one corner.
-- Standard hollow LEGO bricks (9.6 mm tall + 1.7 mm studs): 2x6, 2x4, 2x2, and 2x2 L-corner,
-  with 4 outer walls, top roof, and underside centre tubes between studs.
-- Flat plates/tiles (3.2 mm tall) for optional distractors.
+Follows ``annotation_rubric.md`` section 2.1 (``build on the green board``, 2026-12-13):
+- 8x16 green baseplate (63.8 x 127.8 x 3.2 mm slab + 1.7 mm studs) with the glued yellow
+  2x2 L-corner marker covering ``(0, 0)``, ``(1, 0)``, and ``(0, 1)``.
+  In board-local coordinates (aligned with world frame at ``yaw = 0 deg``, where ``+x`` goes
+  away from the robot / down in the top view and ``+y`` goes to the robot's left / right in
+  the top view):
+  - ``(0, 0)`` is the ``(+x, +y)`` corner (bottom-right in top view at ``yaw = 0 deg``;
+    bottom-left in top view when rotated to ``yaw = -90 deg``).
+  - ``ix in 0..15`` runs along the long 16-stud edge away from ``(0, 0)`` (``-x_local``).
+  - ``iy in 0..7`` runs along the short 8-stud edge away from ``(0, 0)`` (``-y_local``).
+- Standard hollow LEGO bricks (9.6 mm tall + 1.7 mm studs): ``2x6``, ``2x4``, ``2x3``,
+  ``2x2``, ``1x6``, ``1x4``, and ``2x2 corner``, with 4 (or 6) outer walls, top roof,
+  underside centre clutch tubes (or ``1xN`` cross-pins), and spherical top stud-dome
+  colliders so bricks physically clutch both onto the board and onto lower bricks.
+- Flat plates/tiles (3.2 mm tall) for table distractors.
 
-Physical stud insertion (contact bitmask separation):
-- Bit 1 (contype/conaffinity 1): table, robot fingers, board slab, brick roofs/walls/tubes.
-- Bit 2 (contype/conaffinity 2): board stud domes (r=1.85 mm spheres) <-> brick underside
-  walls and centre tubes (contype/conaffinity 3).
-  When a brick is aligned to the 8 mm stud grid and pressed down, the spherical stud domes
-  self-centre into the hollow underside pockets and the brick seats flush on the 3.2 mm plate
-  (z_bottom = 3.2 mm), physically locked laterally by the studs. When misaligned, the walls
-  or tubes rest on top of the studs (~5.0 mm) until aligned and pressed in.
+Physical stud insertion & stacking (contact bitmask separation):
+- Bit 1 (contype/conaffinity 1): table, robot fingers, board slab, brick roofs.
+- Bit 2 (contype/conaffinity 2): board and brick top stud domes (r = 1.85 mm spheres).
+- Bits 1|2 = 3 (contype/conaffinity 3): brick underside perimeter walls, clutch tubes, and pins.
+  Robot fingers (bit 1) never snag on top stud domes (bit 2), while upper bricks' hollow
+  undersides (bit 3) self-centre onto stud domes (bit 2) and seat flush onto the board slab
+  or lower brick roof (bit 1), locking laterally by ~0.6 mm clearance.
 """
 
 from __future__ import annotations
@@ -28,7 +36,7 @@ STUD_CONTACT = 'condim="3" solref="0.006 1" solimp="0.90 0.98 0.001 0.5 2"'
 COL_ROOF = f'group="3" contype="1" conaffinity="1" friction="0.85 0.005 0.0001" {CONTACT}'
 COL_HOLLOW = f'group="3" contype="3" conaffinity="3" friction="0.85 0.005 0.0001" {CONTACT}'
 COL_STUD = f'group="3" contype="2" conaffinity="2" friction="0.35 0.002 0.0001" {STUD_CONTACT}'
-BOARD_SOLID = f'group="2" contype="1" conaffinity="1" friction="1.20 0.010 0.0003" {CONTACT}'
+BOARD_SOLID = f'group="2" contype="1" conaffinity="1" friction="1.25 0.010 0.0003" {CONTACT}'
 VIS = 'mass="0" group="2" contype="0" conaffinity="0"'
 REGION = 'mass="0" group="5" contype="0" conaffinity="0" rgba="0 1 0 0.2"'
 
@@ -42,44 +50,80 @@ PLATE_H = 0.0032
 BRICK_H = 3 * PLATE_H  # 0.0096 m
 WALL_T = 0.00145       # outer wall thickness (real LEGO = 1.5 mm)
 ROOF_H = 0.0020        # top roof thickness (leaves 7.6 mm hollow underside cavity)
-TUBE_R = 0.00305       # underside centre tube collider radius (real = 3.255 mm; 0.75 mm clearance to stud dome)
+TUBE_R = 0.00305       # underside 2x2 centre tube collider radius (real = 3.255 mm; 0.75 mm clearance to stud dome)
 TUBE_VIS_R = 0.0032    # visual underside tube radius
+PIN_R = 0.00145        # underside 1xN centre pin collider radius (0.70 mm clearance to stud dome)
+PIN_VIS_R = 0.00155
 
-# 8x16 green baseplate: long axis (16 studs) along x, short axis (8 studs) along y
+# 8x16 green baseplate: long axis (16 studs) along board x, short axis (8 studs) along board y
 BOARD_NX = 16
 BOARD_NY = 8
 BOARD_X = BOARD_NX * PITCH - CLEARANCE  # 0.1278 m
 BOARD_Y = BOARD_NY * PITCH - CLEARANCE  # 0.0638 m
 BOARD_H = PLATE_H                       # 0.0032 m (slab height)
-BOARD_MASS = 0.120                      # stays planted during stud insertion press
+BOARD_MASS = 0.140                      # stays planted during stud insertion and multi-layer press
 BOARD_REGION_INSET = 0.004
-BOARD_REGION_H = 0.025                  # rim_z = BOARD_H + 0.025 = 0.0282 m
+BOARD_REGION_H = 0.035                  # covers up to 3 stacked brick layers
+CORNER_CELLS: frozenset[tuple[int, int]] = frozenset({(0, 0), (1, 0), (0, 1)})
 
-# Calibrated LEGO colours sampled from lego-v1_20261212_* top frames
+# Target slot box half-extents for StepReward (brick centre must be within +-3.2 mm xy and +-0.9 mm z of seated pose)
+TARGET_SLOT_XY_TOL = 0.0032
+TARGET_SLOT_Z_TOL = 0.0009
+
+# Calibrated LEGO colours sampled from 2026-12-13 lego-v1 top & wrist frames
 COLORS: dict[str, str] = {
     "white":         "0.95 0.95 0.94 1",
     "board_green":   "0.02 0.42 0.20 1",
-    "yellow_corner": "0.92 0.84 0.45 1",
+    "yellow_corner": "0.92 0.80 0.28 1",
+    "light_blue":    "0.46 0.74 0.90 1",
     "green":         "0.04 0.62 0.30 1",
     "dark_brown":    "0.26 0.12 0.06 1",
-    "brown":         "0.58 0.32 0.20 1",
+    "brown":         "0.56 0.33 0.21 1",
     "grey":          "0.52 0.56 0.60 1",
-    "tan":           "0.76 0.72 0.58 1",
+    "tan":           "0.78 0.74 0.58 1",
     "orange":        "0.92 0.56 0.12 1",
     "yellow":        "0.95 0.80 0.14 1",
     "red":           "0.82 0.12 0.10 1",
 }
 
-# Shape catalogue: (nx, ny, plates, is_corner, is_tile)
+PIECE_COLORS: tuple[str, ...] = (
+    "light_blue",
+    "dark_brown",
+    "yellow",
+    "orange",
+    "white",
+    "green",
+    "brown",
+    "grey",
+    "tan",
+    "red",
+)
+
+COLOR_LABELS: dict[str, str] = {c: c.replace("_", " ") for c in PIECE_COLORS}
+
+# Shape catalogue: (nx >= ny, ny, plates, is_corner, is_tile)
 SHAPES: dict[str, tuple[int, int, int, bool, bool]] = {
     "2x6":       (6, 2, 3, False, False),
     "2x4":       (4, 2, 3, False, False),
+    "2x3":       (3, 2, 3, False, False),
     "2x2":       (2, 2, 3, False, False),
+    "1x6":       (6, 1, 3, False, False),
+    "1x4":       (4, 1, 3, False, False),
     "corner":    (2, 2, 3, True,  False),
     "plate_2x4": (4, 2, 1, False, False),
     "plate_1x6": (6, 1, 1, False, False),
     "tile_2x6":  (6, 2, 1, False, True),
     "tile_2x4":  (4, 2, 1, False, True),
+}
+
+SHAPE_LABELS: dict[str, str] = {
+    "2x6":    "2x6",
+    "2x4":    "2x4",
+    "2x3":    "2x3",
+    "2x2":    "2x2",
+    "1x6":    "1x6",
+    "1x4":    "1x4",
+    "corner": "2x2 corner",
 }
 
 
@@ -102,28 +146,49 @@ def _stud_centers(nx: int, ny: int) -> list[tuple[float, float]]:
 
 
 def _brick_mass(n_studs: int, plates: int) -> float:
-    """Slightly stabilized ABS mass (3-10 g for standard bricks) for crisp MuJoCo contacts."""
-    return max(0.0025, 0.00028 * n_studs * plates)
+    """Stabilized ABS mass (3-10 g for standard bricks) for crisp MuJoCo contacts."""
+    return max(0.0028, 0.00028 * n_studs * plates)
 
 
 def parse_piece_name(name: str) -> tuple[str, str, str] | None:
-    """Parse ``lego_white_<shape>[_<k>]`` or ``lego_dist_<color>_<shape>[_<k>]``."""
+    """Parse ``lego_<color>_<shape>[_<k>]`` (target) or ``lego_dist_<color>_<shape>[_<k>]`` (distractor)."""
     if name == "lego_board":
         return None
     base = re.sub(r"_\d+$", "", name)
-    if base.startswith("lego_white_"):
-        shape = base[len("lego_white_"):]
-        if shape in SHAPES:
-            return ("white", "white", shape)
     if base.startswith("lego_dist_"):
-        rest = base[len("lego_dist_"):]
-        for color in sorted(COLORS, key=len, reverse=True):
-            prefix = f"{color}_"
-            if rest.startswith(prefix):
-                shape = rest[len(prefix):]
-                if shape in SHAPES:
-                    return ("dist", color, shape)
+        kind, rest = "dist", base[len("lego_dist_"):]
+    elif base.startswith("lego_"):
+        kind, rest = "target", base[len("lego_"):]
+    else:
+        raise ValueError(f"Unrecognized LEGO body name: {name!r}")
+    for color in sorted(PIECE_COLORS, key=len, reverse=True):
+        prefix = f"{color}_"
+        if rest.startswith(prefix):
+            shape = rest[len(prefix):]
+            if shape in SHAPES:
+                return (kind, color, shape)
     raise ValueError(f"Unrecognized LEGO body name: {name!r}")
+
+
+def piece_label(name: str) -> str:
+    """Rubric section 2.1 piece noun ``<color> <WxL>`` (e.g. ``'white 2x6'``, ``'light blue 2x4'``, ``'white 2x2 corner'``)."""
+    parsed = parse_piece_name(name)
+    if parsed is None:
+        raise ValueError("lego_board is not a movable piece")
+    _, color, shape = parsed
+    if shape not in SHAPE_LABELS:
+        raise ValueError(f"Shape {shape!r} has no rubric piece label")
+    return f"{COLOR_LABELS[color]} {SHAPE_LABELS[shape]}"
+
+
+def is_symmetric_piece(name: str) -> bool:
+    """True for 2x2 squares and 2x2 corner pieces (rubric section 2.1: omit 'along long/short side')."""
+    parsed = parse_piece_name(name)
+    if parsed is None:
+        return True
+    _, _, shape = parsed
+    nx, ny, _, is_corner, _ = SHAPES[shape]
+    return nx == ny or is_corner
 
 
 def rest_z(name: str) -> float:
@@ -137,39 +202,95 @@ def rest_z(name: str) -> float:
 
 
 def is_target(name: str) -> bool:
-    return name.startswith("lego_white_")
+    parsed = parse_piece_name(name)
+    return parsed is not None and parsed[0] == "target"
 
 
 def board_stud_xy(ix: int, iy: int) -> tuple[float, float]:
-    """Local (x, y) of stud (ix, iy) on the 8x16 green board (ix in 0..15, iy in 0..7)."""
-    x0 = -(BOARD_NX - 1) * PITCH / 2.0
-    y0 = -(BOARD_NY - 1) * PITCH / 2.0
-    return (x0 + ix * PITCH, y0 + iy * PITCH)
+    """Board-local (x, y) of rubric stud (ix, iy) on the 8x16 green board (ix in 0..15, iy in 0..7).
+
+    ``(0, 0)`` is the outermost corner stud under the glued yellow 2x2 L-corner at ``(+X_local, +Y_local)``;
+    ``ix`` increases along ``-X_local`` (16-stud long edge) and ``iy`` increases along ``-Y_local`` (8-stud short edge).
+    """
+    if not (0 <= ix < BOARD_NX and 0 <= iy < BOARD_NY):
+        raise ValueError(f"Stud ({ix}, {iy}) out of bounds for {BOARD_NX}x{BOARD_NY} board")
+    lx = ((BOARD_NX - 1) / 2.0 - ix) * PITCH
+    ly = ((BOARD_NY - 1) / 2.0 - iy) * PITCH
+    return (lx, ly)
 
 
-def slot_xy(ix_start: int, iy_start: int, nx: int, ny: int) -> tuple[float, float]:
-    """Exact board-local (x, y) centre for placing an nx x ny brick starting at stud (ix_start, iy_start)."""
-    x0, y0 = board_stud_xy(ix_start, iy_start)
-    x1, y1 = board_stud_xy(ix_start + nx - 1, iy_start + ny - 1)
-    return ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+def span_slot(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    shape: str,
+    *,
+    open_xy: tuple[int, int] | None = None,
+    layer: int = 1,
+) -> tuple[float, float, float, float]:
+    """Convert rubric target coordinates ``(x1, y1)-(x2, y2)`` (+ optional ``open (xo, yo)`` and ``layer >= 1``)
+    into board-local ``(slot_x, slot_y, expected_z, slot_yaw_deg)``.
+    """
+    if not (0 <= x1 <= x2 < BOARD_NX and 0 <= y1 <= y2 < BOARD_NY):
+        raise ValueError(f"Invalid stud span ({x1}, {y1})-({x2}, {y2})")
+    if layer < 1:
+        raise ValueError(f"layer must be >= 1, got {layer}")
+    nx, ny, plates, is_corner, _ = SHAPES[shape]
+    dx = x2 - x1 + 1
+    dy = y2 - y1 + 1
+    if sorted((dx, dy)) != sorted((nx, ny)):
+        raise ValueError(f"Shape {shape!r} ({nx}x{ny}) does not match stud span ({x1}, {y1})-({x2}, {y2}) ({dx}x{dy})")
+
+    occupied = {(ix, iy) for ix in range(x1, x2 + 1) for iy in range(y1, y2 + 1)}
+    if is_corner:
+        if open_xy is None:
+            raise ValueError("2x2 corner placement requires open_xy=(xo, yo)")
+        corners = {(x1, y1), (x2, y1), (x2, y2), (x1, y2)}
+        if open_xy not in corners:
+            raise ValueError(f"open_xy={open_xy} must be one of the 4 corners {sorted(corners)}")
+        occupied.remove(open_xy)
+        # In corner_brick_body, the missing notch is at (+P/2, +P/2) in brick-local coordinates.
+        # Since board lx decreases with ix and ly decreases with iy:
+        yaw_map = {
+            (x1, y1): 0.0,
+            (x2, y1): 90.0,
+            (x2, y2): 180.0,
+            (x1, y2): -90.0,
+        }
+        slot_yaw_deg = yaw_map[open_xy]
+    else:
+        if open_xy is not None:
+            raise ValueError(f"Non-corner shape {shape!r} must not specify open_xy")
+        slot_yaw_deg = 0.0 if (nx == ny or dx == nx) else 90.0
+
+    if layer == 1 and (occupied & CORNER_CELLS):
+        raise ValueError(f"Layer-1 span ({x1}, {y1})-({x2}, {y2}) overlaps glued yellow corner {sorted(occupied & CORNER_CELLS)}")
+
+    sx0, sy0 = board_stud_xy(x1, y1)
+    sx1, sy1 = board_stud_xy(x2, y2)
+    slot_x = 0.5 * (sx0 + sx1)
+    slot_y = 0.5 * (sy0 + sy1)
+    expected_z = BOARD_H + (layer - 1) * BRICK_H + (plates * PLATE_H) / 2.0
+    return (slot_x, slot_y, expected_z, slot_yaw_deg)
 
 
-def lego_board_body(name: str = "lego_board") -> str:
-    """8x16 green LEGO baseplate with colliding stud domes, visual studs, yellow L-corner, and region box."""
+def lego_board_body(
+    name: str = "lego_board",
+    target_markers: list[tuple[str, float, float, float]] | tuple[tuple[str, float, float, float], ...] = (),
+) -> str:
+    """8x16 green LEGO baseplate with colliding stud domes, yellow L-corner at (0,0)-(1,0)/(0,1), and target slot markers."""
     hx, hy, hz = BOARD_X / 2.0, BOARD_Y / 2.0, BOARD_H / 2.0
     rgba = COLORS["board_green"]
     geoms = [
         f'name="{name}_slab" type="box" size="{_v(hx, hy, hz)}" pos="{_v(0.0, 0.0, hz)}" '
         f'mass="{BOARD_MASS:.4f}" rgba="{rgba}" {BOARD_SOLID}',
     ]
-    # Yellow 2x2 L-corner marker on (+x, -y) corner: (15, 0), (14, 0), (15, 1)
-    corner_cells = {(BOARD_NX - 1, 0), (BOARD_NX - 2, 0), (BOARD_NX - 1, 1)}
     stud_vis_z = BOARD_H + STUD_H / 2.0
-    # Spherical stud collider centred at BOARD_H + 0.00005 -> dome top at BOARD_H + 0.00190
-    stud_col_z = BOARD_H + 0.00005
+    stud_col_z = BOARD_H + 0.00005  # dome top at BOARD_H + 1.90 mm
     for ix in range(BOARD_NX):
         for iy in range(BOARD_NY):
-            if (ix, iy) in corner_cells:
+            if (ix, iy) in CORNER_CELLS:
                 continue
             sx, sy = board_stud_xy(ix, iy)
             geoms.append(
@@ -180,42 +301,54 @@ def lego_board_body(name: str = "lego_board") -> str:
                 f'pos="{_v(sx, sy, stud_col_z)}" mass="0.00001" {COL_STUD}'
             )
 
-    # Yellow/tan 2x2 L-corner plate visual on the (+x, -y) corner (2 legs + 3 studs)
+    # Glued yellow 2x2 L-corner marker on (0, 0), (1, 0), (0, 1) -> (+X_local, +Y_local) corner
     yc = COLORS["yellow_corner"]
-    x0 = -(BOARD_NX - 1) * PITCH / 2.0
-    y0 = -(BOARD_NY - 1) * PITCH / 2.0
     cy_z = BOARD_H + PLATE_H / 2.0
-    leg1_x = x0 + (BOARD_NX - 1.5) * PITCH
-    leg1_y = y0
+    s00x, s00y = board_stud_xy(0, 0)
+    s10x, s10y = board_stud_xy(1, 0)
+    s01x, s01y = board_stud_xy(0, 1)
+    # Leg 1 covers (0, 0) and (1, 0)
+    leg1_sz = (PITCH - CLEARANCE / 2, PITCH / 2 - CLEARANCE / 2, PLATE_H / 2)
+    leg1_pos = (0.5 * (s00x + s10x), s00y, cy_z)
     geoms.append(
-        f'type="box" size="{_v(PITCH - CLEARANCE / 2, PITCH / 2 - CLEARANCE / 2, PLATE_H / 2)}" '
-        f'pos="{_v(leg1_x, leg1_y, cy_z)}" rgba="{yc}" {VIS}'
+        f'name="{name}_yellow_leg1" type="box" size="{_v(*leg1_sz)}" pos="{_v(*leg1_pos)}" '
+        f'mass="0.0004" rgba="{yc}" {BOARD_SOLID}'
     )
-    leg2_x = x0 + (BOARD_NX - 1) * PITCH
-    leg2_y = y0 + PITCH
+    # Leg 2 covers (0, 1)
+    leg2_sz = (PITCH / 2 - CLEARANCE / 2, PITCH / 2 - CLEARANCE / 2, PLATE_H / 2)
+    leg2_pos = (s01x, s01y, cy_z)
     geoms.append(
-        f'type="box" size="{_v(PITCH / 2 - CLEARANCE / 2, PITCH / 2 - CLEARANCE / 2, PLATE_H / 2)}" '
-        f'pos="{_v(leg2_x, leg2_y, cy_z)}" rgba="{yc}" {VIS}'
+        f'name="{name}_yellow_leg2" type="box" size="{_v(*leg2_sz)}" pos="{_v(*leg2_pos)}" '
+        f'mass="0.0002" rgba="{yc}" {BOARD_SOLID}'
     )
-    for ix, iy in sorted(corner_cells):
+    for ix, iy in sorted(CORNER_CELLS):
         sx, sy = board_stud_xy(ix, iy)
         geoms.append(
             f'type="cylinder" size="{_v(STUD_R, STUD_H / 2.0)}" '
             f'pos="{_v(sx, sy, BOARD_H + PLATE_H + STUD_H / 2.0)}" rgba="{yc}" {VIS}'
         )
+        geoms.append(
+            f'name="{name}_stud_{ix}_{iy}" type="sphere" size="{STUD_COL_R:.5f}" '
+            f'pos="{_v(sx, sy, BOARD_H + PLATE_H + 0.00005)}" mass="0.00001" {COL_STUD}'
+        )
 
-    # Group-5 scorer region box spanning the board surface
+    # Group-5 board-wide region + per-piece exact target slot boxes for StepReward
     rx = hx - BOARD_REGION_INSET
     ry = hy - BOARD_REGION_INSET
     rz = BOARD_REGION_H / 2.0
     geoms.append(
         f'name="{name}_region" type="box" size="{_v(rx, ry, rz)}" pos="{_v(0.0, 0.0, BOARD_H + rz)}" {REGION}'
     )
+    for marker_name, mx, my, mz in target_markers:
+        geoms.append(
+            f'name="{marker_name}" type="box" size="{_v(TARGET_SLOT_XY_TOL, TARGET_SLOT_XY_TOL, TARGET_SLOT_Z_TOL)}" '
+            f'pos="{_v(mx, my, mz)}" {REGION}'
+        )
     return _body(name, geoms)
 
 
 def brick_body(name: str, nx: int, ny: int, color: str, plates: int = 3, tile: bool = False) -> str:
-    """Rectangular LEGO brick (hollow underside with walls + centre tubes) or flat plate/tile."""
+    """Rectangular LEGO brick (hollow underside with walls + clutch tubes/pins + colliding top studs) or flat plate/tile."""
     lx = nx * PITCH - CLEARANCE
     ly = ny * PITCH - CLEARANCE
     h = plates * PLATE_H
@@ -223,19 +356,16 @@ def brick_body(name: str, nx: int, ny: int, color: str, plates: int = 3, tile: b
     rgba = COLORS[color]
 
     if plates == 1:
-        # Thin flat plates/tiles (distractors): clean solid box
         geoms = [
             f'name="{name}_col" type="box" size="{_v(lx / 2, ly / 2, h / 2)}" mass="{mass:.5f}" {COL_ROOF}',
             f'type="box" size="{_v(lx / 2, ly / 2, h / 2)}" rgba="{rgba}" {VIS}',
         ]
     else:
-        # Hollow LEGO brick: top roof + 4 perimeter walls + underside centre tubes
         cav_h = h - ROOF_H
         roof_z = h / 2.0 - ROOF_H / 2.0
         wall_z = -h / 2.0 + cav_h / 2.0
         hx, hy = lx / 2.0, ly / 2.0
         wt = WALL_T
-        # Distribute mass across roof and walls
         m_roof = mass * 0.40
         m_wall = mass * 0.15
         walls = [
@@ -257,10 +387,10 @@ def brick_body(name: str, nx: int, ny: int, color: str, plates: int = 3, tile: b
             geoms.append(
                 f'type="box" size="{_v(*sz)}" pos="{_v(*pos)}" rgba="{rgba}" {VIS}'
             )
-        # Underside centre tubes between 2x2 stud quads (real LEGO clutch tubes)
+        tube_h = cav_h - 0.0002
+        tube_z = -h / 2.0 + 0.0002 + tube_h / 2.0
         if nx >= 2 and ny >= 2:
-            tube_h = cav_h - 0.0002
-            tube_z = -h / 2.0 + 0.0002 + tube_h / 2.0
+            # Underside centre clutch tubes between 2x2 stud quads
             tx0 = -(nx - 2) * PITCH / 2.0
             ty0 = -(ny - 2) * PITCH / 2.0
             for ix in range(nx - 1):
@@ -268,24 +398,42 @@ def brick_body(name: str, nx: int, ny: int, color: str, plates: int = 3, tile: b
                     tx, ty = tx0 + ix * PITCH, ty0 + iy * PITCH
                     geoms.append(
                         f'name="{name}_tube_{ix}_{iy}" type="cylinder" size="{_v(TUBE_R, tube_h / 2)}" '
-                        f'pos="{_v(tx, ty, tube_z)}" mass="0.0001" {COL_HOLLOW}'
+                        f'pos="{_v(tx, ty, tube_z)}" mass="0.00005" {COL_HOLLOW}'
                     )
                     geoms.append(
                         f'type="cylinder" size="{_v(TUBE_VIS_R, tube_h / 2)}" '
                         f'pos="{_v(tx, ty, tube_z)}" rgba="{rgba}" {VIS}'
                     )
+        elif nx >= 2 and ny == 1:
+            # Underside 1xN centre clutch pins between adjacent studs
+            tx0 = -(nx - 2) * PITCH / 2.0
+            for ix in range(nx - 1):
+                tx = tx0 + ix * PITCH
+                geoms.append(
+                    f'name="{name}_pin_{ix}" type="cylinder" size="{_v(PIN_R, tube_h / 2)}" '
+                    f'pos="{_v(tx, 0.0, tube_z)}" mass="0.00003" {COL_HOLLOW}'
+                )
+                geoms.append(
+                    f'type="cylinder" size="{_v(PIN_VIS_R, tube_h / 2)}" '
+                    f'pos="{_v(tx, 0.0, tube_z)}" rgba="{rgba}" {VIS}'
+                )
 
     if not tile:
-        stud_z = h / 2.0 + STUD_H / 2.0
-        for sx, sy in _stud_centers(nx, ny):
+        stud_vis_z = h / 2.0 + STUD_H / 2.0
+        stud_col_z = h / 2.0 + 0.00005
+        for idx, (sx, sy) in enumerate(_stud_centers(nx, ny)):
             geoms.append(
-                f'type="cylinder" size="{_v(STUD_R, STUD_H / 2.0)}" pos="{_v(sx, sy, stud_z)}" rgba="{rgba}" {VIS}'
+                f'type="cylinder" size="{_v(STUD_R, STUD_H / 2.0)}" pos="{_v(sx, sy, stud_vis_z)}" rgba="{rgba}" {VIS}'
+            )
+            geoms.append(
+                f'name="{name}_stud_{idx}" type="sphere" size="{STUD_COL_R:.5f}" '
+                f'pos="{_v(sx, sy, stud_col_z)}" mass="0.00001" {COL_STUD}'
             )
     return _body(name, geoms)
 
 
 def corner_brick_body(name: str, color: str, plates: int = 3) -> str:
-    """2x2 L-shaped 3-stud hollow LEGO corner brick (hollow walls around the L so it inserts onto 3 studs)."""
+    """2x2 L-shaped 3-stud hollow LEGO corner brick (hollow walls around the L + colliding top studs)."""
     h = plates * PLATE_H
     cav_h = h - ROOF_H
     roof_z = h / 2.0 - ROOF_H / 2.0
@@ -293,11 +441,9 @@ def corner_brick_body(name: str, color: str, plates: int = 3) -> str:
     mass = _brick_mass(3, plates)
     rgba = COLORS[color]
     wt = WALL_T
-    # 2x2 grid centred at (0, 0); cells occupied: (-0.5,-0.5), (+0.5,-0.5), (-0.5,+0.5)
-    # Outer bounds: x in [-P+c/2, +P-c/2], y in [-P+c/2, +P-c/2], notch at x>0, y>0
+    # 2x2 grid centred at (0, 0); occupied cells: (-0.5,-0.5), (+0.5,-0.5), (-0.5,+0.5); open notch at (+0.5, +0.5)
     p = PITCH
     c = CLEARANCE / 2.0
-    # Roof = 2 boxes forming L
     la_hx, la_hy = p - c, (p - CLEARANCE) / 2.0
     la_pos = (0.0, -p / 2.0, roof_z)
     lb_hx, lb_hy = (p - CLEARANCE) / 2.0, p / 2.0
@@ -308,7 +454,6 @@ def corner_brick_body(name: str, color: str, plates: int = 3) -> str:
         f'type="box" size="{_v(la_hx, la_hy, ROOF_H / 2)}" pos="{_v(*la_pos)}" rgba="{rgba}" {VIS}',
         f'type="box" size="{_v(lb_hx, lb_hy, ROOF_H / 2)}" pos="{_v(*lb_pos)}" rgba="{rgba}" {VIS}',
     ]
-    # 6 perimeter walls around the L-footprint (leaving all 3 stud pockets open!)
     walls = [
         ("south", (p - c, wt / 2, cav_h / 2), (0.0, -p + c + wt / 2, wall_z)),
         ("west",  (wt / 2, p - c, cav_h / 2), (-p + c + wt / 2, 0.0, wall_z)),
@@ -322,19 +467,29 @@ def corner_brick_body(name: str, color: str, plates: int = 3) -> str:
         geoms.append(f'name="{name}_wall_{tag}" type="box" size="{_v(*sz)}" pos="{_v(*pos)}" mass="{mw:.5f}" {COL_HOLLOW}')
         geoms.append(f'type="box" size="{_v(*sz)}" pos="{_v(*pos)}" rgba="{rgba}" {VIS}')
 
-    stud_z = h / 2.0 + STUD_H / 2.0
-    for sx, sy in ((-p / 2.0, -p / 2.0), (p / 2.0, -p / 2.0), (-p / 2.0, p / 2.0)):
+    stud_vis_z = h / 2.0 + STUD_H / 2.0
+    stud_col_z = h / 2.0 + 0.00005
+    for idx, (sx, sy) in enumerate(((-p / 2.0, -p / 2.0), (p / 2.0, -p / 2.0), (-p / 2.0, p / 2.0))):
         geoms.append(
-            f'type="cylinder" size="{_v(STUD_R, STUD_H / 2.0)}" pos="{_v(sx, sy, stud_z)}" rgba="{rgba}" {VIS}'
+            f'type="cylinder" size="{_v(STUD_R, STUD_H / 2.0)}" pos="{_v(sx, sy, stud_vis_z)}" rgba="{rgba}" {VIS}'
+        )
+        geoms.append(
+            f'name="{name}_stud_{idx}" type="sphere" size="{STUD_COL_R:.5f}" '
+            f'pos="{_v(sx, sy, stud_col_z)}" mass="0.00001" {COL_STUD}'
         )
     return _body(name, geoms)
 
 
-def body_xml(name: str) -> str:
+def body_xml(
+    name: str,
+    target_markers: list[tuple[str, float, float, float]] | tuple[tuple[str, float, float, float], ...] = (),
+) -> str:
     """Generate MJCF XML for any LEGO board or piece body name."""
     if name == "lego_board":
-        return lego_board_body(name)
-    _, color, shape = parse_piece_name(name)
+        return lego_board_body(name, target_markers=target_markers)
+    parsed = parse_piece_name(name)
+    assert parsed is not None
+    _, color, shape = parsed
     nx, ny, plates, is_corner, is_tile = SHAPES[shape]
     if is_corner:
         return corner_brick_body(name, color, plates=plates)

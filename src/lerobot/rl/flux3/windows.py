@@ -156,3 +156,14 @@ def speed_levels(root, frames: int) -> np.ndarray:
     for row in pd.read_parquet(Path(root) / "meta/speed_level.parquet").itertuples():
         levels[row.from_index : row.to_index] = SPEED_LEVELS.index(row.level)
     return levels
+
+
+def quality_high(root, frames: int) -> np.ndarray:
+    """[frames] bool from meta/quality_high.parquet (next 1 s is high quality, annotation_rubric.md section 5)."""
+    flags = np.zeros(frames, dtype=bool)
+    path = Path(root) / "meta/quality_high.parquet"
+    if not path.exists():
+        return flags
+    for row in pd.read_parquet(path).itertuples():
+        flags[row.from_index : row.to_index] = True
+    return flags

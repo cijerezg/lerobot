@@ -62,6 +62,7 @@ class RebotArm102Leader(Teleoperator):
         self.bus: FashionStarServo | None = None
         self.motor_names = list(config.joint_ids.keys())
         self._last_raw_positions: dict[str, float] = {}
+        self._last_action: dict[str, float] | None = None
         self._action_is_fresh = True
 
     @property
@@ -226,6 +227,7 @@ class RebotArm102Leader(Teleoperator):
             positions = self._hd_controller.read_positions()
             self._action_is_fresh = self._hd_controller.last_read_fresh
             action_dict = {f"{name}.pos": value for name, value in positions.items()}
+            self._last_action = dict(action_dict)
             dt_ms = (time.perf_counter() - start) * 1e3
             logger.debug(f"{self} read action: {dt_ms:.1f}ms")
             return action_dict
@@ -255,9 +257,15 @@ class RebotArm102Leader(Teleoperator):
                 )
             action_dict[f"{motor_name}.pos"] = max(float(range_min), min(float(range_max), position))
 
+        self._last_action = dict(action_dict)
         dt_ms = (time.perf_counter() - start) * 1e3
         logger.debug(f"{self} read action: {dt_ms:.1f}ms")
         return action_dict
+
+    @property
+    def last_action(self) -> dict[str, float] | None:
+        """Most recent joint positions read by get_action without querying UART again."""
+        return dict(self._last_action) if self._last_action is not None else None
 
     @property
     def action_is_fresh(self) -> bool:

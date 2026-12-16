@@ -268,9 +268,14 @@ class RebotArm102HDController:
                     f"no fresh leader monitor sample (age {age:.3f}s); missing {', '.join(missing)}"
                 )
             if self._monitor_misses == 1:
-                logger.warning(
+                logger.debug(
                     "Leader monitor deadline %.0f ms: missing %s; keeping last complete sample (age %.3fs)",
                     self.config.monitor_read_timeout_s * 1000, ", ".join(missing), age,
+                )
+            elif self._monitor_misses == 2:
+                logger.warning(
+                    "Leader monitor deadline %.0f ms (%d consecutive misses): missing %s; keeping last complete sample (age %.3fs)",
+                    self.config.monitor_read_timeout_s * 1000, self._monitor_misses, ", ".join(missing), age,
                 )
             # Do not evaluate health against cached measurements. Preserve existing
             # error timers until a fresh sample either clears or confirms them.

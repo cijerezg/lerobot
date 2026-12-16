@@ -492,3 +492,25 @@ def test_monitor_io_failure_faults_instead_of_reusing_cache():
 def test_stale_age_must_cover_the_transaction_budget():
     with pytest.raises(ValueError, match="monitor_stale_timeout_s must be at least"):
         _controller(monitor_read_timeout_s=0.020, monitor_stale_timeout_s=0.010)
+
+
+def test_single_monitor_miss_does_not_warn_until_two_consecutive_misses(caplog) -> None:
+    controller, ctrl, _ = _controller()
+    controller.read_positions()
+
+    caplog.set_level("WARNING")
+    ctrl.servos[6].angle_monitor = None
+    controller.read_positions()  # 1st isolated miss -> silent at WARNING
+    assert not [r for r in caplog.records if "Leader monitor deadline" in r.getMessage()]
+
+    ctrl.servos[6].angle_monitor = 0.0
+    controller.read_positions()  # recovered -> resets counter
+
+    ctrl.servos[6].angle_monitor = None
+    controller.read_positions()  # 1st miss again -> still silent
+    assert not [r for r in caplog.records if "Leader monitor deadline" in r.getMessage()]
+
+    controller.read_positions()  # 2nd consecutive miss -> emits WARNING once
+    warnings = [r.getMessage() for r in caplog.records if "Leader monitor deadline" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "2 consecutive misses" in warnings[0]

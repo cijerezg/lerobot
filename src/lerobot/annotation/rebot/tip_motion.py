@@ -40,7 +40,9 @@ def tip(root, episode):
 
 def smoothness(speed):
     """Spectral arc length of a speed profile: 0 Hz to the last frequency (at most 10 Hz) holding 5% of the peak."""
-    n = 2 ** (int(np.ceil(np.log2(len(speed)))) + 4)
+    if len(speed) == 0 or float(np.max(speed)) == 0.0:
+        return 0.0
+    n = 2 ** (int(np.ceil(np.log2(max(len(speed), 2)))) + 4)
     freq = np.arange(n) * FPS / n
     spectrum = np.abs(np.fft.fft(speed, n))
     spectrum = spectrum / spectrum.max()

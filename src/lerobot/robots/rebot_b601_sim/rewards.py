@@ -67,11 +67,11 @@ REAL_FPS = 30
 
 
 def place_of(body: str) -> str | None:
-    """The marker box an object body belongs in (``nut_holder`` for a nut), None for any other body."""
+    """The marker box an object body belongs in (``nut_holder`` for a nut, ``<body_name>_target`` for LEGO targets), None otherwise."""
     if body.startswith("plug_box") or body.startswith(("dice_cup", "screwdriver_case", "nut_holder", "lego_board", "lego_dist_")):
         return None
-    if body.startswith("lego_white_"):
-        return "lego_board_region"
+    if body.startswith("lego_"):
+        return f"{body}_target"
     if body.startswith("plug_"):
         return f"plug_box_region_{body.split('_')[1]}"
     return next(
@@ -343,7 +343,8 @@ class StepReward:
             depth = float(m.geom_pos[peg][2] + m.geom_size[peg][1] + m.geom_size[peg][0] - rel[2])
             upright = abs(float(d.xmat[self.objects[name]].reshape(3, 3)[:, 2] @ d.xmat[holder].reshape(3, 3)[:, 2]))
             return off, off < NUT_NEAR_M, off < NUT_BORE_R_M and depth > ON_PEG_DEPTH_M and upright > UPRIGHT_COS
-        g = m.geom(place).id
+        gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, place)
+        g = m.geom("lego_board_region").id if (gid < 0 and place.endswith("_target")) else gid
         local = d.geom_xmat[g].reshape(3, 3).T @ (p - d.geom_xpos[g])
         out = np.maximum(0.0, np.abs(local) - m.geom_size[g])
         return float(np.linalg.norm(out[:2])), not out[:2].any(), not out.any()

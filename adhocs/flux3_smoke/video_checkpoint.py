@@ -147,6 +147,8 @@ def main() -> None:
     gt_chunks = windows.windows(raw_actions, table, range(0, horizon))
     measured_chunks = windows.windows(all_states[:, : config.action_dim], table, range(1, horizon + 1))
     speeds = windows.speed_levels(args.data, len(table))
+    has_quality = (args.data / "meta/quality_high.parquet").exists()
+    qualities = windows.quality_high(args.data, len(table)) if has_quality else None
     subtask_file = args.data / "meta/subtask_windows.json"
     steps = (
         [
@@ -214,7 +216,21 @@ def main() -> None:
             subtask = args.subtask or next(
                 (w["subtask"] for w in steps if w["from_index"] <= index < w["to_index"]), ""
             )
-            caption = render_caption(item["task"], subtask, args.mistake, args.speed or SPEED_LEVELS[speeds[index]])
+            inc_qual = bool(getattr(config, "caption_include_quality", False))
+            inc_spd = bool(getattr(config, "caption_include_speed", True))
+            qual_val = (
+                (bool(qualities[index]) if qualities is not None else True)
+                if inc_qual
+                else None
+            )
+            caption = render_caption(
+                item["task"],
+                subtask,
+                args.mistake,
+                args.speed or SPEED_LEVELS[speeds[index]],
+                quality_high=qual_val,
+                include_speed=inc_spd,
+            )
             views = {key: F_vision.resize(item[key], list(config.image_storage_size)) for key in cameras}
             batch = {key: views[key][None, : config.n_image_obs_steps] for key in cameras}
             batch[OBS_STATE] = torch.as_tensor(states[index])[None]

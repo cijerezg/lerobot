@@ -1,0 +1,131 @@
+{
+ "layout": "lego_2x2_tower_turned_p1",
+ "tier": "lego_turned",
+ "task": "build on the green board",
+ "eval_subtasks": [
+  "approach white 2x2 west of the green board",
+  "grasp white 2x2 west of the green board",
+  "move white 2x2 to (6, 3)-(7, 4)",
+  "release white 2x2",
+  "push in white 2x2",
+  "approach white 2x2 east of the green board",
+  "grasp white 2x2 east of the green board",
+  "move white 2x2 to (6, 3)-(7, 4) on top of white 2x2",
+  "release white 2x2",
+  "push in white 2x2",
+  "return home"
+ ],
+ "note": "two duplicate white 2x2 bricks (west then east of green board) stacked at (6, 3)-(7, 4); arm starts turned (lego_2x2_tower_p1)",
+ "generator": "scripts/sim_builders/lego/build_lego_starts.py",
+ "objects": {
+  "lego_board": {
+   "xy": [
+    0.37,
+    0.0
+   ],
+   "yaw_deg": 0
+  },
+  "lego_white_2x2": {
+   "xy": [
+    0.38,
+    -0.12
+   ],
+   "yaw_deg": 20
+  },
+  "lego_white_2x2_2": {
+   "xy": [
+    0.38,
+    0.12
+   ],
+   "yaw_deg": -15
+  }
+ },
+ "placements": [
+  {
+   "body": "lego_white_2x2",
+   "piece": "white 2x2",
+   "span": [
+    6,
+    3,
+    7,
+    4
+   ],
+   "open_xy": null,
+   "layer": 1,
+   "on_top_of": null,
+   "location": "west of the green board",
+   "grasp_side": null
+  },
+  {
+   "body": "lego_white_2x2_2",
+   "piece": "white 2x2",
+   "span": [
+    6,
+    3,
+    7,
+    4
+   ],
+   "open_xy": null,
+   "layer": 2,
+   "on_top_of": "white 2x2",
+   "location": "east of the green board",
+   "grasp_side": null
+  }
+ ],
+ "start": {
+  "level": "turned",
+  "base": "lego_2x2_tower_p1",
+  "start_deg": [
+   -8.04,
+   -109.29,
+   -78.16,
+   47.31,
+   6.6,
+   37.06,
+   -94.0
+  ],
+  "object": "lego_white_2x2",
+  "distance": "close",
+  "side": "left",
+  "start_vel": [
+   -4.08,
+   -3.73,
+   -0.38,
+   -2.43,
+   1.72,
+   0.0,
+   0.0
+  ],
+  "tip_speed_mm_s": 39,
+  "tip_to_object_mm": 53,
+  "tip_left_of_object_mm": 45,
+  "tip_height_mm": 32,
+  "finger_tilt_deg": 10,
+  "arm_contact_mm": null,
+  "observed_state_error_deg": 0.32,
+  "observed_vel": [
+   -4.0,
+   -3.7,
+   -0.4,
+   -2.2,
+   1.5,
+   -0.0,
+   0.0
+  ],
+  "max_body_moved_mm": 0.53,
+  "first_subtask": "approach white 2x2 west of the green board",
+  "reward_at_start": 0.0,
+  "near_from": {
+   "recorded_state": [
+    -12.600000381469727,
+    -106.9000015258789,
+    -79.19999694824219,
+    47.70000076293945,
+    8.899999618530273,
+    -7.900000095367432,
+    -62.5
+   ],
+   "recorded_tip_to_object_xy_mm": 6.2
+  }
+ }
+}

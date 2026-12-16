@@ -64,6 +64,7 @@ class ActionQueue:
         self.last_index = 0
         self.cfg = cfg
         self.anchor_state = None  # Anchor state (s_0) for the current chunk
+        self.handover_ref_state: Tensor | None = None  # Robot state corresponding to queue[last_index] during intervention
 
     def get(self) -> Tensor | None:
         """Get the next action from the queue.
@@ -86,6 +87,77 @@ class ActionQueue:
             self.queue = None
             self.original_queue = None
             self.last_index = 0
+            self.handover_ref_state = None
+
+    def set_handover_ref_state(self, state: Tensor | None) -> None:
+        """Record the robot state at which policy execution paused for intervention."""
+        with self.lock:
+            self.handover_ref_state = state.clone() if state is not None else None
+
+    def handover_blend(
+        self,
+        from_action: Tensor,
+        current_state: Tensor | None = None,
+        blend_steps: int = 9,
+        *,
+        abs_dims: tuple[int, ...] = (),
+        clamp_fn=None,
+    ) -> bool:
+        """Re-anchor remaining queued actions to ``current_state`` and cosine-blend from ``from_action``.
+
+        Returns False when the queue is empty so the caller can defer blending until the
+        in-flight chunk lands.
+        """
+        with self.lock:
+            if self.queue is None or self.last_index >= len(self.queue):
+                return False
+
+            rem = self.queue[self.last_index :].clone()
+            orig_rem = (
+                self.original_queue[self.last_index :].clone()
+                if self.original_queue is not None
+                else None
+            )
+            self.last_index = 0
+            d = rem.shape[-1]
+
+            if current_state is not None and self.handover_ref_state is not None:
+                abs_set = {idx % d for idx in abs_dims}
+                rel_dims = [j for j in range(d) if j not in abs_set]
+                if rel_dims:
+                    ref = self.handover_ref_state.reshape(-1)
+                    cur = current_state.reshape(-1)
+                    width = min(d, ref.shape[0], cur.shape[0])
+                    rel_valid = [j for j in rel_dims if j < width]
+                    if rel_valid:
+                        delta = (cur[:width] - ref[:width]).to(dtype=rem.dtype, device=rem.device)
+                        rem[:, rel_valid] = rem[:, rel_valid] + delta[None, rel_valid]
+                        if self.anchor_state is not None:
+                            anc = self.anchor_state.clone()
+                            anc_flat = anc.reshape(-1)
+                            anc_valid = [j for j in rel_valid if j < anc_flat.shape[0]]
+                            if anc_valid:
+                                anc_flat[anc_valid] = anc_flat[anc_valid] + delta[anc_valid].to(anc_flat)
+                            self.anchor_state = anc
+
+            self.handover_ref_state = None
+
+            n = min(max(0, int(blend_steps)), rem.shape[0])
+            if n > 0:
+                a0 = from_action.reshape(-1)
+                if a0.shape[0] < d:
+                    a0 = torch.nn.functional.pad(a0, (0, d - a0.shape[0]))
+                a0 = a0[:d].to(dtype=rem.dtype, device=rem.device)
+                t = torch.arange(1, n + 1, dtype=rem.dtype, device=rem.device) / float(n)
+                weights = 0.5 * (1.0 - torch.cos(torch.pi * t))[:, None]
+                rem[:n] = (1.0 - weights) * a0[None, :] + weights * rem[:n]
+
+            if clamp_fn is not None:
+                rem = clamp_fn(rem)
+
+            self.queue = rem
+            self.original_queue = orig_rem
+            return True
 
     def qsize(self) -> int:
         """Get the number of remaining actions in the queue.
@@ -160,6 +232,9 @@ class ActionQueue:
         real_delay: int,
         action_index_before_inference: int | None = None,
         anchor_state: Tensor | None = None,
+        *,
+        handover_ref_state: Tensor | None = None,
+        keep_handover_ref: bool = False,
     ):
         """Merge new actions into the queue.
 
@@ -174,9 +249,18 @@ class ActionQueue:
             action_index_before_inference: Index before inference started, for validation.
             anchor_state: State used as s_0 for this chunk (RTC only). Stored on the
                 queue so callers can read it back later via ``self.anchor_state``.
+            handover_ref_state: Reference robot state for a warm chunk inferred during
+                intervention (replaces any prior handover reference).
+            keep_handover_ref: Preserve the existing ``handover_ref_state`` when an
+                in-flight pre-intervention chunk lands right after intervention begins.
         """
         with self.lock:
             delay = self._check_and_resolve_delays(real_delay, action_index_before_inference)
+
+            if handover_ref_state is not None:
+                self.handover_ref_state = handover_ref_state.clone()
+            elif not keep_handover_ref:
+                self.handover_ref_state = None
 
             if self.cfg.enabled:
                 self._replace_actions_queue(original_actions, processed_actions, delay, anchor_state)

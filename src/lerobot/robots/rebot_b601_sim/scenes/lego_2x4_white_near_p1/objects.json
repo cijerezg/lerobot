@@ -1,0 +1,104 @@
+{
+ "layout": "lego_2x4_white_near_p1",
+ "tier": "lego_near",
+ "task": "build on the green board",
+ "eval_subtasks": [
+  "approach white 2x4 along long side",
+  "grasp white 2x4 along long side",
+  "move white 2x4 to (3, 2)-(6, 3)",
+  "release white 2x4",
+  "push in white 2x4",
+  "return home"
+ ],
+ "note": "white 2x4 east of vertical green board -> (3, 2)-(6, 3); arm starts near (lego_2x4_white_p1)",
+ "generator": "scripts/sim_builders/lego/build_lego_starts.py",
+ "objects": {
+  "lego_board": {
+   "xy": [
+    0.37,
+    -0.03
+   ],
+   "yaw_deg": 0
+  },
+  "lego_white_2x4": {
+   "xy": [
+    0.38,
+    0.13
+   ],
+   "yaw_deg": 15
+  }
+ },
+ "placements": [
+  {
+   "body": "lego_white_2x4",
+   "piece": "white 2x4",
+   "span": [
+    3,
+    2,
+    6,
+    3
+   ],
+   "open_xy": null,
+   "layer": 1,
+   "on_top_of": null,
+   "location": null,
+   "grasp_side": "long"
+  }
+ ],
+ "start": {
+  "level": "near",
+  "base": "lego_2x4_white_p1",
+  "start_deg": [
+   20.73,
+   -115.32,
+   -87.74,
+   54.34,
+   4.05,
+   14.0,
+   -94.0
+  ],
+  "object": "lego_white_2x4",
+  "distance": "ontop",
+  "side": "none",
+  "start_vel": [
+   -0.04,
+   -3.62,
+   0.28,
+   -1.86,
+   -0.09,
+   0.0,
+   0.0
+  ],
+  "tip_speed_mm_s": 25,
+  "tip_to_object_mm": 27,
+  "tip_left_of_object_mm": 0,
+  "tip_height_mm": 32,
+  "finger_tilt_deg": 6,
+  "arm_contact_mm": null,
+  "observed_state_error_deg": 0.26,
+  "observed_vel": [
+   -0.0,
+   -3.6,
+   0.3,
+   -1.7,
+   -0.1,
+   0.0,
+   -0.0
+  ],
+  "max_body_moved_mm": 0.53,
+  "first_subtask": "approach white 2x4 along long side",
+  "reward_at_start": 0.0,
+  "near_from": {
+   "recorded_state": [
+    18.700000762939453,
+    -119.69999694824219,
+    -88.0,
+    51.599998474121094,
+    4.800000190734863,
+    14.0,
+    -94.30000305175781
+   ],
+   "recorded_tip_to_object_xy_mm": 17.0
+  }
+ }
+}

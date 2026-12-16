@@ -114,8 +114,20 @@ class Flux3Adapter(ProbablePolicy):
         obs = {key: torch.cat([o[key] for o in observations]) for key in observations[0]}
         obs, extra = split_probe_complementary(obs)
         positions = torch.cat([obs[f"history.{OBS_STATE}"], obs[OBS_STATE][:, None]], dim=1).float()
+        inc_qual = bool(getattr(cfg, "caption_include_quality", False))
+        inc_spd = bool(getattr(cfg, "caption_include_speed", True))
         inputs = {
-            "task": [render_caption(task_str, subtask, False, cfg.eval_speed) for subtask in subtasks],
+            "task": [
+                render_caption(
+                    task_str,
+                    subtask,
+                    False,
+                    cfg.eval_speed,
+                    quality_high=(True if inc_qual else None),
+                    include_speed=inc_spd,
+                )
+                for subtask in subtasks
+            ],
             OBS_STATE: torch.cat([positions, extra[VELOCITY_KEY], extra[MOTOR_TORQUE_KEY]], dim=2),
             COMMAND_HISTORY: extra[COMMAND_HISTORY_KEY],
         }

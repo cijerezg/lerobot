@@ -191,6 +191,8 @@ class _RootWindowCache:
         gt_chunks = self._windows.windows(raw_actions, table, range(0, horizon))
         measured_chunks = self._windows.windows(all_states[:, : cfg.action_dim], table, range(1, horizon + 1))
         speeds = self._windows.speed_levels(root, len(table))
+        has_quality = (root / "meta/quality_high.parquet").exists()
+        qualities = self._windows.quality_high(root, len(table)) if has_quality else None
         subtask_file = root / "meta/subtask_windows.json"
         steps = (
             [
@@ -209,6 +211,7 @@ class _RootWindowCache:
             "gt_chunks": gt_chunks,
             "measured_chunks": measured_chunks,
             "speeds": speeds,
+            "qualities": qualities,
             "steps": steps,
         }
         self._entries[key] = entry
@@ -657,8 +660,23 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
                         for k in range(n_seeds)
                     ]
 
+                    inc_qual = bool(getattr(policy_cfg, "caption_include_quality", False))
+                    inc_spd = bool(getattr(policy_cfg, "caption_include_speed", True))
+                    qual_arr = entry["qualities"]
+                    qual_val = (
+                        (bool(qual_arr[global_idx]) if qual_arr is not None else True)
+                        if inc_qual
+                        else None
+                    )
                     for mistake_flag in mistake_flags:
-                        caption = render_caption(item["task"], subtask, mistake_flag, speed_str)
+                        caption = render_caption(
+                            item["task"],
+                            subtask,
+                            mistake_flag,
+                            speed_str,
+                            quality_high=qual_val,
+                            include_speed=inc_spd,
+                        )
                         batch = dict(base_batch)
                         batch["task"] = [caption]
 

@@ -149,6 +149,54 @@ def _close_robot_hardware(online_env, teleop_device, log_prefix: str) -> None:
         logger.error("[%s] Robot environment close failed:\n%s", log_prefix, traceback.format_exc())
 
 
+_LEADER_CATCHUP_DEG_PER_S = 30.0  # 1.0 raw deg/tick at 30 Hz (ceiling is 8.0 raw deg/tick)
+_LEADER_GRIPPER_STEP_MULTIPLIER = 3.0  # gripper direction scale is 6:1 follower:raw deg
+
+
+def _step_leader_shadow(
+    current: dict[str, float],
+    target: dict[str, float],
+    fps: float,
+    deg_per_s: float = _LEADER_CATCHUP_DEG_PER_S,
+) -> tuple[dict[str, float], bool]:
+    """Advance ``current`` leader feedback pose one control tick toward ``target`` below the step ceiling."""
+    base_step = max(1e-3, deg_per_s / max(float(fps), 1.0))
+    next_pos: dict[str, float] = {}
+    converged = True
+    for key, dst in target.items():
+        dst_val = float(dst)
+        src_val = float(current.get(key, dst_val))
+        limit = base_step * (_LEADER_GRIPPER_STEP_MULTIPLIER if key.endswith("gripper.pos") else 1.0)
+        diff = dst_val - src_val
+        if abs(diff) > limit:
+            next_pos[key] = src_val + math.copysign(limit, diff)
+            converged = False
+        else:
+            next_pos[key] = dst_val
+    return next_pos, converged
+
+
+def _current_leader_pose(teleop_device) -> dict[str, float] | None:
+    """Read the leader's latest known joint pose without an extra UART poll when cached."""
+    if teleop_device is None:
+        return None
+    cached = getattr(teleop_device, "last_action", None)
+    if isinstance(cached, dict) and cached:
+        return {k: float(v) for k, v in cached.items() if k.endswith(".pos")}
+    getter = getattr(teleop_device, "get_action", None)
+    if callable(getter):
+        raw = getter()
+        if isinstance(raw, dict):
+            return {k: float(v) for k, v in raw.items() if k.endswith(".pos")}
+    return None
+
+
+def _is_relative_action_policy(cfg, policy=None) -> bool:
+    p_cfg = getattr(policy, "config", None) or getattr(cfg, "policy", None)
+    encoding = getattr(p_cfg, "action_encoding", None) or getattr(p_cfg, "action_representation", "absolute")
+    return encoding in {"anchor", "delta"}
+
+
 def _ramp_leader(teleop_device, target: dict[str, float], fps: float, deg_per_s: float = 20.0) -> None:
     """Move the actuated leader onto `target` ({joint}.pos -> follower degrees).
 
@@ -167,7 +215,14 @@ def _ramp_leader(teleop_device, target: dict[str, float], fps: float, deg_per_s:
         precise_sleep(1.0 / fps)
 
 
-def _return_to_rest(online_env, teleop_device, fps: float, leader_torqued: bool, on_step=None) -> None:
+def _return_to_rest(
+    online_env,
+    teleop_device,
+    fps: float,
+    leader_torqued: bool,
+    on_step=None,
+    leader_shadow_pos: dict[str, float] | None = None,
+) -> None:
     """Both arms to the follower's park pose; the leader is released there.
 
     `on_step`, when given, gets each ramp target after the leader (the actor records the park with it).
@@ -180,13 +235,21 @@ def _return_to_rest(online_env, teleop_device, fps: float, leader_torqued: bool,
     """
     robot = online_env.robot
     leader_alive = leader_torqued
+    shadow_pos = dict(leader_shadow_pos) if leader_shadow_pos is not None else None
 
     def feed_leader(target: dict[str, float]) -> None:
-        nonlocal leader_alive
+        nonlocal leader_alive, shadow_pos
         if not leader_alive:
             return
         try:
-            teleop_device.send_feedback(target)
+            if shadow_pos is not None:
+                shadow_pos, converged = _step_leader_shadow(shadow_pos, target, fps)
+                send_target = target if converged else shadow_pos
+                if converged:
+                    shadow_pos = None
+            else:
+                send_target = target
+            teleop_device.send_feedback(send_target)
         except TeleopFeedbackError as error:
             leader_alive = False
             logger.error("[RTC_ENV] Leader dropped out of the descent: %s", error)
@@ -269,6 +332,8 @@ class RTCSharedState:
         self.lock = threading.Lock()
         self.latest_obs: dict | None = None
         self.is_intervening = False
+        self.handover_epoch: int = 0
+        self.pending_handover: tuple[torch.Tensor, torch.Tensor | None] | None = None
         self.episode_active = False
         # Operator freeze (console key f): the follower holds its last target, the leader
         # holds with it, the policy idles and nothing is recorded until the next press.
@@ -421,6 +486,8 @@ class RTCSharedState:
     def update_observation(self, obs: dict, is_intervening: bool) -> None:
         with self.lock:
             self.latest_obs = dict(obs)
+            if self.is_intervening != is_intervening:
+                self.handover_epoch += 1
             self.is_intervening = is_intervening
 
     def get_latest_observation(self) -> dict | None:
@@ -437,7 +504,30 @@ class RTCSharedState:
 
     def set_intervention(self, status: bool) -> None:
         with self.lock:
+            if self.is_intervening != status:
+                self.handover_epoch += 1
             self.is_intervening = status
+
+    def intervention_snapshot(self) -> tuple[bool, int]:
+        with self.lock:
+            return self.is_intervening, self.handover_epoch
+
+    def set_pending_handover(self, from_action: torch.Tensor, current_state: torch.Tensor | None) -> None:
+        with self.lock:
+            self.pending_handover = (
+                from_action.detach().cpu().clone(),
+                current_state.detach().cpu().clone() if current_state is not None else None,
+            )
+
+    def clear_pending_handover(self) -> None:
+        with self.lock:
+            self.pending_handover = None
+
+    def consume_pending_handover(self) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        with self.lock:
+            item = self.pending_handover
+            self.pending_handover = None
+            return item
 
     def set_episode_active(self, status: bool) -> None:
         with self.lock:
@@ -856,6 +946,7 @@ def rtc_inference_worker(
         subtask_interval = float(getattr(cfg.policy, "subtask_regeneration_interval", 1.0))
         last_subtask_time: float | None = None
         last_inferred_subtask: str | None = None
+        last_guided_epoch: int = -1
         # Metadata steering at inference = prompt the best behavior (π0.7: quality 5,
         # no mistakes, speed 5 = the fast bucket of speed_annotate.py's fixed edges).
         # Precision/contact follow the operator's step and are merged in per cycle.
@@ -877,11 +968,14 @@ def rtc_inference_worker(
                     policy.reset()
                 last_subtask_time = None
                 last_inferred_subtask = None
+                last_guided_epoch = -1
                 continue
 
-            if shared_state.is_intervening or shared_state.frozen:
+            if shared_state.frozen:
                 time.sleep(0.01)
                 continue
+
+            intervening_at_start, epoch_at_start = shared_state.intervention_snapshot()
 
             rtc_cfg = policy.config.rtc_config
             execution_horizon = rtc_cfg.execution_horizon
@@ -904,8 +998,9 @@ def rtc_inference_worker(
                 and last_inferred_subtask is not None
                 and shared_state.subtask_snapshot()[0] != last_inferred_subtask
             )
+            needs_post_handover_replan = (not intervening_at_start) and (last_guided_epoch != epoch_at_start)
             safe_idle = action_queue.qsize() - (execution_horizon + safety_delay)
-            if subtask_changed:
+            if subtask_changed or intervening_at_start or needs_post_handover_replan:
                 idle_steps = 0
             elif replan_steps is not None:
                 target_launch_idx = max(0, replan_steps - model_delay)
@@ -996,6 +1091,11 @@ def rtc_inference_worker(
                 t_preproc_end = time.perf_counter()
 
                 action_index_before, prev_actions, proc_left_over, queue_anchor = action_queue.snapshot()
+                if intervening_at_start:
+                    # While the operator drives the arm, do not lock new chunks to an unexecuted
+                    # policy trajectory; sample fresh from the live human observation instead.
+                    prev_actions = None
+                    proc_left_over = None
                 prev_actions, anchor_now = _resolve_prev_actions_and_anchor(
                     prev_actions=prev_actions,
                     action_queue=action_queue,
@@ -1128,6 +1228,18 @@ def rtc_inference_worker(
             if shared_state.policy_reset_requested:
                 continue
 
+            intervening_now, epoch_now = shared_state.intervention_snapshot()
+            if intervening_at_start and not intervening_now and epoch_now != epoch_at_start:
+                # Operator released while this unguided chunk was mid-flight. If the warm queue
+                # already has enough blended runway for one guided replan cycle, drop this
+                # unguided chunk and immediately launch an RTC-guided chunk onto the active blend.
+                if action_queue.qsize() > new_delay + execution_horizon:
+                    logger.debug(
+                        "[RTC_INFERENCE] Dropping unguided mid-handover chunk (qsize=%d); replanning with RTC guidance.",
+                        action_queue.qsize(),
+                    )
+                    continue
+
             with torch.no_grad():
                 exclude_dims = tuple(getattr(policy.config, "delta_absolute_dims", ()))
                 smoothed_actions = apply_butterworth_filter(raw_robot_actions, exclude_dims=exclude_dims)
@@ -1144,13 +1256,44 @@ def rtc_inference_worker(
                             )[hist_len:]
                 processed_actions = bound_policy_actions(smoothed_actions, latest_obs, policy)
 
+            handover_ref = None
+            keep_handover_ref = False
+            if intervening_now:
+                if intervening_at_start and _is_relative_action_policy(cfg, policy):
+                    from lerobot.utils.constants import OBS_STATE
+
+                    ref_src = anchor_now if anchor_now is not None else latest_obs.get(OBS_STATE)
+                    handover_ref = ref_src.detach().cpu() if ref_src is not None else None
+                elif not intervening_at_start:
+                    keep_handover_ref = True
+
             action_queue.merge(
                 original_actions=original_actions.detach().cpu(),
                 processed_actions=processed_actions.detach().cpu(),
                 real_delay=effective_delay,
                 action_index_before_inference=action_index_before,
                 anchor_state=anchor_now.detach().cpu() if anchor_now is not None else None,
+                handover_ref_state=handover_ref,
+                keep_handover_ref=keep_handover_ref,
             )
+
+            if not intervening_now:
+                pending = shared_state.consume_pending_handover()
+                if pending is not None:
+                    from_act, rel_state = pending
+                    blend_s = float(getattr(cfg, "inference_handover_blend_s", 0.30))
+                    blend_steps = 0 if blend_s <= 0 else max(1, round(blend_s * cfg.env.fps))
+                    action_queue.handover_blend(
+                        from_act,
+                        current_state=rel_state,
+                        blend_steps=blend_steps,
+                        abs_dims=exclude_dims,
+                        clamp_fn=lambda ch: bound_policy_actions(ch.to(processed_actions.device), latest_obs, policy)
+                        .detach()
+                        .cpu(),
+                    )
+                if not intervening_at_start and epoch_now == epoch_at_start:
+                    last_guided_epoch = epoch_now
 
             if post_inference_hook is not None:
                 # Must never kill the action loop — the hook self-throttles and
@@ -1200,6 +1343,9 @@ def rtc_env_worker(
 
         was_intervening = False
         was_frozen = False
+        leader_shadow_target: dict[str, float] | None = None
+        _blend_s = float(getattr(cfg, "inference_handover_blend_s", 0.30))
+        handover_blend_steps = 0 if _blend_s <= 0 else max(1, round(_blend_s * cfg.env.fps))
         sum_reward_episode = 0.0
         episode_intervention_steps = 0
         episode_total_steps = 0
@@ -1284,6 +1430,8 @@ def rtc_env_worker(
                     shared_state.request_parameter_update()
                 was_intervening = False
                 was_frozen = False
+                leader_shadow_target = None
+                shared_state.clear_pending_handover()
                 shared_state.frozen = False
                 last_action = None
                 episode_log_buffer = []
@@ -1326,23 +1474,15 @@ def rtc_env_worker(
                     online_env.robot.skip_render = shared_state.sim_grant > 0
             start_time = time.perf_counter()
 
-            if was_intervening != shared_state.is_intervening:
-                logger.info("[RTC_ENV] Teleop state changed (intervening=%s), resetting policy/queue", shared_state.is_intervening)
-                shared_state.request_reset()
-                action_queue.clear()
-                if was_intervening and teleop_feedback_supported:
-                    _ramp_leader(teleop_device, online_env.get_raw_joint_positions(), cfg.env.fps)
-                if was_intervening and not shared_state.frozen:  # frozen: the policy idles, no chunk is coming
-                    _wait_for_first_chunk(action_queue, shared_state, cfg.env.fps)
-            was_intervening = shared_state.is_intervening
-
             # Freeze (console key f): hold the last executed target; the per-tick leader
-            # feedback below keeps the leader on its (stationary) pose. Unfreeze is the
-            # intervention-release dance: the queue holds pre-freeze chunks and the scene
-            # may have changed, so reset the policy and wait for a chunk on a fresh observation.
+            # feedback below keeps the leader on its (stationary) pose. Unfreeze resets
+            # the policy and waits for a fresh chunk because frozen pauses inference and
+            # the scene may have been rearranged by hand.
             frozen = shared_state.frozen and not was_intervening
             if was_frozen and not frozen:
                 logger.info("[RTC_ENV] Unfrozen, resetting policy/queue")
+                shared_state.clear_pending_handover()
+                leader_shadow_target = None
                 shared_state.request_reset()
                 action_queue.clear()
                 _wait_for_first_chunk(action_queue, shared_state, cfg.env.fps)
@@ -1352,7 +1492,7 @@ def rtc_env_worker(
 
             _t_action_start = time.perf_counter()
             if was_intervening:
-                action = _raw_joint_action(online_env, action_dim, "cpu")
+                action = last_action if last_action is not None else _raw_joint_action(online_env, action_dim, "cpu")
             elif frozen:
                 action = last_action if last_action is not None else _raw_joint_action(online_env, action_dim, "cpu")
             else:
@@ -1423,7 +1563,6 @@ def rtc_env_worker(
 
             intervention_info = new_transition[TransitionKey.INFO]
             is_intervening = intervention_info.get(TeleopEvents.IS_INTERVENTION, False)
-            shared_state.set_intervention(is_intervening)
 
             info_success = intervention_info.get(TeleopEvents.SUCCESS, False)
             info_terminate = intervention_info.get(TeleopEvents.TERMINATE_EPISODE, False)
@@ -1437,8 +1576,8 @@ def rtc_env_worker(
                 episode_intervention_steps += 1
             elif not was_intervening:
                 # Skipped on the release tick: key 5 already re-torqued the leader holding its own
-                # pose, and the follower can sit past the per-step ceiling. The next iteration's
-                # _ramp_leader closes that gap; one tick of feedback here asks for it in one step.
+                # pose, and the follower can sit past the per-step ceiling. Subsequent ticks slew
+                # leader_shadow_target smoothly onto the follower without blocking policy execution.
                 if not getattr(online_env, "send_actions_to_robot", True):
                     requested_targets = online_env.get_last_requested_joint_targets()
                     feedback = {
@@ -1451,8 +1590,17 @@ def rtc_env_worker(
                         if key.endswith(".pos"):
                             feedback[key] = value.item() if isinstance(value, torch.Tensor) else float(value)
                 if feedback and teleop_feedback_supported and leader_fault is None:
+                    if leader_shadow_target is not None:
+                        leader_shadow_target, converged = _step_leader_shadow(
+                            leader_shadow_target, feedback, cfg.env.fps
+                        )
+                        send_feedback = feedback if converged else leader_shadow_target
+                        if converged:
+                            leader_shadow_target = None
+                    else:
+                        send_feedback = feedback
                     try:
-                        teleop_device.send_feedback(feedback)
+                        teleop_device.send_feedback(send_feedback)
                     except TeleopFeedbackError as error:
                         leader_fault = error
             if leader_fault is not None:
@@ -1588,6 +1736,53 @@ def rtc_env_worker(
 
             if not frozen:
                 _push_gripper_torque(shared_state, online_env)
+
+            if was_intervening != is_intervening:
+                from lerobot.utils.constants import OBS_STATE
+
+                is_rel_policy = _is_relative_action_policy(cfg, policy)
+                state_now = next_policy_fmt_obs.get(OBS_STATE) if is_rel_policy else None
+                if is_intervening:
+                    leader_shadow_target = None
+                    shared_state.clear_pending_handover()
+                    action_queue.set_handover_ref_state(
+                        state_now.detach().cpu() if state_now is not None else None
+                    )
+                    logger.info("[RTC_ENV] Intervention started: keeping background inference warm.")
+                else:
+                    abs_dims = tuple(getattr(cfg.policy, "delta_absolute_dims", ()))
+                    clamp_fn = (
+                        (lambda ch, obs=next_policy_fmt_obs: bound_policy_actions(ch, obs, policy))
+                        if policy is not None
+                        else None
+                    )
+                    blended = action_queue.handover_blend(
+                        executed_action.detach().cpu(),
+                        current_state=state_now.detach().cpu() if state_now is not None else None,
+                        blend_steps=handover_blend_steps,
+                        abs_dims=abs_dims,
+                        clamp_fn=clamp_fn,
+                    )
+                    if blended:
+                        shared_state.clear_pending_handover()
+                    else:
+                        shared_state.set_pending_handover(executed_action, state_now)
+                    if teleop_feedback_supported:
+                        leader_shadow_target = _current_leader_pose(teleop_device)
+                    if shared_state.frozen:
+                        # Operator froze while intervening: reset and idle on transition out.
+                        shared_state.clear_pending_handover()
+                        shared_state.request_reset()
+                        action_queue.clear()
+                    logger.info(
+                        "[RTC_ENV] Intervention released: warm queue blended=%s (%d steps, %.0f ms), qsize=%d",
+                        blended,
+                        handover_blend_steps,
+                        handover_blend_steps * 1000.0 / max(float(cfg.env.fps), 1.0),
+                        action_queue.qsize(),
+                    )
+                was_intervening = is_intervening
+
             shared_state.update_observation(
                 _obs_with_depth(next_policy_fmt_obs, new_transition[TransitionKey.OBSERVATION], cfg),
                 is_intervening,
@@ -1643,8 +1838,16 @@ def rtc_env_worker(
                             videos.put(raw_obs)
                         raw_obs = online_env.read_raw_observation()
 
-                _return_to_rest(online_env, teleop_device, cfg.env.fps, leader_torqued, on_step=record_park)
+                _return_to_rest(
+                    online_env,
+                    teleop_device,
+                    cfg.env.fps,
+                    leader_torqued,
+                    on_step=record_park,
+                    leader_shadow_pos=leader_shadow_target if not is_intervening else None,
+                )
                 leader_torqued = False
+                leader_shadow_target = None
                 if recorder is not None:
                     recorder.save_episode()
                 if videos is not None:
@@ -2120,7 +2323,7 @@ def act_with_policy_rtc_inference(
 
         # Operator subtask console: the scripted steps, indexed against the checkpoint
         # vocabulary where they match (else -1) for the buffer's subtask_index column.
-        subtask_console = make_subtask_console(cfg, trainer, preprocessor, shared)
+        subtask_console = make_subtask_console(cfg, trainer, preprocessor, shared, action_queue=action_queue)
         auto_subtasks = getattr(online_env.robot, "subtask_scorer", None)  # sim robot with auto_subtasks: no console keys needed
         if len(policies) > 1 and (subtask_console is None or auto_subtasks is not None):
             raise RuntimeError("inference_alt_checkpoint_path needs the operator console (policy.eval_subtasks) for the o/p keys")

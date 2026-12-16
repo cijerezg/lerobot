@@ -58,6 +58,9 @@ class Flux3RLConfig(Flux3Config):
     )
     # The caption's speed clause, one of SPEED_LEVELS.
     eval_speed: str = "normal"
+    # Optional caption toggles (defaults match existing checkpoints & roots without quality_high.parquet).
+    caption_include_speed: bool = True
+    caption_include_quality: bool = False
     # The rollout's steps in order, as the subtask console and the sim scorer walk them. The caption
     # uses the text only; precision and contact are accepted because the sim tasks pass them.
     eval_subtasks: list[str] = field(default_factory=list)
@@ -68,6 +71,19 @@ class Flux3RLConfig(Flux3Config):
     eval_home_contact: str = "na"
 
 
-def render_caption(task: str, subtask: str, mistake: bool, speed: str) -> str:
+def render_caption(
+    task: str,
+    subtask: str,
+    mistake: bool,
+    speed: str,
+    *,
+    quality_high: bool | None = None,
+    include_speed: bool = True,
+) -> str:
     mistakes = "Mistakes are made." if mistake else "No mistakes are made."
-    return f"The task is to {task}. The current step is {subtask}. {mistakes} The speed is {speed}."
+    parts = [f"The task is to {task}.", f"The current step is {subtask}.", mistakes]
+    if quality_high is not None:
+        parts.append("The quality is high." if quality_high else "The quality is standard.")
+    if include_speed:
+        parts.append(f"The speed is {speed}.")
+    return " ".join(parts)

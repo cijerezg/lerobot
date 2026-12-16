@@ -206,3 +206,53 @@ def test_subtask_console_model_swap_requires_freeze():
     console._on_press(SimpleNamespace(char="f"))
     console._on_press(SimpleNamespace(char="p"))
     assert shared.active_policy == 0
+
+
+def test_subtask_hud_renders_current_next_and_restores_logging():
+    import io
+    import logging
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from lerobot.rl.subtask_console import SubtaskConsole
+
+    shared = RTCSharedState()
+    shared.episode_active = True
+    shared.policy_names = [
+        "/tmp/outputs/runs/rebot-flux3-lego-20261213/checkpoints/001600/pretrained_model",
+        "/tmp/outputs/runs/rebot-flux3-lego-20261213/checkpoints/001200/pretrained_model",
+    ]
+    buf = io.StringIO()
+    rich_console = Console(file=buf, force_terminal=True, width=110)
+
+    root = logging.getLogger()
+    dummy_stream = logging.StreamHandler(io.StringIO())
+    root.addHandler(dummy_stream)
+    try:
+        console = SubtaskConsole(
+            ["approach white 2x6 along long side", "grasp white 2x6 along long side", "move white 2x6 to (1, 1)-(2, 6)"],
+            "return home",
+            [],
+            shared,
+            hud=True,
+            hud_console=rich_console,
+        )
+        console._start_hud()
+        assert dummy_stream not in root.handlers
+        console._on_press(SimpleNamespace(char="n"))
+        console._on_press(SimpleNamespace(char="f"))
+        console._on_press(SimpleNamespace(char="p"))
+        console._on_press(SimpleNamespace(char="r"))
+        console._stop_hud()
+        assert dummy_stream in root.handlers
+    finally:
+        if dummy_stream in root.handlers:
+            root.removeHandler(dummy_stream)
+
+    rendered = buf.getvalue()
+    assert "grasp white 2x6 along long side" in rendered
+    assert "move white 2x6 to (1, 1)-(2, 6)" in rendered
+    assert "001600" in rendered and "001200" in rendered
+    assert "FROZEN" in rendered
+    assert "[HOME]" in rendered

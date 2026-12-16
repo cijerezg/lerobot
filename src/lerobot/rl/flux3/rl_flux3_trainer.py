@@ -34,6 +34,7 @@ STATE_WINDOW = "flux3_state_window"  # [n_obs_steps, 21]
 COMMAND_WINDOW = "flux3_command_window"  # [n_obs_steps + chunk_size, 7], absolute commands
 MISTAKE = "flux3_mistake"
 SPEED = "flux3_speed"
+QUALITY_HIGH = "flux3_quality_high"
 WRIST_DEPTH_ROW = "flux3_wrist_depth_row"  # int32 row into Flux3Trainer._depth_grid_table
 
 
@@ -106,6 +107,8 @@ class Flux3Trainer(Trainer):
         _install_buffer_column(buffer, COMMAND_WINDOW, torch.as_tensor(command_window), fill_value=0)
         _install_buffer_column(buffer, MISTAKE, torch.as_tensor(windows.mistakes(root, n)), fill_value=False)
         _install_buffer_column(buffer, SPEED, torch.as_tensor(speed))
+        if getattr(policy_cfg, "caption_include_quality", False):
+            _install_buffer_column(buffer, QUALITY_HIGH, torch.as_tensor(windows.quality_high(root, n)), fill_value=False)
         if getattr(policy_cfg, "use_wrist_depth", False):
             grids, frame_to_row = load_or_build_root_depth_cache(root, policy_cfg, device=policy_cfg.device)
             global_rows = torch.from_numpy(frame_to_row.astype(np.int32)) + int(self._depth_row_offset)
@@ -134,14 +137,25 @@ class Flux3Trainer(Trainer):
         batch_size = len(info[SPEED])
         tasks = resolve_task_strings(raw_batch, dataset, cfg.policy.task, batch_size)
         subtasks = _idx_to_subtask_name(dataset)
+        inc_qual = bool(getattr(cfg.policy, "caption_include_quality", False))
+        inc_spd = bool(getattr(cfg.policy, "caption_include_speed", True))
+        qual_list = info[QUALITY_HIGH].tolist() if (inc_qual and QUALITY_HIGH in info) else [None] * batch_size
         batch = {
             "task": [
-                render_caption(task, subtasks[subtask], mistake, SPEED_LEVELS[speed])
-                for task, subtask, mistake, speed in zip(
+                render_caption(
+                    task,
+                    subtasks[subtask],
+                    mistake,
+                    SPEED_LEVELS[speed],
+                    quality_high=(bool(q) if inc_qual and q is not None else None),
+                    include_speed=inc_spd,
+                )
+                for task, subtask, mistake, speed, q in zip(
                     tasks,
                     info["subtask_index"].tolist(),
                     info[MISTAKE].tolist(),
                     info[SPEED].tolist(),
+                    qual_list,
                     strict=True,
                 )
             ],
@@ -177,12 +191,26 @@ class Flux3Trainer(Trainer):
         eval_home = getattr(cfg.policy, "eval_home_subtask", None)
         if eval_home:
             subtasks_set.add(str(eval_home))
+        inc_qual = bool(getattr(cfg.policy, "caption_include_quality", False))
+        inc_spd = bool(getattr(cfg.policy, "caption_include_speed", True))
+        qual_opts = (False, True) if inc_qual else (None,)
+        spd_opts = SPEED_LEVELS if inc_spd else (SPEED_LEVELS[0],)
         captions = {""}
         for task in tasks:
             for subtask in sorted(subtasks_set):
                 for mistake in (False, True):
-                    for speed in SPEED_LEVELS:
-                        captions.add(render_caption(task, subtask, mistake, speed))
+                    for q_opt in qual_opts:
+                        for speed in spd_opts:
+                            captions.add(
+                                render_caption(
+                                    task,
+                                    subtask,
+                                    mistake,
+                                    speed,
+                                    quality_high=q_opt,
+                                    include_speed=inc_spd,
+                                )
+                            )
         for cap in sorted(captions):
             raw_policy._context(cap, target_dev)
         raw_policy.offload_text_encoder()
@@ -293,8 +321,19 @@ class Flux3Trainer(Trainer):
         last_action = context["last_action"]
         if last_action is None:  # no command yet: the arm holds its position
             last_action = observation[OBS_STATE]
+        inc_qual = bool(getattr(policy_cfg, "caption_include_quality", False))
+        inc_spd = bool(getattr(policy_cfg, "caption_include_speed", True))
         batch = {
-            "task": [render_caption(task_str, context["subtask"], False, policy_cfg.eval_speed)],
+            "task": [
+                render_caption(
+                    task_str,
+                    context["subtask"],
+                    False,
+                    policy_cfg.eval_speed,
+                    quality_high=(True if inc_qual else None),
+                    include_speed=inc_spd,
+                )
+            ],
             OBS_STATE: torch.as_tensor(state)[None],
             COMMAND_HISTORY: last_action.float().reshape(1, 1, -1).repeat(1, policy_cfg.n_obs_steps, 1),
         }

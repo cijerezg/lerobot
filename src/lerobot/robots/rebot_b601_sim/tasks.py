@@ -59,14 +59,25 @@ import yaml
 
 from .choice_tasks import choice_scorer
 from .easy_tasks import BottleBasketScorer, CloseLidScorer, LiftBottleScorer
+from .lego_task import LegoPlacement, lego_board_scorer
 from .nail_task import NailTaskScorer
 from .scorer import TaskScorer
 from .tube_task import tube_peg_scorer
 from .twin_tasks import FoldKitScorer, pick_place_scorer, sequence_scorer
 
-TIERS = ("easy", "hard", "twin_l1", "twin_l2", "twin_l3", "twin_l4", "tube", "choice", "tube_half", "tube_near", "small", "small_near", "small_turned", "small_neutral", "lego")
+TIERS = (
+    "easy", "hard", "twin_l1", "twin_l2", "twin_l3", "twin_l4",
+    "tube", "choice", "tube_half", "tube_near",
+    "small", "small_near", "small_turned", "small_neutral",
+    "lego", "lego_near", "lego_turned",
+)
 TWIN_TIERS = TIERS[2:6]
-TIER_TIME_S = {"twin_l1": 30.0, "twin_l2": 45.0, "twin_l3": 90.0, "twin_l4": 120.0, "tube": 45.0, "choice": 30.0, "small": 25.0, "small_near": 15.0, "small_turned": 15.0, "small_neutral": 30.0, "lego": 30.0}  # episode budget per tier; small/nut overridden in _small_task
+TIER_TIME_S = {
+    "twin_l1": 30.0, "twin_l2": 45.0, "twin_l3": 90.0, "twin_l4": 120.0,
+    "tube": 45.0, "choice": 30.0,
+    "small": 25.0, "small_near": 15.0, "small_turned": 15.0, "small_neutral": 30.0,
+    "lego": 30.0, "lego_near": 20.0, "lego_turned": 20.0,
+}  # episode budget per tier; small/nut and multi-object lego overridden in _small_task / _lego_task
 # res600 run at 60 s: L1 successes finished by 25 s, L2 by 50 s (one), L4 sequences cannot finish in 60 s. Old tiers keep the config's value.
 SCENES_DIR = Path(__file__).resolve().parent / "scenes"
 
@@ -349,44 +360,110 @@ TASKS.update({f"choice_{pair}_ask_{asked.split('_')[0]}": _choice_task(asked, ot
 CHOICE_LAYOUTS = tuple(name for name in TASKS if name.startswith("choice_"))
 
 
-def _lego_task(*bodies: str, tier: str = "lego") -> Task:
-    """LEGO task ("put the white pieces in the green board"): place one or more white LEGO pieces on ``lego_board`` in any order."""
-    n = len(bodies)
-    steps = tuple(
-        step
-        for _ in bodies
-        for step in ("approach white piece", "grasp white piece", "move white piece to green board", "release white piece")
-    ) + ("return home",)
-    cursors = tuple(tuple(4 * i + c for c in (1, 1, 2, 2, 3, 4)) for i in range(n))
-    regions = ("lego_board_region",) * n
-    scorer = (
-        pick_place_scorer(bodies[0], cursors[0], region=regions[0])
-        if n == 1
-        else sequence_scorer(bodies, cursors, any_order=True, regions=regions)
-    )
+def _lego_task(*placements: LegoPlacement, tier: str = "lego") -> Task:
+    """LEGO board assembly (``build on the green board``, 2026-12-13; ``annotation_rubric.md`` section 2.1):
+    5-step rubric script per piece (approach, grasp, move to (x1, y1)-(x2, y2)[ open ...][ on top of ...], release, push in)
+    plus ``return home``. From park (``lego``): 30 s per piece; near/turned starts (``lego_near``, ``lego_turned``): 20 s on the
+    first piece + 30 s per extra piece."""
+    n = len(placements)
+    full_s = 30.0
+    first_s = 20.0 if tier != "lego" else full_s
+    steps = tuple(step for p in placements for step in p.subtasks()) + ("return home",)
     return Task(
         tier=tier,
-        task="put the white pieces in the green board",
+        task="build on the green board",
         sheet_id=None,
         eval_subtasks=steps,
-        eval_subtask_precisions=(3, 3, 3, 3) * n + (1,),
-        eval_subtask_contacts=("na", "top-pinch", "na", "drop") * n + ("na",),
-        scorer=scorer,
-        time_s=30.0 * n,
+        eval_subtask_precisions=(3, 4, 4, 4, 3) * n + (1,),
+        eval_subtask_contacts=("na", "top-pinch", "na", "insert", "press") * n + ("na",),
+        scorer=lego_board_scorer(placements),
+        time_s=first_s + (n - 1) * full_s,
         robot=_SMALL_ROBOT,
     )
 
 
-_LEGO_LAYOUTS = {
-    "lego_single_2x4": ("lego_white_2x4",),
-    "lego_single_2x6": ("lego_white_2x6",),
-    "lego_single_2x2": ("lego_white_2x2",),
-    "lego_white_three": ("lego_white_2x6", "lego_white_2x4", "lego_white_2x2"),
-    "lego_clutter_simple": ("lego_white_2x6", "lego_white_2x2"),
-    "lego_clutter_full": ("lego_white_2x6", "lego_white_2x4", "lego_white_2x2", "lego_white_corner"),
+_LEGO_BASE_LAYOUTS: dict[str, tuple[LegoPlacement, ...]] = {
+    # Family 1: 2x6 long bricks + 2nd-layer stacking
+    "lego_2x6_west": (
+        LegoPlacement("lego_white_2x6", "white 2x6", (2, 5, 7, 6), grasp_side="long"),
+    ),
+    "lego_2x6_east": (
+        LegoPlacement("lego_white_2x6", "white 2x6", (5, 1, 10, 2), grasp_side="long"),
+    ),
+    "lego_2x6_across": (
+        LegoPlacement("lego_white_2x6", "white 2x6", (1, 2, 2, 7), grasp_side="long"),
+    ),
+    "lego_2x6_stack": (
+        LegoPlacement("lego_white_2x6", "white 2x6", (4, 2, 9, 3), grasp_side="long"),
+        LegoPlacement("lego_light_blue_2x4", "light blue 2x4", (5, 2, 8, 3), layer=2, on_top_of="white 2x6", grasp_side="long"),
+    ),
+    # Family 2: coloured & white 2x4 bricks + 3-piece clutter stacking
+    "lego_2x4_white": (
+        LegoPlacement("lego_white_2x4", "white 2x4", (3, 2, 6, 3), grasp_side="long"),
+    ),
+    "lego_2x4_blue": (
+        LegoPlacement("lego_light_blue_2x4", "light blue 2x4", (2, 2, 3, 5), grasp_side="long"),
+    ),
+    "lego_2x4_brown": (
+        LegoPlacement("lego_brown_2x4", "brown 2x4", (8, 3, 11, 4), grasp_side="long"),
+    ),
+    "lego_2x4_clutter": (
+        LegoPlacement("lego_white_2x6", "white 2x6", (2, 5, 7, 6), grasp_side="long"),
+        LegoPlacement("lego_brown_2x4", "brown 2x4", (9, 3, 12, 4), grasp_side="long"),
+        LegoPlacement("lego_white_2x2", "white 2x2", (10, 3, 11, 4), layer=2, on_top_of="brown 2x4", grasp_side=None),
+    ),
+    # Family 3: symmetric 2x2 squares (no 'along ...' clause) + duplicate-disambiguated 2x2 tower
+    "lego_2x2_east": (
+        LegoPlacement("lego_white_2x2", "white 2x2", (4, 3, 5, 4), grasp_side=None),
+    ),
+    "lego_2x2_west": (
+        LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (8, 5, 9, 6), grasp_side=None),
+    ),
+    "lego_2x2_across": (
+        LegoPlacement("lego_brown_2x2", "brown 2x2", (4, 2, 5, 3), grasp_side=None),
+    ),
+    "lego_2x2_tower": (
+        LegoPlacement("lego_white_2x2", "white 2x2", (6, 3, 7, 4), location="west of the green board", grasp_side=None),
+        LegoPlacement("lego_white_2x2_2", "white 2x2", (6, 3, 7, 4), layer=2, on_top_of="white 2x2", location="east of the green board", grasp_side=None),
+    ),
+    # Family 4: special shapes (2x2 corner with open (xo, yo), tan 2x3, white 1x6) + 4-piece clutter build
+    "lego_special_corner": (
+        LegoPlacement("lego_white_corner", "white 2x2 corner", (4, 2, 5, 3), open_xy=(4, 2), grasp_side=None),
+    ),
+    "lego_special_2x3": (
+        LegoPlacement("lego_tan_2x3", "tan 2x3", (9, 2, 11, 3), grasp_side="long"),
+    ),
+    "lego_special_1x6": (
+        LegoPlacement("lego_white_1x6", "white 1x6", (5, 2, 10, 2), grasp_side="long"),
+    ),
+    "lego_special_four": (
+        LegoPlacement("lego_white_2x6", "white 2x6", (2, 5, 7, 6), grasp_side="long"),
+        LegoPlacement("lego_green_2x4", "green 2x4", (9, 5, 12, 6), grasp_side="long"),
+        LegoPlacement("lego_white_2x2", "white 2x2", (4, 2, 5, 3), grasp_side=None),
+        LegoPlacement("lego_white_corner", "white 2x2 corner", (9, 2, 10, 3), open_xy=(9, 2), grasp_side=None),
+    ),
 }
-TASKS.update({name: _lego_task(*bodies) for name, bodies in _LEGO_LAYOUTS.items()})
-LEGO_LAYOUTS = tuple(_LEGO_LAYOUTS)
+TASKS.update({
+    name + level: _lego_task(*placements, tier="lego" + level)
+    for name, placements in _LEGO_BASE_LAYOUTS.items()
+    for level in ("", "_near", "_turned")
+})
+LEGO_ALL_LAYOUTS = tuple(
+    name + level for name in _LEGO_BASE_LAYOUTS for level in ("", "_near", "_turned")
+)
+LEGO_FULL_LAYOUTS = tuple(
+    name + level
+    for name, placements in _LEGO_BASE_LAYOUTS.items()
+    if len(placements) == 1
+    for level in ("", "_near", "_turned")
+)
+# 16-scene core LEGO eval set mirroring SMALL_LAYOUTS (4 families x {1 park, 2 near, 1 turned}, 360 sim-s/pass)
+LEGO_LAYOUTS = (
+    "lego_2x6_across", "lego_2x6_across_near", "lego_2x6_west_near", "lego_2x6_across_turned",
+    "lego_2x4_blue", "lego_2x4_blue_near", "lego_2x4_white_near", "lego_2x4_blue_turned",
+    "lego_2x2_east", "lego_2x2_east_near", "lego_2x2_west_near", "lego_2x2_east_turned",
+    "lego_special_corner", "lego_special_corner_near", "lego_special_2x3_near", "lego_special_corner_turned",
+)
 
 # The eval set (run_sim_eval.sh): the twin levels in order; a layout runs through its placements twin_<...>_p<k> on disk (``variants``).
 LAYOUTS = tuple(name for name in TASKS if name.startswith("twin_"))
@@ -427,7 +504,7 @@ def config_layouts(config_path: str) -> list[str]:
         return eval_layouts(TUBE_LAYOUTS)
     if tier == "choice":
         return eval_layouts(CHOICE_LAYOUTS)
-    if tier == "lego":
+    if tier.startswith("lego"):
         return eval_layouts(LEGO_LAYOUTS)
     return eval_layouts(LAYOUTS)
 
@@ -455,6 +532,10 @@ def main() -> None:
         print(" ".join(eval_layouts(CHOICE_LAYOUTS)))
     elif sys.argv[1] == "lego_layouts":
         print(" ".join(eval_layouts(LEGO_LAYOUTS)))
+    elif sys.argv[1] == "lego_full_layouts":
+        print(" ".join(eval_layouts(LEGO_FULL_LAYOUTS)))
+    elif sys.argv[1] == "lego_all_layouts":
+        print(" ".join(eval_layouts(LEGO_ALL_LAYOUTS)))
     elif sys.argv[1] == "overrides":
         print("\n".join(task_for(sys.argv[2]).overrides()))
 

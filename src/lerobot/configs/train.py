@@ -664,6 +664,9 @@ class TrainRLServerPipelineConfig(TrainPipelineConfig):
     # the configured robot, suppresses Robot.send_action(), and routes requested
     # actions through the existing teleoperator feedback/shadow path.
     inference_send_actions_to_robot: bool = True
+    # Duration (seconds) of the cosine blend from the final human intervention command
+    # into the warm policy action queue on teleop release (0.30s = 9 steps at 30 Hz).
+    inference_handover_blend_s: float = 0.30
     # Standalone inference refuses to create a policy unless this path (or the
     # policy's standard pretrained_path) names a complete saved checkpoint.
     inference_checkpoint_path: Path | None = None

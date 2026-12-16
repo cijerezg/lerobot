@@ -1,0 +1,234 @@
+{
+ "layout": "lego_2x2_across_p1",
+ "tier": "lego",
+ "task": "build on the green board",
+ "eval_subtasks": [
+  "approach brown 2x2",
+  "grasp brown 2x2",
+  "move brown 2x2 to (4, 2)-(5, 3)",
+  "release brown 2x2",
+  "push in brown 2x2",
+  "return home"
+ ],
+ "note": "brown 2x2 east of horizontal green board (yaw -90) -> (4, 2)-(5, 3)",
+ "generator": "scripts/sim_builders/lego/build_lego_layouts.py",
+ "objects": {
+  "lego_board": {
+   "xy": [
+    0.36,
+    -0.04
+   ],
+   "yaw_deg": -90
+  },
+  "lego_brown_2x2": {
+   "xy": [
+    0.38,
+    0.13
+   ],
+   "yaw_deg": 35
+  }
+ },
+ "placements": [
+  {
+   "body": "lego_brown_2x2",
+   "piece": "brown 2x2",
+   "span": [
+    4,
+    2,
+    5,
+    3
+   ],
+   "open_xy": null,
+   "layer": 1,
+   "on_top_of": null,
+   "location": null,
+   "grasp_side": null
+  }
+ ],
+ "checks": {
+  "settle": {
+   "moved_mm": {
+    "lego_board": 0.53,
+    "lego_brown_2x2": 0.51
+   },
+   "max_moved_mm": 0.53,
+   "contact_dist_mm": {
+    "lego_board": -0.35,
+    "lego_brown_2x2": -0.34
+   },
+   "worst_contact_dist_mm": -0.35
+  },
+  "scripted_moves": [
+   {
+    "body": "lego_brown_2x2",
+    "piece": "brown 2x2",
+    "span": [
+     4,
+     2,
+     5,
+     3
+    ],
+    "layer": 1,
+    "lift_mm": 68.3,
+    "hold_force_N": 10.0,
+    "rel_mm": [
+     23.94,
+     7.78,
+     8.0
+    ],
+    "goal_mm": [
+     24.0,
+     8.0,
+     8.0
+    ],
+    "seat_z_mm": -0.0,
+    "grid_err_mm": 0.23,
+    "board_moved_mm": 0.0
+   }
+  ],
+  "scorer": {
+   "reward": 1.0,
+   "cursor": 5,
+   "events": [
+    {
+     "t": 2.47,
+     "cursor": 0,
+     "stage": "approach",
+     "reward": 0.1,
+     "why": "reached approach"
+    },
+    {
+     "t": 2.47,
+     "cursor": 1,
+     "stage": "approach",
+     "reward": 0.1,
+     "why": "stage approach"
+    },
+    {
+     "t": 2.77,
+     "cursor": 1,
+     "stage": "contact",
+     "reward": 0.2,
+     "why": "reached contact"
+    },
+    {
+     "t": 3.78,
+     "cursor": 1,
+     "stage": "lifted",
+     "reward": 0.35,
+     "why": "reached lifted"
+    },
+    {
+     "t": 3.78,
+     "cursor": 2,
+     "stage": "lifted",
+     "reward": 0.35,
+     "why": "stage lifted"
+    },
+    {
+     "t": 5.45,
+     "cursor": 2,
+     "stage": "at_target",
+     "reward": 0.6,
+     "why": "reached at_target"
+    },
+    {
+     "t": 5.45,
+     "cursor": 3,
+     "stage": "at_target",
+     "reward": 0.6,
+     "why": "stage at_target"
+    },
+    {
+     "t": 8.18,
+     "cursor": 3,
+     "stage": "on_studs",
+     "reward": 0.8,
+     "why": "reached on_studs"
+    },
+    {
+     "t": 8.18,
+     "cursor": 4,
+     "stage": "on_studs",
+     "reward": 0.8,
+     "why": "stage on_studs"
+    },
+    {
+     "t": 8.68,
+     "cursor": 4,
+     "stage": "seated",
+     "reward": 1.0,
+     "why": "reached seated"
+    },
+    {
+     "t": 8.68,
+     "cursor": 5,
+     "stage": "seated",
+     "reward": 1.0,
+     "why": "stage seated"
+    }
+   ],
+   "carried_time_s": 3.3,
+   "drop": null,
+   "drops": 0,
+   "raw": {
+    "level": 6,
+    "d_finger_surface_m": 0.0993,
+    "contact": false,
+    "pinched": false,
+    "lift_m": 0.0032,
+    "xy_err_mm": 0.23,
+    "seat_dz_mm": -0.0,
+    "yaw_err_deg": 0.4,
+    "upright": 1.0,
+    "on_studs": true,
+    "currently_seated": true,
+    "carried_time_s": 3.3,
+    "drops": 0,
+    "drop": null,
+    "off_desk": false,
+    "board_moved_m": 0.0,
+    "displaced_m": 0.1943
+   }
+  },
+  "rl": {
+   "ret": 4.6893,
+   "return_per_obj": 4.6893,
+   "rate_per_s": 0.4258,
+   "time": 0.0,
+   "reach": -0.8278,
+   "bonus": 5.5172,
+   "contact": 0.87,
+   "lift": 1.47,
+   "move": 1.1772,
+   "place": 2.0,
+   "progress": 4.6893,
+   "progress_per_obj": 4.6893,
+   "cost": -0.8278,
+   "cost_per_s": -0.0752,
+   "torque": 0.0,
+   "table": 0.0,
+   "drop": 0.0,
+   "potential0": 0.0353,
+   "end_potential": 2.1,
+   "peak_potential": 2.1,
+   "n_objects": 1,
+   "placed": 1,
+   "placed_fraction": 1.0,
+   "drops": 0,
+   "off_desk": false,
+   "seconds": 11.01,
+   "min_d_tip_cm": 0.25,
+   "mean_d_tip_cm": 3.9,
+   "end_d_tip_cm": 2.93,
+   "contact_s": 5.47,
+   "lifted_s": 3.73,
+   "max_lift_cm": 6.94,
+   "min_d_goal_cm": 0.0,
+   "max_table_n": 0.0,
+   "table_contact_s": 0,
+   "max_torque_x_threshold": 0.51,
+   "success": true
+  }
+ }
+}
