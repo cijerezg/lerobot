@@ -71,6 +71,7 @@ def log_rerun_data(
     action: RobotAction | None = None,
     compress_images: bool = False,
     static_images: bool = True,
+    sidebar_view=None,
 ) -> None:
     """
     Logs observation and action data to Rerun for real-time visualization.
@@ -125,13 +126,18 @@ def log_rerun_data(
                     img_entity = rr.Image(arr).compress() if compress_images else rr.Image(arr)
                     rr.log(key, entity=img_entity, static=static_images)
                     image_keys.append(key)
-        if image_keys and not _blueprint_sent:
+        if image_keys and not _blueprint_sent and hasattr(rr, "send_blueprint"):
             # One explicit grid (plot + one view per camera) instead of Rerun's auto-layout,
             # which also spawns an overlay view of the root because the images are flat siblings.
             import rerun.blueprint as rrb
 
             views = [rrb.TimeSeriesView(origin="/")] + [rrb.Spatial2DView(name=k, origin=k) for k in image_keys]
-            rr.send_blueprint(rrb.Grid(*views))
+            layout = (
+                rrb.Horizontal(rrb.Grid(*views), sidebar_view, column_shares=[3, 1])
+                if sidebar_view is not None
+                else rrb.Grid(*views)
+            )
+            rr.send_blueprint(layout)
             _blueprint_sent = True
 
     if action:

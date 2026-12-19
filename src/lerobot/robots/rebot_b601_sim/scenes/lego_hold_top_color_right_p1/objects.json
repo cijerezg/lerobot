@@ -1,0 +1,73 @@
+{
+ "layout": "lego_hold_top_color_right_p1",
+ "tier": "lego_hold",
+ "task": "build on the green board",
+ "eval_subtasks": [
+  "move light blue 2x2 to (12, 3)-(13, 4) on top of brown 2x2"
+ ],
+ "note": "RIGHT onto brown 2x2  [counterfactual to #13]",
+ "generator": "scripts/sim_builders/lego/build_lego_held.py",
+ "objects": {
+  "lego_board": {
+   "xy": [
+    0.39,
+    0.0
+   ],
+   "z": 0.0005
+  },
+  "lego_light_blue_2x2": {
+   "xy": [
+    0.275,
+    0.0
+   ],
+   "z": 0.053
+  },
+  "lego_dist_white_2x2": {
+   "xy": [
+    0.39,
+    -0.04
+   ],
+   "z": 0.0085
+  },
+  "lego_dist_brown_2x2": {
+   "xy": [
+    0.39,
+    0.04
+   ],
+   "z": 0.0085
+  }
+ },
+ "start": {
+  "hold_xy": [
+   0.275,
+   0.0
+  ],
+  "hold_z_m": 0.052,
+  "start_deg": [
+   -0.0,
+   -92.12,
+   -61.96,
+   56.4,
+   -0.0,
+   90.0,
+   0.0
+  ],
+  "start_qpos_deg": [
+   -0.0,
+   -92.12,
+   -61.96,
+   56.4,
+   -0.0,
+   90.0,
+   -81.82
+  ],
+  "slip_mm": 0.24,
+  "max_base_moved_mm": 0.0,
+  "start_xy_err_mm": 121.7
+ },
+ "scripted_check": {
+  "end_reward": 1.0,
+  "min_xy_err_mm": 0.0,
+  "dropped": false
+ }
+}

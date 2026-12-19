@@ -59,7 +59,7 @@ import yaml
 
 from .choice_tasks import choice_scorer
 from .easy_tasks import BottleBasketScorer, CloseLidScorer, LiftBottleScorer
-from .lego_task import LegoPlacement, lego_board_scorer
+from .lego_task import LegoPlacement, lego_board_scorer, lego_hold_scorer
 from .nail_task import NailTaskScorer
 from .scorer import TaskScorer
 from .tube_task import tube_peg_scorer
@@ -69,14 +69,14 @@ TIERS = (
     "easy", "hard", "twin_l1", "twin_l2", "twin_l3", "twin_l4",
     "tube", "choice", "tube_half", "tube_near",
     "small", "small_near", "small_turned", "small_neutral",
-    "lego", "lego_near", "lego_turned",
+    "lego", "lego_near", "lego_turned", "lego_hold",
 )
 TWIN_TIERS = TIERS[2:6]
 TIER_TIME_S = {
     "twin_l1": 30.0, "twin_l2": 45.0, "twin_l3": 90.0, "twin_l4": 120.0,
     "tube": 45.0, "choice": 30.0,
     "small": 25.0, "small_near": 15.0, "small_turned": 15.0, "small_neutral": 30.0,
-    "lego": 30.0, "lego_near": 20.0, "lego_turned": 20.0,
+    "lego": 30.0, "lego_near": 20.0, "lego_turned": 20.0, "lego_hold": 12.0,
 }  # episode budget per tier; small/nut and multi-object lego overridden in _small_task / _lego_task
 # res600 run at 60 s: L1 successes finished by 25 s, L2 by 50 s (one), L4 sequences cannot finish in 60 s. Old tiers keep the config's value.
 SCENES_DIR = Path(__file__).resolve().parent / "scenes"
@@ -465,6 +465,57 @@ LEGO_LAYOUTS = (
     "lego_special_corner", "lego_special_corner_near", "lego_special_2x3_near", "lego_special_corner_turned",
 )
 
+
+def _lego_hold_task(placement: LegoPlacement) -> Task:
+    """Held-brick LEGO coordinate-following diagnostic (tier ``lego_hold``, 2026-12-15):
+    arm starts already holding the brick clear of the board; single ``move <piece> to ...`` subtask;
+    distance-only reward in ``[0, 1]`` measuring closest XY approach to the target stud slot."""
+    return Task(
+        tier="lego_hold",
+        task="build on the green board",
+        sheet_id=None,
+        eval_subtasks=(placement.subtasks()[2],),
+        eval_subtask_precisions=(4,),
+        eval_subtask_contacts=("na",),
+        scorer=lego_hold_scorer(placement),
+        time_s=TIER_TIME_S["lego_hold"],
+        robot=_SMALL_ROBOT,
+    )
+
+
+_LEGO_HOLD_PLACEMENTS: dict[str, LegoPlacement] = {
+    # Group 1: Horizontal board (yaw = -90), matched Left vs Right from center
+    "lego_hold_h_left_2x2": LegoPlacement("lego_white_2x2", "white 2x2", (2, 2, 3, 3), grasp_side=None),
+    "lego_hold_h_right_2x2": LegoPlacement("lego_white_2x2", "white 2x2", (13, 2, 14, 3), grasp_side=None),
+    "lego_hold_h_left_near_2x4": LegoPlacement("lego_brown_2x4", "brown 2x4", (1, 5, 4, 6), grasp_side="long"),
+    "lego_hold_h_right_far_2x4": LegoPlacement("lego_brown_2x4", "brown 2x4", (11, 0, 14, 1), grasp_side="long"),
+    # Group 2: Vertical board (yaw = 0), Near/Far + Left/Right from center
+    "lego_hold_v_west_near_2x2": LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (13, 6, 14, 7), grasp_side=None),
+    "lego_hold_v_east_near_2x2": LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (13, 0, 14, 1), grasp_side=None),
+    "lego_hold_v_west_far_2x6": LegoPlacement("lego_white_2x6", "white 2x6", (2, 6, 7, 7), grasp_side="long"),
+    "lego_hold_v_east_far_2x4": LegoPlacement("lego_green_2x4", "green 2x4", (2, 0, 5, 1), grasp_side="long"),
+    # Group 3: Off-center starts & 90-deg wrist rotation
+    "lego_hold_off_further_left": LegoPlacement("lego_white_2x2", "white 2x2", (1, 2, 2, 3), grasp_side=None),
+    "lego_hold_off_back_right": LegoPlacement("lego_white_2x2", "white 2x2", (11, 4, 12, 5), grasp_side=None),
+    "lego_hold_rot_left_2x4": LegoPlacement("lego_tan_2x4", "tan 2x4", (9, 4, 10, 7), grasp_side="long"),
+    "lego_hold_rot_right_2x4": LegoPlacement("lego_tan_2x4", "tan 2x4", (4, 0, 5, 3), grasp_side="long"),
+    # Group 4: Stacking 'on top of' (2nd layer) -- disambiguated Left vs Right
+    "lego_hold_top_color_left": LegoPlacement(
+        "lego_light_blue_2x2", "light blue 2x2", (2, 3, 3, 4), layer=2, on_top_of="white 2x2", grasp_side=None
+    ),
+    "lego_hold_top_color_right": LegoPlacement(
+        "lego_light_blue_2x2", "light blue 2x2", (12, 3, 13, 4), layer=2, on_top_of="brown 2x2", grasp_side=None
+    ),
+    "lego_hold_top_same_left": LegoPlacement(
+        "lego_green_2x4", "green 2x4", (2, 2, 5, 3), layer=2, on_top_of="white 2x6", grasp_side="long"
+    ),
+    "lego_hold_top_same_right": LegoPlacement(
+        "lego_green_2x4", "green 2x4", (10, 2, 13, 3), layer=2, on_top_of="white 2x6", grasp_side="long"
+    ),
+}
+TASKS.update({name: _lego_hold_task(p) for name, p in _LEGO_HOLD_PLACEMENTS.items()})
+LEGO_HOLD_LAYOUTS = tuple(_LEGO_HOLD_PLACEMENTS)
+
 # The eval set (run_sim_eval.sh): the twin levels in order; a layout runs through its placements twin_<...>_p<k> on disk (``variants``).
 LAYOUTS = tuple(name for name in TASKS if name.startswith("twin_"))
 
@@ -504,6 +555,8 @@ def config_layouts(config_path: str) -> list[str]:
         return eval_layouts(TUBE_LAYOUTS)
     if tier == "choice":
         return eval_layouts(CHOICE_LAYOUTS)
+    if tier == "lego_hold":
+        return eval_layouts(LEGO_HOLD_LAYOUTS)
     if tier.startswith("lego"):
         return eval_layouts(LEGO_LAYOUTS)
     return eval_layouts(LAYOUTS)
@@ -536,6 +589,8 @@ def main() -> None:
         print(" ".join(eval_layouts(LEGO_FULL_LAYOUTS)))
     elif sys.argv[1] == "lego_all_layouts":
         print(" ".join(eval_layouts(LEGO_ALL_LAYOUTS)))
+    elif sys.argv[1] == "lego_hold_layouts":
+        print(" ".join(eval_layouts(LEGO_HOLD_LAYOUTS)))
     elif sys.argv[1] == "overrides":
         print("\n".join(task_for(sys.argv[2]).overrides()))
 

@@ -208,14 +208,10 @@ def test_subtask_console_model_swap_requires_freeze():
     assert shared.active_policy == 0
 
 
-def test_subtask_hud_renders_current_next_and_restores_logging():
-    import io
-    import logging
+def test_subtask_rerun_markdown_updates_across_keys():
     from types import SimpleNamespace
 
-    from rich.console import Console
-
-    from lerobot.rl.subtask_console import SubtaskConsole
+    from lerobot.rl.subtask_console import SubtaskConsole, format_subtask_markdown, subtask_hud_snapshot
 
     shared = RTCSharedState()
     shared.episode_active = True
@@ -223,36 +219,27 @@ def test_subtask_hud_renders_current_next_and_restores_logging():
         "/tmp/outputs/runs/rebot-flux3-lego-20261213/checkpoints/001600/pretrained_model",
         "/tmp/outputs/runs/rebot-flux3-lego-20261213/checkpoints/001200/pretrained_model",
     ]
-    buf = io.StringIO()
-    rich_console = Console(file=buf, force_terminal=True, width=110)
+    console = SubtaskConsole(
+        ["approach white 2x6 along long side", "grasp white 2x6 along long side", "move white 2x6 to (1, 1)-(2, 6)"],
+        "return home",
+        [],
+        shared,
+    )
+    snap0 = subtask_hud_snapshot(shared)
+    md0 = format_subtask_markdown(snap0, home_entry=console.home)
+    assert "LIVE" in md0
+    assert "# ▶ [1/3] approach white 2x6 along long side" in md0
+    assert "grasp white 2x6 along long side" in md0
+    assert "`[o] 001600`" in md0 and "`[p] 001200`" in md0
 
-    root = logging.getLogger()
-    dummy_stream = logging.StreamHandler(io.StringIO())
-    root.addHandler(dummy_stream)
-    try:
-        console = SubtaskConsole(
-            ["approach white 2x6 along long side", "grasp white 2x6 along long side", "move white 2x6 to (1, 1)-(2, 6)"],
-            "return home",
-            [],
-            shared,
-            hud=True,
-            hud_console=rich_console,
-        )
-        console._start_hud()
-        assert dummy_stream not in root.handlers
-        console._on_press(SimpleNamespace(char="n"))
-        console._on_press(SimpleNamespace(char="f"))
-        console._on_press(SimpleNamespace(char="p"))
-        console._on_press(SimpleNamespace(char="r"))
-        console._stop_hud()
-        assert dummy_stream in root.handlers
-    finally:
-        if dummy_stream in root.handlers:
-            root.removeHandler(dummy_stream)
-
-    rendered = buf.getvalue()
-    assert "grasp white 2x6 along long side" in rendered
-    assert "move white 2x6 to (1, 1)-(2, 6)" in rendered
-    assert "001600" in rendered and "001200" in rendered
-    assert "FROZEN" in rendered
-    assert "[HOME]" in rendered
+    console._on_press(SimpleNamespace(char="n"))
+    console._on_press(SimpleNamespace(char="f"))
+    console._on_press(SimpleNamespace(char="p"))
+    console._on_press(SimpleNamespace(char="r"))
+    snap1 = subtask_hud_snapshot(shared)
+    assert snap1 != snap0
+    md1 = format_subtask_markdown(snap1, home_entry=console.home)
+    assert "FROZEN" in md1
+    assert "`[p] 001200`" in md1
+    assert "# 🏠 [HOME] return home" in md1
+    assert "grasp white 2x6 along long side" in md1

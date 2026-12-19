@@ -1,0 +1,59 @@
+{
+ "layout": "lego_hold_off_back_right_p1",
+ "tier": "lego_hold",
+ "task": "build on the green board",
+ "eval_subtasks": [
+  "move white 2x2 to (11, 4)-(12, 5)"
+ ],
+ "note": "Start left -> REVERSE RIGHT  [counterfactual to #9]",
+ "generator": "scripts/sim_builders/lego/build_lego_held.py",
+ "objects": {
+  "lego_board": {
+   "xy": [
+    0.39,
+    0.0
+   ],
+   "z": 0.0005
+  },
+  "lego_white_2x2": {
+   "xy": [
+    0.275,
+    -0.04
+   ],
+   "z": 0.053
+  }
+ },
+ "start": {
+  "hold_xy": [
+   0.275,
+   -0.04
+  ],
+  "hold_z_m": 0.052,
+  "start_deg": [
+   -8.27,
+   -92.73,
+   -62.63,
+   56.48,
+   -0.0,
+   81.73,
+   0.0
+  ],
+  "start_qpos_deg": [
+   -8.27,
+   -92.73,
+   -62.63,
+   56.48,
+   -0.0,
+   81.73,
+   -81.82
+  ],
+  "slip_mm": 0.24,
+  "max_base_moved_mm": 0.0,
+  "start_xy_err_mm": 129.0
+ },
+ "scripted_check": {
+  "end_reward": 1.0,
+  "min_xy_err_mm": 0.1,
+  "dropped": false
+ }
+}

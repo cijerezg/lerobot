@@ -36,7 +36,11 @@ from lerobot.rl.gym_manipulator import (
 from lerobot.rl.inference_utils import bound_policy_actions, convert_env_obs_to_policy_format
 from lerobot.rl.queue import get_last_item_from_queue
 from lerobot.rl.rl_trainer import Trainer
-from lerobot.rl.subtask_console import make_subtask_console
+from lerobot.rl.subtask_console import (
+    format_subtask_markdown,
+    make_subtask_console,
+    subtask_hud_snapshot,
+)
 from lerobot.rl.utils import save_video_with_critic_overlay
 from lerobot.rollout.inference.rtc import _normalize_prev_actions_length
 from lerobot.teleoperators.utils import TeleopEvents, TeleopFeedbackError
@@ -708,25 +712,66 @@ class RTCSharedState:
             self.sim_cv.notify_all()
 
 
-def _rerun_log_worker(q) -> None:
+def _rerun_log_worker(q, shared_state=None, home_entry=None) -> None:
     """Daemon thread: drains the rerun queue and logs via log_rerun_data — same entity naming
     as teleop/record (observation.{cam}, observation.{cam}.depth, observation/action.{joint}.pos)
-    so the viewer layout matches what teleop shows. Does not block the env loop."""
+    plus an optional /subtask Markdown sidebar when subtasks are configured. Never touches
+    action_queue or logging handlers, and never blocks the env or inference loops."""
     import rerun as rr
+    import rerun.blueprint as rrb
 
     from lerobot.utils.visualization_utils import log_rerun_data
 
-    while True:
+    has_subtask_hud = False
+    if shared_state is not None:
+        snap0 = subtask_hud_snapshot(shared_state)
+        has_subtask_hud = bool(snap0[0] or snap0[2])
+    subtask_view = rrb.TextDocumentView(origin="/subtask", name="Subtask") if has_subtask_hud else None
+    last_snap = None
+
+    if has_subtask_hud:
         try:
-            item = q.get(timeout=1.0)
+            snap = subtask_hud_snapshot(shared_state)
+            md = format_subtask_markdown(snap, home_entry=home_entry)
+            rr.log("/subtask", rr.TextDocument(md, media_type=rr.MediaType.MARKDOWN), static=True)
+            rr.send_blueprint(subtask_view)
+            last_snap = snap
+        except Exception:
+            logger.exception("[RERUN] initial subtask HUD log failed (worker keeps running)")
+
+    while shared_state is None or shared_state.running:
+        if has_subtask_hud:
+            snap = subtask_hud_snapshot(shared_state)
+            if snap != last_snap:
+                try:
+                    md = format_subtask_markdown(snap, home_entry=home_entry)
+                    rr.log("/subtask", rr.TextDocument(md, media_type=rr.MediaType.MARKDOWN), static=True)
+                    last_snap = snap
+                except Exception:
+                    logger.exception("[RERUN] subtask HUD update failed (worker keeps running)")
+        try:
+            item = q.get(timeout=0.1)
         except queue.Empty:
             continue
         if item is None:
             break
+        if item == "clear":
+            try:
+                rr.log("/", rr.Clear(recursive=True))
+                last_snap = None
+            except Exception:
+                logger.exception("[RERUN] clear failed (worker keeps running)")
+            continue
         step, t_s, observation, action = item
         try:
             rr.set_time("time", duration=t_s)  # seconds of control time: the viewer then plays at 1x (a bare step sequence played ~8x)
-            log_rerun_data(observation=observation, action=action, compress_images=True, static_images=False)  # JPEG: a raw-image .rrd grew 26 GB in 3 sim episodes; time-indexed so a saved .rrd replays
+            log_rerun_data(
+                observation=observation,
+                action=action,
+                compress_images=True,
+                static_images=False,
+                sidebar_view=subtask_view,
+            )  # JPEG: a raw-image .rrd grew 26 GB in 3 sim episodes; time-indexed so a saved .rrd replays
         except Exception:
             logger.exception("[RERUN] logging failed for step %s (worker keeps running)", step)
 
@@ -1411,9 +1456,14 @@ def rtc_env_worker(
                     break
 
                 logger.info("[ACTOR] Starting next episode.")
-                if getattr(cfg, "use_rerun", False):
-                    import rerun as rr
-                    rr.log("/", rr.Clear(recursive=True))
+                if getattr(cfg, "use_rerun", False) and rerun_queue is not None:
+                    while True:
+                        try:
+                            rerun_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                    with contextlib.suppress(queue.Full):
+                        rerun_queue.put_nowait("clear")
 
                 obs, info = online_env.reset()
                 env_processor.reset()
@@ -2250,7 +2300,6 @@ def act_with_policy_rtc_inference(
         else:
             rr.init("lerobot_rtc_inference", spawn=True)
         rerun_queue = queue.Queue(maxsize=2)
-        Thread(target=_rerun_log_worker, args=(rerun_queue,), daemon=True, name="rerun_log").start()
 
     should_init_critic = not bool(getattr(cfg, "skip_critic", False)) and int(getattr(cfg, "episode_logging_freq", 0) or 0) > 0
     policy, preprocessor, postprocessor = _build_inference_policy(cfg, trainer, device, should_init_critic)
@@ -2323,7 +2372,14 @@ def act_with_policy_rtc_inference(
 
         # Operator subtask console: the scripted steps, indexed against the checkpoint
         # vocabulary where they match (else -1) for the buffer's subtask_index column.
-        subtask_console = make_subtask_console(cfg, trainer, preprocessor, shared, action_queue=action_queue)
+        subtask_console = make_subtask_console(cfg, trainer, preprocessor, shared)
+        if rerun_queue is not None:
+            Thread(
+                target=_rerun_log_worker,
+                args=(rerun_queue, shared, subtask_console.home if subtask_console is not None else None),
+                daemon=True,
+                name="rerun_log",
+            ).start()
         auto_subtasks = getattr(online_env.robot, "subtask_scorer", None)  # sim robot with auto_subtasks: no console keys needed
         if len(policies) > 1 and (subtask_console is None or auto_subtasks is not None):
             raise RuntimeError("inference_alt_checkpoint_path needs the operator console (policy.eval_subtasks) for the o/p keys")

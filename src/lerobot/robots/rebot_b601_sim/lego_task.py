@@ -412,3 +412,108 @@ def lego_board_scorer(placements: tuple[LegoPlacement, ...]) -> type[DenseScorer
 
     LegoBoardScorer.__name__ = "Lego_" + "_".join(p.body for p in placements)
     return LegoBoardScorer
+
+
+HOLD_TARGET_TOL_M = 0.010   # <= 10 mm (~1.25 studs) XY error counts as reaching the target spot (reward = 1.0)
+HOLD_DWELL_S = 0.25         # dwell within HOLD_TARGET_TOL_M before triggering early SUCCESS termination
+
+
+def lego_hold_scorer(placement: LegoPlacement) -> type[DenseScorer]:
+    """Distance-only scorer for held-brick coordinate-following evals (``lego_hold`` tier).
+
+    The arm starts already holding ``placement.body`` and runs the single ``move <piece> to ...`` subtask.
+    Both ``reward`` and ``dense`` equal the best normalized XY closeness to the target stud slot in ``[0, 1]``
+    (``0.0`` = no closer than the start pose, ``1.0`` = reached within ``HOLD_TARGET_TOL_M`` = 10 mm).
+    """
+
+    class LegoHoldScorer(DenseScorer):
+        STAGES = [("at_target", 1.0, 0)]
+        PLACEMENTS = (placement,)
+
+        def _setup(self) -> None:
+            m = self.model
+            self.body = m.body(placement.body).id
+            self.board = m.body("lego_board").id
+            self.slot_x, self.slot_y, self.expected_z, self.slot_yaw_rad, self.yaw_period_rad = placement.slot_geometry()
+
+        def _reset(self) -> None:
+            super()._reset()
+            self.d0: float | None = None
+            self.min_xy_err = float("inf")
+            self.min_3d_err = float("inf")
+            self.end_xy_err = float("inf")
+            self.yaw_err_at_min_deg = 0.0
+            self.brick_xy_at_min: list[float] = [0.0, 0.0]
+            self.brick_xy_end: list[float] = [0.0, 0.0]
+            self.dwell_since: float | None = None
+            self.dropped = False
+            self.carried_s = 0.0
+            self.last_t: float | None = None
+
+        def _predicates(self) -> dict[str, bool]:
+            d = self.data
+            p = d.xpos[self.body]
+            Rb = d.xmat[self.board].reshape(3, 3)
+            Rp = d.xmat[self.body].reshape(3, 3)
+            rel = Rb.T @ (p - d.xpos[self.board])
+            xy_err = float(np.hypot(rel[0] - self.slot_x, rel[1] - self.slot_y))
+            d3_err = float(np.linalg.norm([rel[0] - self.slot_x, rel[1] - self.slot_y, rel[2] - self.expected_z]))
+            if self.d0 is None:
+                self.d0 = max(xy_err, HOLD_TARGET_TOL_M + 0.01)
+
+            rel_R = Rb.T @ Rp
+            brick_yaw = float(np.arctan2(rel_R[1, 0], rel_R[0, 0]))
+            yaw_err_deg = _periodic_angle_err_deg(brick_yaw - self.slot_yaw_rad, self.yaw_period_rad)
+
+            touching = self.touching(self.body)
+            contact = bool(touching & set(self.tips))
+            t = self.t
+            dt = 0.0 if self.last_t is None else max(0.0, t - self.last_t)
+            self.last_t = t
+            if contact:
+                self.carried_s += dt
+            elif xy_err > AT_TARGET_XY_M:
+                self.dropped = True
+
+            self.end_xy_err = xy_err
+            self.brick_xy_end = [round(float(rel[0]) * 1e3, 1), round(float(rel[1]) * 1e3, 1)]
+            if xy_err < self.min_xy_err:
+                self.min_xy_err = xy_err
+                self.min_3d_err = d3_err
+                self.yaw_err_at_min_deg = yaw_err_deg
+                self.brick_xy_at_min = list(self.brick_xy_end)
+
+            closeness = float(np.clip(1.0 - max(0.0, xy_err - HOLD_TARGET_TOL_M) / max(self.d0 - HOLD_TARGET_TOL_M, 0.01), 0.0, 1.0))
+            self.progress = {"at_target": closeness}
+            self.frozen = False
+
+            if xy_err <= HOLD_TARGET_TOL_M:
+                if self.dwell_since is None:
+                    self.dwell_since = t
+            else:
+                self.dwell_since = None
+            reached = self.dwell_since is not None and (t - self.dwell_since) >= HOLD_DWELL_S
+            return {"at_target": reached}
+
+        def poll(self) -> int:
+            cursor = super().poll()
+            # Reward is purely how close the brick got to the target spot (in [0, 1], 1.0 at <= HOLD_TARGET_TOL_M).
+            self.reward = round(float(self.dense), 4)
+            return cursor
+
+        def extra(self) -> dict:
+            return dict(
+                start_xy_err_mm=round(float(self.d0 or 0.0) * 1e3, 1),
+                min_xy_err_mm=round(float(self.min_xy_err) * 1e3, 1) if np.isfinite(self.min_xy_err) else None,
+                end_xy_err_mm=round(float(self.end_xy_err) * 1e3, 1) if np.isfinite(self.end_xy_err) else None,
+                min_3d_err_mm=round(float(self.min_3d_err) * 1e3, 1) if np.isfinite(self.min_3d_err) else None,
+                yaw_err_at_min_deg=round(float(self.yaw_err_at_min_deg), 1),
+                target_board_xy_mm=[round(self.slot_x * 1e3, 1), round(self.slot_y * 1e3, 1)],
+                brick_xy_at_min_board_mm=self.brick_xy_at_min,
+                brick_xy_end_board_mm=self.brick_xy_end,
+                dropped=self.dropped,
+                carried_time_s=round(self.carried_s, 2),
+            )
+
+    LegoHoldScorer.__name__ = f"LegoHold_{placement.body}"
+    return LegoHoldScorer

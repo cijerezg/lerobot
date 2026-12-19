@@ -127,6 +127,7 @@ class RebotB601Sim(Robot):
         self.subtask_scorer: TaskScorer | None = None
         self.step_reward: StepReward | None = None
         self._start_deg: np.ndarray | None = None
+        self._start_qpos_deg: np.ndarray | None = None
         self._start_vel: np.ndarray | None = None
         self._backgrounds: dict[str, np.ndarray] = {}
 
@@ -172,6 +173,10 @@ class RebotB601Sim(Robot):
         # scripts/sim_builders/tube_peg/build_tube_starts.py). None = every episode starts at the park pose.
         start = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_NUMERIC, "start_deg")
         self._start_deg = None if start < 0 else self.model.numeric_data[self.model.numeric_adr[start] :][: len(self.motor_names)].copy()
+        # Optional initial qpos override (<numeric name="start_qpos_deg">): e.g. held-brick starts open the fingers
+        # slightly on tick 0 to avoid overlapping the brick while ctrl=start_deg immediately pinches it during settle.
+        start_qpos = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_NUMERIC, "start_qpos_deg")
+        self._start_qpos_deg = None if start_qpos < 0 else self.model.numeric_data[self.model.numeric_adr[start_qpos] :][: len(self.motor_names)].copy()
         # ... and may carry the arm's velocity there (<numeric name="start_vel">, deg/s per motor;
         # scripts/sim_builders/small_objects/build_small_starts.py): the episode starts with the arm moving through the start pose.
         vel = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_NUMERIC, "start_vel")
@@ -212,8 +217,8 @@ class RebotB601Sim(Robot):
             self._ctrl_deg = self._start_deg.copy()
         if self._start_vel is not None:
             self._ctrl_deg = self._start_deg - self._start_vel * START_RUN_IN_S
-        self._qpos_robot()[:] = to_qpos(self._ctrl_deg + self._zero_deg)
-        self.data.ctrl[:] = self._qpos_robot()
+        self._qpos_robot()[:] = to_qpos((self._start_qpos_deg if self._start_qpos_deg is not None else self._ctrl_deg) + self._zero_deg)
+        self.data.ctrl[:] = to_qpos(self._ctrl_deg + self._zero_deg)
         self._vel_deg = np.zeros(len(self.motor_names))
         mujoco.mj_forward(self.model, self.data)
         # let the objects settle (neighbours placed from the image overlap by a few mm and push apart) before the start
