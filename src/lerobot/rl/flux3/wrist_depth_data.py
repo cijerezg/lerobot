@@ -1,8 +1,16 @@
-"""Causal per-root wrist depth loader and compact 52x52 tool-frame cache for ``flux3_rl``."""
+"""Causal per-root wrist depth loader and cache for ``flux3_rl``.
+
+Supports both:
+* ``rope_stem`` mode: disk-backed ``np.memmap`` ``uint16`` frames ``[N_pngs, ch * 32, cw * 32]`` sampled via
+  exact PyTorch nearest-neighbor indices from the native D405 PNGs (0 GB pinned RAM, exact 0.1 mm precision)
+  plus ``orig_hw`` metadata and ``depth_window_rows`` for multi-snapshot lookbacks (e.g. ``[-2, -1, 0]`` s).
+* ``legacy`` mode: compact ``52x52x4`` ``float16`` tool-frame grid cache.
+"""
 
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -15,7 +23,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from lerobot.policies.flux3.wrist_depth import fine_tool_grid, wrist_camera_grid
+from lerobot.policies.flux3.wrist_depth import PATCH_PIXELS, fine_tool_grid, wrist_camera_grid
 
 DEFAULT_CACHE_DIR = "outputs/cache/flux3_wrist_depth_v1"
 MAX_CAUSAL_GAP_FRAMES = 6  # <=200 ms at 30 Hz (10 Hz depth_stride=3 has nominal gap 0..2)
@@ -81,6 +89,47 @@ def load_causal_wrist_depth_png(
     return img
 
 
+def load_causal_wrist_depth_window(
+    root: str | Path,
+    episode_index: int,
+    frame_index: int,
+    offsets_frames: Sequence[int],
+    *,
+    depth_role: str = "wrist",
+    max_gap: int = MAX_CAUSAL_GAP_FRAMES,
+) -> np.ndarray:
+    """Read ``[len(offsets_frames), H, W]`` uint16 causal wrist depth PNGs at ``max(frame_index + off, 0)``."""
+    return np.stack(
+        [
+            load_causal_wrist_depth_png(
+                root,
+                episode_index,
+                max(int(frame_index) + int(off), 0),
+                depth_role=depth_role,
+                max_gap=max_gap,
+            )
+            for off in offsets_frames
+        ],
+        axis=0,
+    )
+
+
+def depth_window_rows(
+    frame_to_row: np.ndarray,
+    episodes: np.ndarray,
+    offsets_frames: Sequence[int],
+) -> np.ndarray:
+    """Build ``[N_frames, len(offsets_frames)]`` int32 depth row indices clipped to each episode's bounds."""
+    starts = np.flatnonzero(np.diff(episodes, prepend=episodes[0] - 1))
+    ends = np.append(starts[1:], len(episodes)) - 1
+    lengths = ends - starts + 1
+    first = np.repeat(starts, lengths)
+    last = np.repeat(ends, lengths)
+    idx = np.arange(len(frame_to_row), dtype=np.int64)[:, None] + np.asarray(offsets_frames, dtype=np.int64)[None, :]
+    clipped = np.clip(idx, first[:, None], last[:, None])
+    return frame_to_row[clipped].astype(np.int32, copy=False)
+
+
 def _read_png_path(path: str) -> np.ndarray:
     img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
     if img is None:
@@ -88,22 +137,136 @@ def _read_png_path(path: str) -> np.ndarray:
     return img
 
 
+def _collect_root_depth_pngs(root_path: Path, df: pd.DataFrame, role: str) -> tuple[list[str], np.ndarray]:
+    episodes = df["episode_index"].to_numpy(dtype=np.int64)
+    frames = df["frame_index"].to_numpy(dtype=np.int64)
+    png_paths: list[str] = []
+    frame_to_row = np.empty(len(df), dtype=np.int32)
+    for ep in np.unique(episodes).tolist():
+        recorded = episode_depth_frames(root_path, role, int(ep))
+        rec_arr = np.asarray(recorded, dtype=np.int64)
+        mask = episodes == ep
+        ep_frames = frames[mask]
+        pos = np.searchsorted(rec_arr, ep_frames, side="right") - 1
+        pos = np.maximum(pos, 0)
+        gaps = np.abs(ep_frames - rec_arr[pos])
+        max_gap_found = int(gaps.max()) if len(gaps) else 0
+        if max_gap_found > MAX_CAUSAL_GAP_FRAMES:
+            bad = int(ep_frames[int(gaps.argmax())])
+            raise FileNotFoundError(
+                f"{root_path} episode {ep}: frame {bad} is {max_gap_found} frames from nearest causal depth PNG"
+            )
+        base_row = len(png_paths)
+        ep_dir = root_path / "depth" / f"{role}.depth" / f"episode-{int(ep):06d}"
+        png_paths.extend(str(ep_dir / f"frame-{fr:06d}.png") for fr in recorded)
+        frame_to_row[mask] = (base_row + pos).astype(np.int32)
+    return png_paths, frame_to_row
+
+
 def _cache_signature(df: pd.DataFrame, policy_cfg, coarse_hw: tuple[int, int]) -> str:
-    payload = {
-        "v": 1,
-        "n_frames": int(len(df)),
-        "ep_sum": int(df["episode_index"].to_numpy(dtype=np.int64).sum()),
-        "fr_sum": int(df["frame_index"].to_numpy(dtype=np.int64).sum()),
-        "coarse_hw": list(coarse_hw),
-        "subgrid": int(policy_cfg.wrist_depth_subgrid),
-        "z_min_m": round(float(policy_cfg.wrist_depth_z_min_m), 6),
-        "z_max_m": round(float(policy_cfg.wrist_depth_z_max_m), 6),
-        "intrinsics": [round(float(x), 5) for x in policy_cfg.wrist_depth_intrinsics],
-        "cam_to_tool_r": [[round(float(x), 6) for x in row] for row in policy_cfg.wrist_depth_cam_to_tool_r],
-        "cam_to_tool_t": [round(float(x), 6) for x in policy_cfg.wrist_depth_cam_to_tool_t],
-    }
+    mode = str(getattr(policy_cfg, "wrist_depth_mode", "legacy"))
+    if mode == "rope_stem":
+        payload = {
+            "v": 2,
+            "mode": "rope_stem",
+            "n_frames": int(len(df)),
+            "ep_sum": int(df["episode_index"].to_numpy(dtype=np.int64).sum()),
+            "fr_sum": int(df["frame_index"].to_numpy(dtype=np.int64).sum()),
+            "px_hw": [int(coarse_hw[0] * PATCH_PIXELS), int(coarse_hw[1] * PATCH_PIXELS)],
+        }
+    else:
+        payload = {
+            "v": 1,
+            "n_frames": int(len(df)),
+            "ep_sum": int(df["episode_index"].to_numpy(dtype=np.int64).sum()),
+            "fr_sum": int(df["frame_index"].to_numpy(dtype=np.int64).sum()),
+            "coarse_hw": list(coarse_hw),
+            "subgrid": int(policy_cfg.wrist_depth_subgrid),
+            "z_min_m": round(float(policy_cfg.wrist_depth_z_min_m), 6),
+            "z_max_m": round(float(policy_cfg.wrist_depth_z_max_m), 6),
+            "intrinsics": [round(float(x), 5) for x in policy_cfg.wrist_depth_intrinsics],
+            "cam_to_tool_r": [[round(float(x), 6) for x in row] for row in policy_cfg.wrist_depth_cam_to_tool_r],
+            "cam_to_tool_t": [round(float(x), 6) for x in policy_cfg.wrist_depth_cam_to_tool_t],
+        }
     raw = json.dumps(payload, sort_keys=True).encode("utf-8")
     return hashlib.sha1(raw).hexdigest()[:12]
+
+
+def load_or_build_root_depth_frames_cache(
+    root: str | Path,
+    policy_cfg,
+    *,
+    cache_dir: str | Path = DEFAULT_CACHE_DIR,
+    batch_size: int = 256,
+) -> tuple[np.memmap, np.ndarray, tuple[int, int]]:
+    """Return ``(frames_u16_memmap [N_pngs, px_h, px_w], frame_to_row [N_frames] int32, orig_hw)`` for ``rope_stem``."""
+    root_path = Path(root)
+    files = sorted(root_path.glob("data/*/*.parquet"))
+    df = (
+        pd.concat((pd.read_parquet(f, columns=["index", "episode_index", "frame_index"]) for f in files))
+        .sort_values("index")
+        .reset_index(drop=True)
+    )
+    ch, cw, _ = wrist_camera_grid(policy_cfg)
+    coarse_hw = (ch, cw)
+    px_h, px_w = ch * PATCH_PIXELS, cw * PATCH_PIXELS
+    sig = _cache_signature(df, policy_cfg, coarse_hw)
+    out_dir = Path(cache_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = out_dir / f"{root_path.name}_frames_{sig}.npz"
+    mmap_path = out_dir / f"{root_path.name}_frames_{sig}.u16.bin"
+
+    if meta_path.is_file() and mmap_path.is_file():
+        with np.load(meta_path) as meta:
+            frame_to_row = meta["frame_to_row"].astype(np.int32, copy=False)
+            n_pngs = int(meta["n_pngs"])
+            orig_hw_arr = meta["orig_hw"]
+            orig_hw = (int(orig_hw_arr[0]), int(orig_hw_arr[1]))
+        expected_bytes = n_pngs * px_h * px_w * 2
+        if len(frame_to_row) == len(df) and mmap_path.stat().st_size == expected_bytes:
+            mmap = np.memmap(mmap_path, dtype=np.uint16, mode="r", shape=(n_pngs, px_h, px_w))
+            logging.info(
+                f"[FLUX3_DEPTH] Loaded wrist depth memmap {mmap_path.name}: "
+                f"{n_pngs} PNGs ({expected_bytes / 1e6:.1f} MB, orig_hw={orig_hw})"
+            )
+            return mmap, frame_to_row, orig_hw
+
+    role = wrist_depth_role(policy_cfg)
+    png_paths, frame_to_row = _collect_root_depth_pngs(root_path, df, role)
+    n_pngs = len(png_paths)
+    first_img = _read_png_path(png_paths[0])
+    src_h, src_w = int(first_img.shape[0]), int(first_img.shape[1])
+    v_idx = (np.arange(px_h, dtype=np.int64) * src_h) // px_h
+    u_idx = (np.arange(px_w, dtype=np.int64) * src_w) // px_w
+
+    tmp_mmap_path = out_dir / f".{mmap_path.name}.pid{os.getpid()}.tmp"
+    tmp_meta_path = out_dir / f".{meta_path.stem}.pid{os.getpid()}.npz"
+    logging.info(
+        f"[FLUX3_DEPTH] Building wrist depth memmap for {root_path.name} "
+        f"({n_pngs} PNGs, {src_h}x{src_w} -> {px_h}x{px_w} uint16)..."
+    )
+    mmap_w = np.memmap(tmp_mmap_path, dtype=np.uint16, mode="w+", shape=(n_pngs, px_h, px_w))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for start in range(0, n_pngs, batch_size):
+            end = min(start + batch_size, n_pngs)
+            imgs = list(pool.map(_read_png_path, png_paths[start:end]))
+            stacked = np.stack(imgs, axis=0)
+            mmap_w[start:end] = stacked[:, v_idx[:, None], u_idx[None, :]]
+    mmap_w.flush()
+    del mmap_w
+    np.savez(
+        tmp_meta_path,
+        frame_to_row=frame_to_row,
+        n_pngs=np.int64(n_pngs),
+        orig_hw=np.asarray([src_h, src_w], dtype=np.int32),
+    )
+    os.replace(tmp_mmap_path, mmap_path)
+    os.replace(tmp_meta_path, meta_path)
+    mmap = np.memmap(mmap_path, dtype=np.uint16, mode="r", shape=(n_pngs, px_h, px_w))
+    logging.info(
+        f"[FLUX3_DEPTH] Saved {mmap_path.name} ({mmap.nbytes / 1e6:.1f} MB)"
+    )
+    return mmap, frame_to_row, (src_h, src_w)
 
 
 def load_or_build_root_depth_cache(
@@ -114,7 +277,7 @@ def load_or_build_root_depth_cache(
     device: str | torch.device | None = None,
     batch_size: int = 256,
 ) -> tuple[torch.Tensor, np.ndarray]:
-    """Return ``(grids_fp16 [N_pngs, fine_h, fine_w, 4], frame_to_row [N_frames] int32)`` for ``root``."""
+    """Return ``(grids_fp16 [N_pngs, fine_h, fine_w, 4], frame_to_row [N_frames] int32)`` for legacy depth."""
     root_path = Path(root)
     files = sorted(root_path.glob("data/*/*.parquet"))
     df = (
@@ -141,29 +304,7 @@ def load_or_build_root_depth_cache(
             return grids, frame_to_row
 
     role = wrist_depth_role(policy_cfg)
-    episodes = df["episode_index"].to_numpy(dtype=np.int64)
-    frames = df["frame_index"].to_numpy(dtype=np.int64)
-
-    png_paths: list[str] = []
-    frame_to_row = np.empty(len(df), dtype=np.int32)
-    for ep in np.unique(episodes).tolist():
-        recorded = episode_depth_frames(root_path, role, int(ep))
-        rec_arr = np.asarray(recorded, dtype=np.int64)
-        mask = episodes == ep
-        ep_frames = frames[mask]
-        pos = np.searchsorted(rec_arr, ep_frames, side="right") - 1
-        pos = np.maximum(pos, 0)
-        gaps = np.abs(ep_frames - rec_arr[pos])
-        max_gap_found = int(gaps.max()) if len(gaps) else 0
-        if max_gap_found > MAX_CAUSAL_GAP_FRAMES:
-            bad = int(ep_frames[int(gaps.argmax())])
-            raise FileNotFoundError(
-                f"{root_path} episode {ep}: frame {bad} is {max_gap_found} frames from nearest causal depth PNG"
-            )
-        base_row = len(png_paths)
-        ep_dir = root_path / "depth" / f"{role}.depth" / f"episode-{int(ep):06d}"
-        png_paths.extend(str(ep_dir / f"frame-{fr:06d}.png") for fr in recorded)
-        frame_to_row[mask] = (base_row + pos).astype(np.int32)
+    png_paths, frame_to_row = _collect_root_depth_pngs(root_path, df, role)
 
     compute_dev = (
         torch.device(device)

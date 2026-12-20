@@ -67,12 +67,14 @@ from lerobot.policies.flux3.f3 import (
 )
 from lerobot.policies.flux3.processor_flux3 import PAST_ACTIONS
 from lerobot.policies.flux3.wrist_depth import (
+    WRIST_DEPTH_FRAMES,
     WRIST_DEPTH_GRID,
     fine_tool_grid,
     fold_wrist_depth_tokens,
     wrist_camera_grid,
     wrist_depth_ids,
     wrist_depth_observation_key,
+    wrist_depth_pointmap_tokens,
 )
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION, OBS_STATE
@@ -192,7 +194,8 @@ class Flux3Policy(PreTrainedPolicy):
             attn_mode=config.attn_mode,
             conditioning_channels=self.packer.conditioning_channels(config),
             depth_cond_in_dim=config.wrist_depth_in_dim,
-            split_cond_groups=3 if config.split_state_tokens else 1,
+            depth_cond_mode=config.wrist_depth_mode,
+            split_cond_groups=config.split_state_groups,
         )
 
     def _build_dit(self, config: Flux3Config) -> JointSingleSeq:
@@ -425,6 +428,8 @@ class Flux3Policy(PreTrainedPolicy):
                     fresh_depth_head_state_dict(
                         model.dit.depth_head.in_dim,
                         emb.shape[0],
+                        mode=model.dit.params.depth_cond_mode,
+                        num_heads=model.dit.params.num_heads,
                         seed=model.config.head_init_seed + 1,
                     )
                 )
@@ -540,33 +545,74 @@ class Flux3Policy(PreTrainedPolicy):
         *,
         apply_dropout: bool = True,
     ) -> dict[str, Tensor]:
-        """Fold near-field wrist depth into ``(len(idxs), H_w * W_w, D_depth)`` tokens + 4D RoPE ids."""
+        """Pack wrist depth snapshots into ``(len(idxs), N_depth, D_depth)`` tokens + 4D RoPE ids."""
         cfg = self.config
         if not cfg.use_wrist_depth:
             return {}
         ch, cw, _ = wrist_camera_grid(cfg)
         coarse_hw = (ch, cw)
-        if WRIST_DEPTH_GRID in batch:
-            grid = batch[WRIST_DEPTH_GRID][idxs].to(device=device)
-        else:
-            obs_key = wrist_depth_observation_key(cfg)
-            if obs_key not in batch:
-                have = sorted(k for k in batch if isinstance(k, str) and "depth" in k)
-                raise KeyError(
-                    f"use_wrist_depth=True requires {WRIST_DEPTH_GRID!r} or {obs_key!r} in batch; depth keys: {have}"
-                )
-            raw = torch.as_tensor(batch[obs_key])[idxs].to(device=device)
-            grid = fine_tool_grid(
-                raw,
+        if cfg.wrist_depth_mode == "rope_stem":
+            orig_hw_raw = batch.get("observation.wrist_depth_orig_hw")
+            orig_hw: tuple[int, int] | None = None
+            if orig_hw_raw is not None:
+                vals = orig_hw_raw[0] if isinstance(orig_hw_raw, Tensor) and orig_hw_raw.ndim == 2 else orig_hw_raw
+                orig_hw = (int(vals[0]), int(vals[1]))
+            if WRIST_DEPTH_FRAMES in batch:
+                raw_frames = torch.as_tensor(batch[WRIST_DEPTH_FRAMES])[idxs].to(device=device)
+            else:
+                obs_key = wrist_depth_observation_key(cfg)
+                if obs_key not in batch:
+                    have = sorted(k for k in batch if isinstance(k, str) and "depth" in k)
+                    raise KeyError(
+                        f"use_wrist_depth=True requires {WRIST_DEPTH_FRAMES!r} or {obs_key!r} in batch; depth keys: {have}"
+                    )
+                cur = torch.as_tensor(batch[obs_key])[idxs].to(device=device)
+                if cur.ndim == 2:
+                    cur = cur.unsqueeze(0)
+                role = cfg.wrist_depth_camera.rsplit(".", 1)[-1]
+                hist_key = f"history.depth.{role}.depth"
+                if hist_key in batch and (cur.ndim == 3 or (cur.ndim == 4 and cur.shape[1] == 1)):
+                    cur_3d = cur.squeeze(1) if cur.ndim == 4 else cur
+                    hist = torch.as_tensor(batch[hist_key])[idxs].to(device=device)
+                    if hist.ndim == 5 and hist.shape[2] == 1:
+                        hist = hist.squeeze(2)
+                    raw_frames = torch.cat([hist, cur_3d[:, None]], dim=1)
+                else:
+                    raw_frames = cur
+            tokens = wrist_depth_pointmap_tokens(
+                raw_frames,
                 coarse_hw=coarse_hw,
-                subgrid=cfg.wrist_depth_subgrid,
+                n_depth_steps=cfg.n_wrist_depth_steps,
                 z_min_m=cfg.wrist_depth_z_min_m,
                 z_max_m=cfg.wrist_depth_z_max_m,
+                log_scale_m=cfg.wrist_depth_log_scale_m,
                 intrinsics=cfg.wrist_depth_intrinsics,
                 cam_to_tool_r=cfg.wrist_depth_cam_to_tool_r,
                 cam_to_tool_t=cfg.wrist_depth_cam_to_tool_t,
+                orig_hw=orig_hw,
             )
-        tokens = fold_wrist_depth_tokens(grid, coarse_hw=coarse_hw, subgrid=cfg.wrist_depth_subgrid)
+        else:
+            if WRIST_DEPTH_GRID in batch:
+                grid = batch[WRIST_DEPTH_GRID][idxs].to(device=device)
+            else:
+                obs_key = wrist_depth_observation_key(cfg)
+                if obs_key not in batch:
+                    have = sorted(k for k in batch if isinstance(k, str) and "depth" in k)
+                    raise KeyError(
+                        f"use_wrist_depth=True requires {WRIST_DEPTH_GRID!r} or {obs_key!r} in batch; depth keys: {have}"
+                    )
+                raw = torch.as_tensor(batch[obs_key])[idxs].to(device=device)
+                grid = fine_tool_grid(
+                    raw,
+                    coarse_hw=coarse_hw,
+                    subgrid=cfg.wrist_depth_subgrid,
+                    z_min_m=cfg.wrist_depth_z_min_m,
+                    z_max_m=cfg.wrist_depth_z_max_m,
+                    intrinsics=cfg.wrist_depth_intrinsics,
+                    cam_to_tool_r=cfg.wrist_depth_cam_to_tool_r,
+                    cam_to_tool_t=cfg.wrist_depth_cam_to_tool_t,
+                )
+            tokens = fold_wrist_depth_tokens(grid, coarse_hw=coarse_hw, subgrid=cfg.wrist_depth_subgrid)
         if apply_dropout and self.training and cfg.wrist_depth_dropout > 0.0:
             keep = (torch.rand((len(idxs), 1, 1), device=device) >= cfg.wrist_depth_dropout).to(tokens.dtype)
             tokens = tokens * keep

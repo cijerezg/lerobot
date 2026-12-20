@@ -183,8 +183,9 @@ class _RootWindowCache:
             delta_timestamps={cam: times for cam in cameras},
             video_backend=self._video_backend,
         )
-        table = self._windows.read_frames(root)
-        all_states = self._windows.states(table)
+        inc_vel = bool(getattr(cfg, "include_velocity", True))
+        table = self._windows.read_frames(root, include_velocity=inc_vel)
+        all_states = self._windows.states(table, include_velocity=inc_vel)
         states = self._windows.windows(all_states, table, cfg.obs_offsets)
         raw_actions = np.stack(table[self._action_key]).astype(np.float32)
         commands = self._windows.windows(raw_actions, table, range(-cfg.n_obs_steps, 0))
@@ -193,6 +194,8 @@ class _RootWindowCache:
         speeds = self._windows.speed_levels(root, len(table))
         has_quality = (root / "meta/quality_high.parquet").exists()
         qualities = self._windows.quality_high(root, len(table)) if has_quality else None
+        has_motion = (root / "meta/motion_level.parquet").exists()
+        motions = self._windows.motion_levels(root, len(table)) if has_motion else None
         subtask_file = root / "meta/subtask_windows.json"
         steps = (
             [
@@ -212,6 +215,7 @@ class _RootWindowCache:
             "measured_chunks": measured_chunks,
             "speeds": speeds,
             "qualities": qualities,
+            "motions": motions,
             "steps": steps,
         }
         self._entries[key] = entry
@@ -521,8 +525,12 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
     from lerobot.policies.flux3.f3 import packing, sampling
     from lerobot.policies.flux3.wrist_depth import wrist_depth_observation_key
     from lerobot.rl.flux3.inference import COMMAND_HISTORY
-    from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS, render_caption
-    from lerobot.rl.flux3.wrist_depth_data import load_causal_wrist_depth_png, wrist_depth_role
+    from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, SPEED_LEVELS, render_caption
+    from lerobot.rl.flux3.wrist_depth_data import (
+        load_causal_wrist_depth_png,
+        load_causal_wrist_depth_window,
+        wrist_depth_role,
+    )
     from lerobot.utils.action_smoothing import apply_butterworth_filter
     from lerobot.utils.constants import OBS_STATE
 
@@ -630,9 +638,19 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
                     base_batch[OBS_STATE] = torch.as_tensor(entry["states"][global_idx])[None]
                     base_batch[COMMAND_HISTORY] = torch.as_tensor(entry["commands"][global_idx])[None]
                     if getattr(policy_cfg, "use_wrist_depth", False):
-                        raw_d = load_causal_wrist_depth_png(
-                            root_path, int(ep_idx), int(fr_idx), depth_role=wrist_depth_role(policy_cfg)
-                        )
+                        role = wrist_depth_role(policy_cfg)
+                        if policy_cfg.n_wrist_depth_steps > 1:
+                            raw_d = load_causal_wrist_depth_window(
+                                root_path,
+                                int(ep_idx),
+                                int(fr_idx),
+                                policy_cfg.wrist_depth_offsets,
+                                depth_role=role,
+                            )
+                        else:
+                            raw_d = load_causal_wrist_depth_png(
+                                root_path, int(ep_idx), int(fr_idx), depth_role=role
+                            )
                         base_batch[wrist_depth_observation_key(policy_cfg)] = torch.from_numpy(
                             raw_d.astype(np.float32)
                         )[None]
@@ -662,10 +680,21 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
 
                     inc_qual = bool(getattr(policy_cfg, "caption_include_quality", False))
                     inc_spd = bool(getattr(policy_cfg, "caption_include_speed", True))
+                    inc_mot = bool(getattr(policy_cfg, "caption_include_motion", False))
                     qual_arr = entry["qualities"]
                     qual_val = (
                         (bool(qual_arr[global_idx]) if qual_arr is not None else True)
                         if inc_qual
+                        else None
+                    )
+                    mot_arr = entry.get("motions")
+                    mot_val = (
+                        (
+                            MOTION_LEVELS[int(mot_arr[global_idx])]
+                            if (mot_arr is not None and 0 <= int(mot_arr[global_idx]) < len(MOTION_LEVELS))
+                            else str(getattr(policy_cfg, "eval_motion", "neutral"))
+                        )
+                        if inc_mot
                         else None
                     )
                     for mistake_flag in mistake_flags:
@@ -676,6 +705,7 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
                             speed_str,
                             quality_high=qual_val,
                             include_speed=inc_spd,
+                            motion=mot_val,
                         )
                         batch = dict(base_batch)
                         batch["task"] = [caption]

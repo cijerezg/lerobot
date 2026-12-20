@@ -15,15 +15,24 @@ from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.optim.schedulers import FrozenWarmupConstantSchedulerConfig
 from lerobot.policies.flux3 import Flux3Config, Flux3Policy
 from lerobot.policies.flux3.wrist_depth import (
+    WRIST_DEPTH_FRAMES,
     WRIST_DEPTH_GRID,
+    WristDepthRoPEStem,
     fine_tool_grid,
     fold_wrist_depth_tokens,
     wrist_depth_feature_dim,
     wrist_depth_ids,
     wrist_depth_observation_key,
+    wrist_depth_pointmap_tokens,
 )
 from lerobot.rl.flux3.inference import Flux3RuntimePolicy
-from lerobot.rl.flux3.wrist_depth_data import load_causal_wrist_depth_png, load_or_build_root_depth_cache
+from lerobot.rl.flux3.wrist_depth_data import (
+    depth_window_rows,
+    load_causal_wrist_depth_png,
+    load_causal_wrist_depth_window,
+    load_or_build_root_depth_cache,
+    load_or_build_root_depth_frames_cache,
+)
 from lerobot.utils.constants import ACTION, OBS_STATE
 from tests.policies.flux3.helpers import TINY_DIT, TaskVideoVAE
 
@@ -241,4 +250,199 @@ def test_two_stage_head_soft_rewarm_schedule():
     # Step 250..1200: unified 5e-5, then linear cooldown to 0.
     assert abs(lrs[1000][0] - 5e-5) < 1e-10 and abs(lrs[1000][1] - 5e-5) < 1e-10
     assert lrs[1399][0] < 5e-7 and lrs[1399][1] < 5e-7
+
+
+def test_rope_stem_pointmap_commutes_with_native_rays_and_caches_multi_offset_windows(
+    fake_text_encoder, patch_vae, tmp_path: Path
+):
+    # 1. Verify signed-log fingertip scaling + nearest-neighbor resize commutativity + far/zero gating.
+    depth = torch.zeros((2, 3, 480, 640), dtype=torch.uint16)
+    depth[0, 0] = 2000  # t=-2s: 200 mm
+    depth[0, 1] = 1000  # t=-1s: 100 mm
+    depth[0, 2] = 600   # t=0s:  60 mm (close to fingertips -> higher signed-log slope)
+    depth[1] = 4500     # > 250 mm max gate -> zeroed completely
+
+    tokens = wrist_depth_pointmap_tokens(
+        depth,
+        coarse_hw=(13, 13),
+        n_depth_steps=3,
+        z_min_m=0.04,
+        z_max_m=0.25,
+        log_scale_m=0.02,
+    )
+    assert tokens.shape == (2, 3 * 169, 4096)
+    assert torch.all(tokens[1] == 0.0)
+
+    # Unpack sample 0 channels: CHW (3, 169, 4, 32, 32) -> valid mask channel (idx 3) is 1.0 everywhere in [4, 25] cm
+    patches0 = tokens[0].view(3, 169, 4, 32, 32)
+    assert torch.all(patches0[:, :, 3] == 1.0)
+    assert torch.all(patches0[:, :, :3].abs() <= 1.0 + 1e-5)
+    # Signed-log compression gives larger per-cm change near fingertips (6 cm -> 10 cm) than far (16 cm -> 20 cm)
+    d_near = torch.tensor([[[[600]]], [[[1000]]]], dtype=torch.uint16).expand(2, 1, 480, 640)
+    d_far = torch.tensor([[[[1600]]], [[[2000]]]], dtype=torch.uint16).expand(2, 1, 480, 640)
+    tok_near = wrist_depth_pointmap_tokens(d_near, coarse_hw=(2, 2), log_scale_m=0.02).view(2, 4, 4, 32, 32)
+    tok_far = wrist_depth_pointmap_tokens(d_far, coarse_hw=(2, 2), log_scale_m=0.02).view(2, 4, 4, 32, 32)
+    delta_near = float((tok_near[1, :, :3] - tok_near[0, :, :3]).norm(dim=1).mean().item())
+    delta_far = float((tok_far[1, :, :3] - tok_far[0, :, :3]).norm(dim=1).mean().item())
+    assert delta_near > 1.8 * delta_far
+
+    # Pre-resized 416x416 frames with orig_hw=(480, 640) match raw 480x640 frames bit-for-bit!
+    resized_416 = torch.nn.functional.interpolate(
+        depth.float().view(6, 1, 480, 640), size=(416, 416), mode="nearest"
+    ).to(torch.uint16).view(2, 3, 416, 416)
+    tokens_from_cache = wrist_depth_pointmap_tokens(
+        resized_416,
+        coarse_hw=(13, 13),
+        n_depth_steps=3,
+        z_min_m=0.04,
+        z_max_m=0.25,
+        log_scale_m=0.02,
+        orig_hw=(480, 640),
+    )
+    assert torch.allclose(tokens, tokens_from_cache, atol=1e-6)
+
+    # 2. Multi-offset .u16.bin memmap cache + episode-clamped window lookup + causal probe loader.
+    root = tmp_path / "rope_depth_root"
+    (root / "data" / "chunk-000").mkdir(parents=True)
+    for ep, vals in ((0, {0: 800, 3: 1100, 6: 1500}), (1, {1: 950})):
+        ep_dir = root / "depth" / "wrist.depth" / f"episode-{ep:06d}"
+        ep_dir.mkdir(parents=True)
+        for f_idx, mm10 in vals.items():
+            cv2.imwrite(str(ep_dir / f"frame-{f_idx:06d}.png"), np.full((480, 640), mm10, dtype=np.uint16))
+    df = pd.DataFrame(
+        {
+            "index": list(range(10)),
+            "episode_index": [0] * 7 + [1] * 3,
+            "frame_index": list(range(7)) + list(range(3)),
+        }
+    )
+    df.to_parquet(root / "data" / "chunk-000" / "file-000.parquet")
+
+    cfg_cache = _two_cam_config(
+        canvas_hw=(416, 832),
+        use_wrist_depth=True,
+        wrist_depth_mode="rope_stem",
+        wrist_depth_offsets_frames=[-6, -3, 0],
+    )
+    mmap, frame_to_row, orig_hw = load_or_build_root_depth_frames_cache(root, cfg_cache, cache_dir=tmp_path / "dcache")
+    assert orig_hw == (480, 640)
+    assert mmap.shape == (4, 416, 416) and mmap.dtype == np.uint16
+    win_rows = depth_window_rows(frame_to_row, df["episode_index"].to_numpy(), [-6, -3, 0])
+    # At global index 6 (ep 0, frame 6), offsets [-6, -3, 0] -> frames [0, 3, 6] -> values [800, 1100, 1500]
+    assert [int(mmap[r, 0, 0]) for r in win_rows[6]] == [800, 1100, 1500]
+    # Episode 1 starts at global index 7: offsets [-6, -3, 0] at index 8 clamp inside episode 1 (never leak ep 0!)
+    assert [int(mmap[r, 0, 0]) for r in win_rows[8]] == [950, 950, 950]
+    causal_win = load_causal_wrist_depth_window(root, 0, 5, [-6, -3, 0])
+    assert causal_win.shape == (3, 480, 640)
+    assert [int(causal_win[i, 0, 0]) for i in range(3)] == [800, 800, 1100]
+
+    # 3. End-to-end WristDepthRoPEStem forward/backward + checkpoint save/reload with 14D [pos, torque] state.
+    cfg_rope = _two_cam_config(
+        input_features={
+            "observation.images.top": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
+            "observation.images.wrist": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(14,)),
+        },
+        normalization_stats={
+            "state": {"q01": [-2.0] * 14, "q99": [2.0] * 14},
+            "action": {"q01": [[-1.0] * 7 for _ in range(20)], "q99": [[1.0] * 7 for _ in range(20)]},
+        },
+        n_obs_steps=4,
+        obs_offsets_frames=[-60, -30, -15, 0],
+        history_snapshots=3,
+        obs_stride=30,
+        camera_snapshot_offsets_frames={
+            "observation.images.top": [-60, -30, 0],
+            "observation.images.wrist": [-60, -30, 0],
+        },
+        split_state_tokens=True,
+        use_wrist_depth=True,
+        wrist_depth_mode="rope_stem",
+        wrist_depth_offsets_frames=[-60, -30, 0],
+        gradient_checkpointing=True,
+    )
+    policy = Flux3Policy(cfg_rope)
+    assert isinstance(policy.dit.depth_head, WristDepthRoPEStem)
+    ids = wrist_depth_ids(cfg_rope, batch_size=2, device=torch.device("cpu"))
+    assert ids.shape == (2, 3 * 4, 4)
+    assert sorted(set(ids[0, :, 0].tolist())) == [-200, -100, 0]
+
+    used_t = len(cfg_rope.image_obs_offsets) + len(range(0, cfg_rope.chunk_size, cfg_rope.future_video_stride))
+    batch = {
+        "task": ["The task is to build. The current step is push in brick. No mistakes are made. The speed is normal. The motion is down."] * 2,
+        "observation.images.top": torch.rand(2, used_t, 3, 64, 64),
+        "observation.images.wrist": torch.rand(2, used_t, 3, 64, 64),
+        OBS_STATE: torch.randn(2, 4, 14),
+        ACTION: torch.randn(2, 20, 7),
+        WRIST_DEPTH_FRAMES: torch.full((2, 3, 64, 64), 900, dtype=torch.int32),
+        "observation.wrist_depth_orig_hw": torch.tensor([64, 64], dtype=torch.int64),
+    }
+    policy.set_backbone_frozen(True)
+    policy.train()
+    loss, _ = policy(batch)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert policy.dit.depth_head.conv1.weight.grad.abs().max() > 0
+    assert policy.dit.depth_head.out_layer.weight.grad.abs().max() > 0
+
+    ckpt_dir = tmp_path / "rope_ckpt"
+    policy.save_pretrained(ckpt_dir)
+    rt = Flux3RuntimePolicy.from_pretrained(ckpt_dir, config=cfg_rope)
+    obs_only = {
+        "task": batch["task"],
+        "observation.images.top": batch["observation.images.top"][:, :3],
+        "observation.images.wrist": batch["observation.images.wrist"][:, :3],
+        OBS_STATE: batch[OBS_STATE],
+        "history.depth.wrist.depth": torch.full((2, 2, 64, 64), 1200.0),
+        "observation.depth.wrist": torch.full((2, 64, 64), 700.0),
+    }
+    pred = rt.predict_action_chunk(obs_only)
+    assert pred.shape == (2, 20, 7) and torch.isfinite(pred).all()
+
+    # 4. Empty sub-patches and whole-sample wrist_depth_dropout (all-zero depth frames) must never hit the
+    #    chained RMSNorm(0) singularity (which otherwise blows conv2.bias / conv1.bias grad norm to ~1e12).
+    cfg_drop = _two_cam_config(
+        input_features=cfg_rope.input_features,
+        normalization_stats=cfg_rope.normalization_stats,
+        n_obs_steps=4,
+        obs_offsets_frames=[-60, -30, -15, 0],
+        history_snapshots=3,
+        obs_stride=30,
+        camera_snapshot_offsets_frames=cfg_rope.camera_snapshot_offsets_frames,
+        split_state_tokens=True,
+        use_wrist_depth=True,
+        wrist_depth_mode="rope_stem",
+        wrist_depth_offsets_frames=[-60, -30, 0],
+        wrist_depth_dropout=0.5,
+        dtype=torch.bfloat16,
+    )
+    torch.manual_seed(0)
+    policy_drop = Flux3Policy(cfg_drop)
+    policy_drop.train()
+    sparse_and_empty = torch.zeros((4, 3, 64, 64), dtype=torch.int32)
+    sparse_and_empty[0, :, :16, :16] = 900  # mostly empty sub-patches
+    sparse_and_empty[1] = 0                  # 100% empty / out-of-range frame
+    sparse_and_empty[2] = 1100
+    sparse_and_empty[3, :, 16:48, :] = 800
+    batch_drop = {
+        "task": batch["task"] * 2,
+        "observation.images.top": torch.rand(4, used_t, 3, 64, 64),
+        "observation.images.wrist": torch.rand(4, used_t, 3, 64, 64),
+        OBS_STATE: torch.randn(4, 4, 14),
+        ACTION: torch.randn(4, 20, 7),
+        WRIST_DEPTH_FRAMES: sparse_and_empty,
+        "observation.wrist_depth_orig_hw": torch.tensor([64, 64], dtype=torch.int64),
+    }
+    opt_drop = torch.optim.AdamW(policy_drop.parameters(), lr=2e-4)
+    for _ in range(3):
+        opt_drop.zero_grad()
+        loss_d, _ = policy_drop(batch_drop)
+        loss_d.backward()
+        total_gn = float(torch.nn.utils.clip_grad_norm_(policy_drop.parameters(), float("inf")).item())
+        stem_gn = float(torch.nn.utils.clip_grad_norm_(policy_drop.dit.depth_head.parameters(), float("inf")).item())
+        assert np.isfinite(total_gn) and total_gn < 25.0, f"Unexpected total grad norm: {total_gn}"
+        assert np.isfinite(stem_gn) and stem_gn < 5.0, f"Unexpected depth stem grad norm: {stem_gn}"
+        opt_drop.step()
+
+
 

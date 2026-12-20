@@ -30,9 +30,23 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from lerobot.annotation.rebot.motion_labels import motion_phrase
+
 from .easy_tasks import body_surface_distance
 from .scorer import TaskScorer
 from .twin_tasks import APPROACH_M, CONTACT_WINDOW, DESK_X, DESK_Y, DROP_LIFT_M, REST_S, REST_SPEED, DenseScorer
+
+
+def _oracle_motion_from_delta(delta_xyz: np.ndarray, min_axis_m: float = 0.018, min_share: float = 0.30) -> str:
+    """Convert a 3D world-frame displacement (m, +X=FB, +Y=LR, +Z=UD) into a rubric section 3.1 motion phrase."""
+    norm = float(np.linalg.norm(delta_xyz))
+    if norm < 1e-6:
+        return "neutral"
+    signs = [
+        (1 if float(d) > 0 else -1) if (abs(float(d)) >= min_axis_m and abs(float(d)) / norm >= min_share) else 0
+        for d in delta_xyz[:3]
+    ]
+    return motion_phrase(signs)
 
 PITCH = 0.008
 BOARD_NX = 16
@@ -410,6 +424,36 @@ def lego_board_scorer(placements: tuple[LegoPlacement, ...]) -> type[DenseScorer
                 drops=sum(l.drops for l in self.ladders),
             )
 
+        def motion_oracle(self) -> str:
+            """Sim motion oracle matching annotation_rubric.md section 3.1 for the active subtask."""
+            if self.cursor >= 5 * n:
+                return "up"
+            piece_idx = min(max(self.cursor // 5, 0), n - 1)
+            phase = self.cursor % 5
+            lad = self.ladders[piece_idx]
+            d = self.data
+            mid = self.midpoint()
+            brick_p = d.xpos[lad.body]
+            Rb = d.xmat[lad.board].reshape(3, 3)
+            slot_world = d.xpos[lad.board] + Rb @ np.array([lad.slot_x, lad.slot_y, lad.expected_z])
+            if phase in (0, 1):  # approach / grasp
+                target = brick_p.copy()
+                if phase == 0 and np.hypot(target[0] - mid[0], target[1] - mid[1]) > 0.03:
+                    target[2] = max(target[2] + 0.025, mid[2])
+                return _oracle_motion_from_delta(target - mid)
+            if phase == 2:  # move to target studs
+                target = slot_world.copy()
+                if np.hypot(target[0] - brick_p[0], target[1] - brick_p[1]) > 0.025:
+                    target[2] += 0.015
+                return _oracle_motion_from_delta(target - brick_p)
+            if phase == 3:  # release
+                return "neutral"
+            # phase == 4: push in
+            above_top = slot_world + np.array([0.0, 0.0, BRICK_H * 0.5])
+            if np.hypot(above_top[0] - mid[0], above_top[1] - mid[1]) > 0.018:
+                return _oracle_motion_from_delta(above_top - mid)
+            return "down" if not lad.geom_seated else "neutral"
+
     LegoBoardScorer.__name__ = "Lego_" + "_".join(p.body for p in placements)
     return LegoBoardScorer
 
@@ -500,6 +544,13 @@ def lego_hold_scorer(placement: LegoPlacement) -> type[DenseScorer]:
             # Reward is purely how close the brick got to the target spot (in [0, 1], 1.0 at <= HOLD_TARGET_TOL_M).
             self.reward = round(float(self.dense), 4)
             return cursor
+
+        def motion_oracle(self) -> str:
+            d = self.data
+            brick_p = d.xpos[self.body]
+            Rb = d.xmat[self.board].reshape(3, 3)
+            slot_world = d.xpos[self.board] + Rb @ np.array([self.slot_x, self.slot_y, self.expected_z + 0.010])
+            return _oracle_motion_from_delta(slot_world - brick_p)
 
         def extra(self) -> dict:
             return dict(

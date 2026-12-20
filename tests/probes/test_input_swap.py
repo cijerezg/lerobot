@@ -199,3 +199,152 @@ def test_grouped_pairs_parse_summarize_and_render(tmp_path):
     assert manifest["title"] == "Input Swap"
     for fname in ("input_swap.png", "per_joint.png", "variance_shares.png", "anchors.png", "demo_gap.png", "state_follow.png", "index.json"):
         assert (tmp_path / fname).exists()
+
+
+def test_motion_index_column_fixed_when_excluded_and_swapped_when_included():
+    obs = {
+        **OBS,
+        "probe_complementary.motor_torque": torch.zeros(1, 4, 7),
+        "probe_complementary.command_history": torch.zeros(1, 4, 7),
+        "probe_complementary.motion_index": torch.tensor([[13]], dtype=torch.long),
+    }
+    donor = {
+        **{k: torch.ones_like(v) if v.dtype != torch.bool else v for k, v in obs.items()},
+        "probe_complementary.motion_index": torch.tensor([[22]], dtype=torch.long),
+    }
+
+    # Regression check for 000600 failure: motion_index stays fixed when motion is not in factors.
+    cube_4 = isw.cube_from_spec("state,image,depth,torque")
+    groups_4, fixed_4 = isw._factor_keys(obs, cube_4)
+    assert "probe_complementary.motion_index" in fixed_4
+    cell_all_4 = isw._cell(obs, donor, cube_4.all_donor, groups_4, fixed_4, cube_4)
+    assert int(cell_all_4["probe_complementary.motion_index"].item()) == 13
+
+    # 6-factor SIDQTM cube: motion_index belongs to M, and T+M tied readout / synergy works.
+    cube_6 = isw.cube_from_spec("state,image,depth,torque,subtask,motion")
+    assert cube_6.letters == "SIDQTM" and cube_6.n_cells == 64 and cube_6.has_tied_text_motion
+    assert cube_6.label(cube_6.tm_mask) == "T+M"
+    assert cube_6.tm_mask in cube_6.shown_cells()
+    groups_6, fixed_6 = isw._factor_keys(obs, cube_6)
+    assert groups_6["motion"] == ["probe_complementary.motion_index"]
+    assert "probe_complementary.motion_index" not in fixed_6
+    cell_m = isw._cell(obs, donor, cube_6.motion_bit, groups_6, fixed_6, cube_6)
+    assert int(cell_m["probe_complementary.motion_index"].item()) == 22
+    assert cell_m["observation.state"].sum() == 0
+
+
+def test_six_factor_tied_subtask_motion_synergy_and_rendering(tmp_path):
+    cube = isw.cube_from_spec("state,image,depth,torque,subtask,motion")
+    # Synthetic chunks where contradictory T-only and M-only barely move (0.02),
+    # while coherent T+M together steers strongly (0.50).
+    cells = np.zeros((cube.n_cells, 10, 7), dtype=np.float64)
+    for mask in range(cube.n_cells):
+        has_t = bool(mask & cube.text_bit)
+        has_m = bool(mask & cube.motion_bit)
+        if has_t and has_m:
+            cells[mask] += 0.50
+        elif has_t or has_m:
+            cells[mask] += 0.02
+        if mask & cube.bit("image"):
+            cells[mask] += 0.30
+
+    shares = isw._factorial_shares(cells, cube)
+    assert sum(v for k, v in shares.items() if k != "spread") == pytest.approx(1.0)
+    tm_inter = isw._tm_interaction_share(cells, cube)
+    assert tm_inter is not None and tm_inter > 0.15
+
+    rms = [float(isw._rms(cells[m] - cells[0])) for m in range(cube.n_cells)]
+    kinds = ("subtask", "motion")
+    rows = [
+        {
+            "donor_kind": "subtask",
+            "anchor": {"global_idx": 795, "episode": 0, "frame": 795},
+            "donor": {"global_idx": 1290, "episode": 0, "frame": 1290, "arm_gap_deg": 9.4, "gripper_gap": 20.0, "time_gap_s": 16.5},
+            "subtask": "push in white 2x6",
+            "donor_subtask": "approach white 2x4 east of the green board along long side",
+            "subtask_differs": True,
+            "motion": "right",
+            "donor_motion": "left",
+            "motion_differs": True,
+            "rms": rms,
+            "rms_vs_all_donor": [float(isw._rms(cells[m] - cells[cube.all_donor])) for m in range(cube.n_cells)],
+            "rms_abs_deg": [r * 10.0 for r in rms],
+            "per_joint": [isw._rms(cells[m] - cells[0], axis=0).tolist() for m in range(cube.n_cells)],
+            "per_step": [isw._rms(cells[m] - cells[0], axis=1).tolist() for m in range(cube.n_cells)],
+            "main_effect": isw._main_effects(cells, cube),
+            "shares": shares,
+            "tm_interaction": tm_inter,
+            "demo_gap": 0.65,
+            "reseed_distance": 0.08,
+            "state_follow": [0.5] * 10,
+        },
+        {
+            "donor_kind": "motion",
+            "anchor": {"global_idx": 795, "episode": 0, "frame": 795},
+            "donor": {"global_idx": 1224, "episode": 0, "frame": 1224, "arm_gap_deg": 7.1, "gripper_gap": 0.0, "time_gap_s": 14.3},
+            "subtask": "push in white 2x6",
+            "donor_subtask": "push in white 2x6",
+            "subtask_differs": False,
+            "motion": "right",
+            "donor_motion": "down",
+            "motion_differs": True,
+            "rms": [0.0 if (m == cube.text_bit) else r for m, r in enumerate(rms)],
+            "rms_vs_all_donor": [float(isw._rms(cells[m] - cells[cube.all_donor])) for m in range(cube.n_cells)],
+            "rms_abs_deg": [r * 10.0 for r in rms],
+            "per_joint": [isw._rms(cells[m] - cells[0], axis=0).tolist() for m in range(cube.n_cells)],
+            "per_step": [isw._rms(cells[m] - cells[0], axis=1).tolist() for m in range(cube.n_cells)],
+            "main_effect": isw._main_effects(cells, cube),
+            "shares": shares,
+            "tm_interaction": tm_inter,
+            "demo_gap": 0.40,
+            "reseed_distance": 0.08,
+            "state_follow": [0.5] * 10,
+        },
+    ]
+    summary = isw._summarize(rows, horizon=10, cube=cube, donor_kinds=kinds)
+    sub_head = summary["kinds"]["subtask"]["headline"]
+    assert sub_head["single_in_displacement"]["subtask"] == pytest.approx(0.02)
+    assert sub_head["single_in_displacement"]["motion"] == pytest.approx(0.02)
+    assert sub_head["single_in_displacement"]["subtask_motion"] == pytest.approx(0.50)
+    assert sub_head["tm_over_max_single"] == pytest.approx(25.0)
+    # Same-subtask motion pairs must not produce None interactions when subtask_differs_n == 0.
+    mot_head = summary["kinds"]["motion"]["headline"]
+    assert mot_head["interactions"] is not None
+
+    isw._render_distributions(rows, summary, str(tmp_path / "input_swap.png"), cube)
+    isw._render_per_joint(summary, [f"j{j}" for j in range(7)], str(tmp_path / "per_joint.png"), cube)
+    isw._render_shares(summary, str(tmp_path / "variance_shares.png"), cube)
+    isw._render_shares(summary, str(tmp_path / "effect_shares.png"), cube, squared=False)
+    notes = isw._pair_notes("subtask", "p50", rows[0]["subtask"], rows[0], cube, max_rows=14)
+    assert "tied T+M" in notes and "TM/max = 25.00x" in notes
+    manifest = isw._write_manifest(str(tmp_path), summary, [], cube)
+    metric_keys = {m["key"] for m in manifest["metrics"]}
+    assert "kinds.subtask.headline.single_in_displacement.subtask_motion" in metric_keys
+    assert "kinds.subtask.headline.tm_over_max_single" in metric_keys
+
+
+def test_val_loss_targeted_swap_pairs_include_subtask_motion_and_tied():
+    from lerobot.rl.flux3.val_loss import _parse_targeted_swap_pairs
+
+    spec = "subtask=795:1290,motion=795:1224,torque=1023:1128"
+    contrasts = _parse_targeted_swap_pairs(
+        spec,
+        n_frames=2937,
+        stride=1,
+        use_wrist_depth=True,
+        state_dim=14,
+        action_dim=7,
+        enabled_factors={"state", "image", "depth", "torque", "subtask", "motion"},
+        caption_include_motion=True,
+    )
+    assert (795, 1290, "subtask") in contrasts
+    assert (795, 1290, "subtask_motion") in contrasts
+    assert (795, 1224, "motion") in contrasts
+    assert (1023, 1128, "torque") in contrasts
+    # Multi-step causal wrist depth window [1, 3, H, W] extracts the current frame [H, W].
+    multi_depth = torch.arange(1, 1 + 3 * 4 * 5, dtype=torch.float32).reshape(1, 3, 4, 5)
+    img2d = isw._depth_image(multi_depth)
+    assert img2d.shape == (4, 5)
+    assert np.allclose(img2d, multi_depth[0, -1].numpy())
+
+

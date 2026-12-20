@@ -75,6 +75,7 @@ class JointSingleSeqParams:
     gate_type: str | None = None
     attn_mode: str = field(default_factory=_default_attn_mode)
     depth_cond_in_dim: int | None = None
+    depth_cond_mode: str = "legacy"
     split_cond_groups: dict[str, int] = field(default_factory=dict)
 
 
@@ -475,9 +476,14 @@ class JointSingleSeq(nn.Module):
         self.txt_in = nn.Linear(params.context_in_dim, params.hidden_size, bias=False)
         self.depth_head: nn.Module | None = None
         if params.depth_cond_in_dim is not None:
-            from ..wrist_depth import WristDepthHead
+            from ..wrist_depth import build_wrist_depth_module
 
-            self.depth_head = WristDepthHead(params.depth_cond_in_dim, params.hidden_size)
+            self.depth_head = build_wrist_depth_module(
+                params.depth_cond_in_dim,
+                params.hidden_size,
+                mode=params.depth_cond_mode,
+                num_heads=params.num_heads,
+            )
 
         self.time_in = MLPEmbedder(in_dim=256, hidden_dim=params.hidden_size, disable_bias=True)
         self.vector_in: nn.Module = (
@@ -727,12 +733,21 @@ class JointSingleSeq(nn.Module):
         if x_depth_cond is not None:
             if self.depth_head is None or x_depth_cond_ids is None:
                 raise ValueError("x_depth_cond requires depth_head and x_depth_cond_ids")
-            d_tok = self.depth_head(x_depth_cond)
+            d_pe = self.pe_embedder(x_depth_cond_ids)
+            if getattr(self.depth_head, "is_rope_stem", False):
+                d_tok = self.depth_head(
+                    x_depth_cond,
+                    x_depth_cond_ids,
+                    self.pe_embedder,
+                    pe_coarse=d_pe,
+                    run_block=self._run_block,
+                )
+            else:
+                d_tok = self.depth_head(x_depth_cond)
             n_d = d_tok.shape[1]
             d_mod = tuple(
                 self.depth_head.mod[i].view(1, 1, -1).expand(batch_size, n_d, -1).to(dtype) for i in range(3)
             )
-            d_pe = self.pe_embedder(x_depth_cond_ids)
             img = torch.cat([img, d_tok], dim=1)
             content_mod = tuple(torch.cat([content_mod[i], d_mod[i]], dim=1) for i in range(3))
             pe_content = torch.cat([pe_content, d_pe], dim=2)

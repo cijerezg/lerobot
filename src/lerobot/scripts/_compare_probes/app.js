@@ -65,7 +65,7 @@ const RULES={
  input_swap:{
   family:'Examples',
   parse(key){const m=key.match(/^examples\/([a-z0-9_]+)_(p\d+)\.png$/);if(!m)return null;return {facets:{Kind:m[1],Band:m[2]}};},
-  order:{Kind:['torque','velocity','image','state','same_episode','matched','random']}
+  order:{Kind:['torque','velocity','depth','image','state','subtask','motion','subtask_motion','same_episode','matched','random']}
  },
  conditions_matrix:{
   parse(key){let m;

@@ -232,7 +232,10 @@ def test_split_state_embedder_gradient_isolation_roundtrip_and_runtime(
     assert decoded.shape == (2, 60, 7)
 
 
-@pytest.mark.parametrize("cfg_name", ["config_rl.yaml", "config_rl_sim.yaml", "config_rl_validate.yaml"])
+@pytest.mark.parametrize(
+    "cfg_name",
+    ["config_rl.yaml", "config_rl_sim.yaml", "config_rl_sim_lego_hold.yaml", "config_rl_validate.yaml"],
+)
 def test_workspace_flux3_configs_parse_and_align_lookbacks(cfg_name: str):
     repo_root = Path(__file__).resolve().parents[4]
     cfg_path = repo_root / cfg_name
@@ -241,9 +244,19 @@ def test_workspace_flux3_configs_parse_and_align_lookbacks(cfg_name: str):
     cfg = TrainRLServerPipelineConfig.from_pretrained(str(cfg_path))
     p = cfg.policy
     assert p.type == "flux3_rl"
-    assert p.obs_offsets == [-120, -60, -30, -12, -4, 0]
-    assert p.image_obs_offsets == [-120, -30, -12, 0]
+    assert p.obs_offsets == [-60, -30, -15, 0]
+    assert p.image_obs_offsets == [-60, -30, 0]
+    assert p.wrist_depth_mode == "rope_stem"
+    assert p.wrist_depth_offsets == [-60, -30, 0]
+    assert p.n_wrist_depth_steps == 3
+    assert p.state_dim == 14
+    assert p.include_velocity is False
     assert p.split_state_tokens is True
+    assert p.split_state_groups == 2
+    assert p.text_fixed_length == 96
+    assert p.caption_include_quality is True
+    assert p.caption_include_speed is True
+    assert p.caption_include_motion is True
     assert p.future_video_stride == 6
     assert p.future_cameras == ["observation.images.wrist"]
     assert p.future_latent_hw == (13, 13)
@@ -254,9 +267,9 @@ def test_workspace_flux3_configs_parse_and_align_lookbacks(cfg_name: str):
     fps = float(cfg.env.fps)
     per_key = p.memory.history_offsets(fps)
     assert per_key == {
-        "observation.images.top": [120, 30, 12],
-        "observation.images.wrist": [120, 30, 12],
-        "observation.state": [120, 60, 30, 12, 4],
+        "observation.images.top": [60, 30],
+        "observation.images.wrist": [60, 30],
+        "observation.state": [60, 30, 15],
     }
 
 
@@ -384,7 +397,7 @@ def test_val_loss_prepacked_option_a_input_swap(fake_text_encoder, patch_vae, tm
     for key in ("val_swap_image", "val_swap_depth", "val_swap_state", "val_swap_velocity", "val_swap_torque"):
         assert m1[key] > 0.0, f"{key} was zero"
 
-    # Verify workspace config_rl.yaml parses into 20 contrasts (4 per factor across trq/vel/img/dep/state)
+    # Verify workspace config_rl.yaml parses into 16 contrasts (4 per factor across trq/img/dep/state, velocity dropped)
     repo_root = Path(__file__).resolve().parents[4]
     real_cfg = TrainRLServerPipelineConfig.from_pretrained(str(repo_root / "config_rl.yaml"))
     contrasts = _parse_targeted_swap_pairs(
@@ -392,10 +405,249 @@ def test_val_loss_prepacked_option_a_input_swap(fake_text_encoder, patch_vae, tm
         6717,
         1,
         use_wrist_depth=True,
-        state_dim=21,
+        state_dim=14,
         action_dim=7,
-        enabled_factors={"state", "image", "depth", "velocity", "torque"},
+        enabled_factors={"state", "image", "depth", "torque"},
     )
-    assert len(contrasts) == 20
-    by_factor = {f: sum(1 for _, _, cf in contrasts if cf == f) for f in ("image", "depth", "state", "velocity", "torque")}
-    assert by_factor == {"image": 4, "depth": 4, "state": 4, "velocity": 4, "torque": 4}
+    assert len(contrasts) == 16
+    by_factor = {f: sum(1 for _, _, cf in contrasts if cf == f) for f in ("image", "depth", "state", "torque")}
+    assert by_factor == {"image": 4, "depth": 4, "state": 4, "torque": 4}
+
+
+def test_new_2192_architecture_pos_torque_and_2block_rope_depth_stem(
+    fake_text_encoder, patch_vae, tmp_path: Path
+):
+    import cv2
+    import datasets
+    import json
+    import numpy as np
+    import pandas as pd
+    from types import SimpleNamespace
+
+    from lerobot.policies.flux3.wrist_depth import WristDepthRoPEStem, wrist_depth_ids
+    from lerobot.rl.flux3 import windows
+    from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, render_caption
+    from lerobot.rl.flux3.val_loss import ValLoss
+    from lerobot.rl.flux3.wrist_depth_data import depth_window_rows, load_or_build_root_depth_frames_cache
+
+    inputs = {
+        "observation.images.top": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
+        "observation.images.wrist": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
+        OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(14,)),
+    }
+    outputs = {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(7,))}
+    cfg_full = _design_config(
+        input_features=inputs,
+        output_features=outputs,
+        canvas_hw=(416, 832),
+        n_obs_steps=4,
+        history_snapshots=3,
+        obs_offsets_frames=[-60, -30, -15, 0],
+        camera_snapshot_offsets_frames={
+            "observation.images.top": [-60, -30, 0],
+            "observation.images.wrist": [-60, -30, 0],
+        },
+        use_wrist_depth=True,
+        wrist_depth_mode="rope_stem",
+        wrist_depth_offsets_frames=[-60, -30, 0],
+        text_fixed_length=96,
+        normalization_stats={
+            "state": {"q01": [-2.0] * 14, "q99": [2.0] * 14},
+            "action": {"q01": [[-1.0] * 7 for _ in range(60)], "q99": [[1.0] * 7 for _ in range(60)]},
+        },
+    )
+    assert cfg_full.include_velocity is False
+    assert cfg_full.split_state_groups == 2
+
+    vae = TaskVideoVAE()
+    videos = torch.zeros(2, 3, 13, 416, 832)  # 3 image obs + 10 strided future frames
+    vid_p = packing.history_pack_video(cfg_full, vae, videos, targets=True)
+    act_p = packing.history_pack_actions(cfg_full, torch.randn(2, 4, 14), None, torch.randn(2, 60, 7), targets=True)
+    d_ids = wrist_depth_ids(cfg_full, 2, torch.device("cpu"))
+    assert vid_p["x_video_cond"].shape == (2, 1014, 96)
+    assert vid_p["x_video"].shape == (2, 507, 96)
+    assert d_ids.shape == (2, 507, 4)
+    assert sorted(torch.unique(d_ids[0, :, 0]).tolist()) == [-200, -100, 0]
+    assert int(d_ids[0, :, 1].min()) == 0 and int(d_ids[0, :, 1].max()) == 12
+    assert int(d_ids[0, :, 2].min()) == 13 and int(d_ids[0, :, 2].max()) == 25
+    assert torch.all(d_ids[0, :, 3] == 1)
+    assert act_p["x_action_cond"].shape == (2, 8, 7)
+    assert act_p["x_action_cond_ids"][0, :, 3].tolist() == [-1, -2] * 4
+    assert act_p["x_action_cond_ids"][0, 0::2, 0].tolist() == [-200, -100, -50, 0]
+
+    # Exact 2,192 DiT token count
+    total = (
+        vid_p["x_video_cond"].shape[1]
+        + vid_p["x_video"].shape[1]
+        + d_ids.shape[1]
+        + act_p["x_action_cond"].shape[1]
+        + act_p["x_action"].shape[1]
+        + cfg_full.text_fixed_length
+    )
+    assert total == 2192
+
+    # Build tiny rope_stem policy (64x128 -> 2x2 wrist tokens x 3 snapshots = 12 depth tokens, 48 sub-patch tokens)
+    cfg_tiny = _design_config(
+        input_features=inputs,
+        output_features=outputs,
+        canvas_hw=(64, 128),
+        n_obs_steps=4,
+        history_snapshots=3,
+        obs_offsets_frames=[-60, -30, -15, 0],
+        camera_snapshot_offsets_frames={
+            "observation.images.top": [-60, -30, 0],
+            "observation.images.wrist": [-60, -30, 0],
+        },
+        use_wrist_depth=True,
+        wrist_depth_mode="rope_stem",
+        wrist_depth_offsets_frames=[-60, -30, 0],
+        text_fixed_length=16,
+        num_inference_steps=2,
+        normalization_stats={
+            "state": {"q01": [-2.0] * 14, "q99": [2.0] * 14},
+            "action": {"q01": [[-1.0] * 7 for _ in range(60)], "q99": [[1.0] * 7 for _ in range(60)]},
+        },
+    )
+    cfg_tiny.image_storage_size = (64, 64)
+    cfg_tiny.image_storage_dtype = "uint8"
+    cfg_tiny.eval_speed = "fast"
+    cfg_tiny.eval_motion = "forward + down"
+    cfg_tiny.caption_include_quality = True
+    cfg_tiny.caption_include_speed = True
+    cfg_tiny.caption_include_motion = True
+    cfg_tiny.task = "build on the green board"
+
+    policy = Flux3Policy(cfg_tiny)
+    assert isinstance(policy.dit.depth_head, WristDepthRoPEStem)
+    assert policy.dit.emb_in["action_cond"].num_groups == 2
+
+    # Verify gradient flow into conv1, block1, merge_proj, block2, out_layer, and 2-group state projs
+    pre, post = make_flux3_pre_post_processors(cfg_tiny)
+    cap = render_caption(
+        "build on the green board",
+        "grasp white 2x2",
+        False,
+        "fast",
+        quality_high=True,
+        include_speed=True,
+        motion="forward + down",
+    )
+    assert cap.endswith("The quality is high. The speed is fast. The motion is forward + down.")
+    raw_batch = {
+        "task": [cap] * 2,
+        "observation.images.top": torch.rand(2, 13, 3, 64, 64),
+        "observation.images.wrist": torch.rand(2, 13, 3, 64, 64),
+        OBS_STATE: torch.randn(2, 4, 14),
+        ACTION: torch.randn(2, 64, 7),
+        wrist_depth_observation_key(cfg_tiny): torch.randint(600, 1800, (2, 3, 64, 64)).float(),
+    }
+    with torch.no_grad():
+        policy.dit.final_layer["action"].linear.weight.normal_(0.0, 0.03)
+    policy.set_backbone_frozen(True)
+    loss, _ = policy.forward(pre(dict(raw_batch)))
+    loss.backward()
+    for name, mod in [
+        ("conv1", policy.dit.depth_head.conv1),
+        ("conv2", policy.dit.depth_head.conv2),
+        ("block1.q_proj", policy.dit.depth_head.block1.q_proj),
+        ("merge_proj", policy.dit.depth_head.merge_proj),
+        ("block2.q_proj", policy.dit.depth_head.block2.q_proj),
+        ("out_layer", policy.dit.depth_head.out_layer),
+    ]:
+        assert mod.weight.grad is not None and float(mod.weight.grad.abs().sum()) > 0.0, f"{name} grad was zero"
+
+    # Save & reload checkpoint + test memmap cache + ValLoss with motion_level.parquet and 14-wide state
+    policy.set_backbone_frozen(False)
+    ckpt_dir = tmp_path / "rope_stem_ckpt"
+    policy.save_pretrained(ckpt_dir)
+    rt_policy = Flux3RuntimePolicy.from_pretrained(ckpt_dir)
+    assert isinstance(rt_policy.dit.depth_head, WristDepthRoPEStem)
+
+    n = 80
+    rng = np.random.default_rng(23)
+    data_dir = tmp_path / "val_root" / "data" / "chunk-000"
+    meta_dir = tmp_path / "val_root" / "meta"
+    depth_dir = tmp_path / "val_root" / "depth" / "wrist.depth" / "episode-000000"
+    data_dir.mkdir(parents=True)
+    meta_dir.mkdir(parents=True)
+    depth_dir.mkdir(parents=True)
+    table = pd.DataFrame(
+        {
+            "index": range(n),
+            "episode_index": [0] * n,
+            "frame_index": range(n),
+            "timestamp": np.arange(n, dtype=np.float32) / 30.0,
+            "task_index": [0] * n,
+            ACTION: list(rng.normal(size=(n, 7)).astype(np.float32)),
+            OBS_STATE: list(rng.normal(size=(n, 7)).astype(np.float32)),
+            windows.OBS_EFFORT: list(rng.normal(size=(n, 7)).astype(np.float32)),
+        }
+    )
+    table.to_parquet(data_dir / "file-000.parquet")
+    pd.DataFrame({"from_index": [0], "to_index": [4], "mistake": [True]}).to_parquet(meta_dir / "mistakes.parquet")
+    pd.DataFrame({"from_index": [0], "to_index": [n], "level": ["fast"]}).to_parquet(meta_dir / "speed_level.parquet")
+    pd.DataFrame({"from_index": [0], "to_index": [n]}).to_parquet(meta_dir / "quality_high.parquet")
+    pd.DataFrame(
+        {"episode_index": [0, 0], "from_index": [0, 40], "to_index": [40, n], "motion": ["forward + down", "neutral"]}
+    ).to_parquet(meta_dir / "motion_level.parquet")
+    (meta_dir / "subtask_windows.json").write_text(
+        json.dumps({"episodes": {"0": [{"from_index": 0, "to_index": n, "subtask": "grasp white 2x2"}]}})
+    )
+    for fr in range(0, n, 3):
+        cv2.imwrite(str(depth_dir / f"frame-{fr:06d}.png"), np.full((120, 160), 700 + 10 * fr, dtype=np.uint16))
+
+    mmap, f2r, orig_hw = load_or_build_root_depth_frames_cache(
+        tmp_path / "val_root", cfg_tiny, cache_dir=tmp_path / "dcache"
+    )
+    assert mmap.shape == (len(range(0, n, 3)), 64, 64) and orig_hw == (120, 160)
+    win_r = depth_window_rows(f2r, table["episode_index"].to_numpy(dtype=np.int64), [-60, -30, 0])
+    assert win_r.shape == (n, 3) and win_r[0].tolist() == [0, 0, 0]
+
+    mot_lvls = windows.motion_levels(tmp_path / "val_root", n)
+    assert MOTION_LEVELS[int(mot_lvls[0])] == "forward + down"
+    assert MOTION_LEVELS[int(mot_lvls[50])] == "neutral"
+
+    class FakeValDataset2:
+        root = tmp_path / "val_root"
+        hf_dataset = datasets.Dataset.from_pandas(table[["index", "episode_index", "frame_index", "task_index"]])
+        meta = SimpleNamespace(
+            video_keys=[],
+            tasks=pd.DataFrame({"task_index": [0]}, index=["build on the green board"]),
+            subtasks=pd.DataFrame({"subtask_index": [0]}, index=["grasp white 2x2"]),
+        )
+
+        def __len__(self):
+            return n
+
+        def __getitem__(self, idx):
+            gen = torch.Generator().manual_seed(3000 + int(idx))
+            return {
+                "observation.images.top": torch.rand(3, 64, 64, generator=gen),
+                "observation.images.wrist": torch.rand(3, 64, 64, generator=gen),
+            }
+
+    val_cfg = SimpleNamespace(
+        policy=cfg_tiny,
+        batch_size=2,
+        seed=42,
+        probe_parameters=SimpleNamespace(
+            random_seed=42,
+            enable_input_swap=True,
+            input_swap_factors="state,image,depth,torque",
+            input_swap_pairs="torque=3:15,depth=6:18,image=9:18,state=12:18",
+        ),
+        dataset=SimpleNamespace(video_backend="pyav"),
+    )
+    val_loss = ValLoss(FakeValDataset2(), policy, pre, val_cfg, "cpu", n_frames=3, batch_size=2)
+    metrics = val_loss(policy)
+    assert set(metrics) == {
+        "val_loss_actor",
+        "val_action_mse",
+        "val_video_mse",
+        "val_swap_image",
+        "val_swap_depth",
+        "val_swap_state",
+        "val_swap_torque",
+    }
+    for k in ("val_swap_image", "val_swap_depth", "val_swap_state", "val_swap_torque"):
+        assert metrics[k] > 0.0, f"{k} was zero"

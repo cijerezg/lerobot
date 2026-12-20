@@ -42,7 +42,7 @@ from safetensors import safe_open
 from torch import nn
 
 from ..utils import default_dtype
-from ..wrist_depth import WristDepthHead
+from ..wrist_depth import build_wrist_depth_module
 from .packing import VEC_DIM
 from .transformer import JointSingleSeq, JointSingleSeqParams, LastLayer
 
@@ -77,6 +77,7 @@ def action_dit_params(
     attn_mode: str | None = None,
     conditioning_channels: int | None = None,
     depth_cond_in_dim: int | None = None,
+    depth_cond_mode: str = "legacy",
     split_cond_groups: int = 1,
 ) -> JointSingleSeqParams:
     """``base`` plus the ``<modality>`` and ``<modality>_cond`` content streams."""
@@ -94,6 +95,7 @@ def action_dit_params(
         in_channels=in_channels,
         sequence=sequence,
         depth_cond_in_dim=depth_cond_in_dim,
+        depth_cond_mode=depth_cond_mode,
         split_cond_groups=split_map,
     )
     if attn_mode is not None:
@@ -211,9 +213,16 @@ def fresh_head_state_dict(
     return out
 
 
-def fresh_depth_head_state_dict(in_dim: int, hidden_size: int, seed: int = 0) -> dict[str, torch.Tensor]:
-    """Fresh state dict for ``depth_head`` (Xavier input layer, zero output layer, neutral modulation)."""
-    head = WristDepthHead(in_dim, hidden_size, seed=seed)
+def fresh_depth_head_state_dict(
+    in_dim: int,
+    hidden_size: int,
+    *,
+    mode: str = "legacy",
+    num_heads: int = 24,
+    seed: int = 0,
+) -> dict[str, torch.Tensor]:
+    """Fresh state dict for ``depth_head`` (Xavier layers, small-gain output layer, neutral modulation)."""
+    head = build_wrist_depth_module(in_dim, hidden_size, mode=mode, num_heads=num_heads, seed=seed)
     return {f"depth_head.{k}": v for k, v in head.state_dict().items()}
 
 
@@ -287,7 +296,13 @@ def load_action_checkpoint(
         )
         if has_depth and model.depth_head is not None:
             fresh.update(
-                fresh_depth_head_state_dict(model.depth_head.in_dim, emb.shape[0], seed=head_seed + 1)
+                fresh_depth_head_state_dict(
+                    model.depth_head.in_dim,
+                    emb.shape[0],
+                    mode=model.params.depth_cond_mode,
+                    num_heads=model.params.num_heads,
+                    seed=head_seed + 1,
+                )
             )
         sd.update({k: fresh[k] for k in fresh_missing})
     model.load_state_dict({k: v.to(dtype) for k, v in sd.items()}, strict=True)

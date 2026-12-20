@@ -33,10 +33,10 @@ from lerobot.policies.flux3.f3 import VEC_DIM, packing
 from lerobot.policies.flux3.processor_flux3 import ObservationHistoryNormalizerProcessorStep
 from lerobot.policies.flux3.wrist_depth import wrist_depth_observation_key
 from lerobot.probes.base import AttentionCaptureResult, ProbablePolicy
-from lerobot.probes.utils import COMMAND_HISTORY_KEY, MOTOR_TORQUE_KEY, split_probe_complementary
+from lerobot.probes.utils import COMMAND_HISTORY_KEY, MOTION_INDEX_KEY, MOTOR_TORQUE_KEY, split_probe_complementary
 from lerobot.rl.flux3 import windows
 from lerobot.rl.flux3.inference import COMMAND_HISTORY, Flux3RuntimePolicy
-from lerobot.rl.flux3.rl_flux3 import render_caption
+from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, render_caption
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.motor_velocity import VELOCITY_KEY
 
@@ -44,16 +44,17 @@ _WINDOWS: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
 
 
 def frame_windows(dataset, policy_cfg, global_idx: int) -> tuple[Tensor, Tensor]:
-    """One frame's state window [n_obs_steps, 21] and the commands before it [n_obs_steps, 7].
+    """One frame's state window [n_obs_steps, 14 or 21] and the commands before it [n_obs_steps, 7].
 
     The columns the trainer installs in the buffer (``Flux3Trainer.prepare_buffer``), read once per root.
     """
-    cache_key = (str(dataset.root), tuple(policy_cfg.obs_offsets), int(policy_cfg.n_obs_steps))
+    inc_vel = bool(getattr(policy_cfg, "include_velocity", True))
+    cache_key = (str(dataset.root), tuple(policy_cfg.obs_offsets), int(policy_cfg.n_obs_steps), inc_vel)
     if cache_key not in _WINDOWS:
-        frames = windows.read_frames(dataset.root)
+        frames = windows.read_frames(dataset.root, include_velocity=inc_vel)
         commands = np.stack(frames[ACTION]).astype(np.float32)
         _WINDOWS[cache_key] = (
-            windows.windows(windows.states(frames), frames, policy_cfg.obs_offsets),
+            windows.windows(windows.states(frames, include_velocity=inc_vel), frames, policy_cfg.obs_offsets),
             windows.windows(commands, frames, range(-policy_cfg.n_obs_steps, 0)),
         )
     states, commands = _WINDOWS[cache_key]
@@ -93,6 +94,7 @@ class Flux3Adapter(ProbablePolicy):
                 policy_cfg.delta_absolute_dims,
                 action_representation=policy_cfg.action_representation,
                 chunk_size=policy_cfg.chunk_size,
+                include_velocity=policy_cfg.include_velocity,
             )
             preprocessor, postprocessor = make_flux3_pre_post_processors(policy_cfg)
             policy = Flux3RuntimePolicy(policy_cfg).to(device).eval()
@@ -116,6 +118,22 @@ class Flux3Adapter(ProbablePolicy):
         positions = torch.cat([obs[f"history.{OBS_STATE}"], obs[OBS_STATE][:, None]], dim=1).float()
         inc_qual = bool(getattr(cfg, "caption_include_quality", False))
         inc_spd = bool(getattr(cfg, "caption_include_speed", True))
+        inc_mot = bool(getattr(cfg, "caption_include_motion", False))
+        if inc_mot:
+            if MOTION_INDEX_KEY in extra:
+                mot_idxs = extra[MOTION_INDEX_KEY].reshape(-1).tolist()
+                motions = [
+                    MOTION_LEVELS[int(m)] if 0 <= int(m) < len(MOTION_LEVELS) else str(getattr(cfg, "eval_motion", "neutral"))
+                    for m in mot_idxs
+                ]
+            else:
+                motions = [str(getattr(cfg, "eval_motion", "neutral"))] * len(subtasks)
+        else:
+            motions = [None] * len(subtasks)
+        if cfg.include_velocity:
+            state_tensor = torch.cat([positions, extra[VELOCITY_KEY], extra[MOTOR_TORQUE_KEY]], dim=2)
+        else:
+            state_tensor = torch.cat([positions, extra[MOTOR_TORQUE_KEY]], dim=2)
         inputs = {
             "task": [
                 render_caption(
@@ -125,10 +143,11 @@ class Flux3Adapter(ProbablePolicy):
                     cfg.eval_speed,
                     quality_high=(True if inc_qual else None),
                     include_speed=inc_spd,
+                    motion=mo,
                 )
-                for subtask in subtasks
+                for subtask, mo in zip(subtasks, motions, strict=True)
             ],
-            OBS_STATE: torch.cat([positions, extra[VELOCITY_KEY], extra[MOTOR_TORQUE_KEY]], dim=2),
+            OBS_STATE: state_tensor,
             COMMAND_HISTORY: extra[COMMAND_HISTORY_KEY],
         }
         for camera in cfg.camera_order:
@@ -440,11 +459,8 @@ class Flux3Adapter(ProbablePolicy):
         cfg = self._cfg.policy
         modality = self._policy.modality
         now = cfg.n_obs_steps - 1
-        state_slice = (
-            slice(3 * now, 3 * (now + 1))
-            if getattr(cfg, "split_state_tokens", False)
-            else slice(now, now + 1)
-        )
+        g = cfg.split_state_groups
+        state_slice = slice(g * now, g * (now + 1)) if g > 1 else slice(now, now + 1)
         groups = {
             "action": (modality, slice(None)),
             "state": (f"{modality}_cond", state_slice),
@@ -583,24 +599,38 @@ class Flux3Adapter(ProbablePolicy):
         }
         cond_base = spans[f"{modality}_cond"][0]
         if getattr(cfg, "split_state_tokens", False):
+            g = cfg.split_state_groups
             for s, age in enumerate(state_ages):
-                columns[f"pos_{age}"] = [cond_base + 3 * s]
-                columns[f"vel_{age}"] = [cond_base + 3 * s + 1]
-                columns[f"torque_{age}"] = [cond_base + 3 * s + 2]
+                columns[f"pos_{age}"] = [cond_base + g * s]
+                if g == 3:
+                    columns[f"vel_{age}"] = [cond_base + 3 * s + 1]
+                    columns[f"torque_{age}"] = [cond_base + 3 * s + 2]
+                else:
+                    columns[f"torque_{age}"] = [cond_base + 2 * s + 1]
         else:
             for s, age in enumerate(state_ages):
                 columns[f"state_{age}"] = [cond_base + s]
         patch_indices, image_tensors = {}, {}
+        wrist_img_by_offset: dict[int, Tensor] = {}
         for camera, slot_idx, offset, grid in packing.snapshot_segment_slices(cfg):
             age = f"{offset / fps:+g}s"
             name = f"img_{camera.rsplit('.', 1)[-1]}_{age}"
             patch_indices[name] = (spans["video_cond"][0] + grid).tolist()
             image_tensors[name] = images[camera][slot_idx][None] * 2 - 1
+            if camera == cfg.wrist_depth_camera:
+                wrist_img_by_offset[int(offset)] = image_tensors[name]
         if "depth_cond" in spans:
-            depth_indices = list(range(*spans["depth_cond"]))
-            columns["depth_+0s"] = depth_indices
-            patch_indices["depth_+0s"] = depth_indices
-            image_tensors["depth_+0s"] = images[cfg.wrist_depth_camera][-1][None] * 2 - 1
+            d_start, d_end = spans["depth_cond"]
+            d_offs = cfg.wrist_depth_offsets
+            per_snap = (d_end - d_start) // len(d_offs)
+            fallback_wrist = images[cfg.wrist_depth_camera][-1][None] * 2 - 1
+            for d_i, d_off in enumerate(d_offs):
+                d_age = f"{d_off / fps:+g}s"
+                seg_name = f"depth_{d_age}"
+                seg_idxs = list(range(d_start + d_i * per_snap, d_start + (d_i + 1) * per_snap))
+                columns[seg_name] = seg_idxs
+                patch_indices[seg_name] = seg_idxs
+                image_tensors[seg_name] = wrist_img_by_offset.get(int(d_off), fallback_wrist)
         names = {
             "video": "future_video",
             "video_cond": "snapshots",

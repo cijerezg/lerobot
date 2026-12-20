@@ -37,6 +37,7 @@ listed at startup.
 import logging
 from pathlib import Path
 
+from lerobot.annotation.rebot.motion_labels import motion_phrase
 from lerobot.annotation.vocab import code_for, phrase_for
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,20 @@ HOME_KEY = "r"
 FREEZE_KEY = "f"
 MODEL_KEYS = {"o": 0, "p": 1}  # resident checkpoint to run; accepted only while frozen
 _INDEX_TO_MODEL_KEY = {v: k for k, v in MODEL_KEYS.items()}
+# Live 3D motion oracle keys (active when caption_include_motion=True):
+# w/s = forward/backward (FB), a/d = left/right (LR), e/q = up/down (UD), x = neutral reset.
+MOTION_STEP_KEYS: dict[str, tuple[int, int]] = {
+    "w": (0, 1),
+    "s": (0, -1),
+    "a": (1, 1),
+    "d": (1, -1),
+    "e": (2, 1),
+    "q": (2, -1),
+}
+MOTION_NEUTRAL_KEY = "x"
+_PHRASE_TO_AXES: dict[str, tuple[int, int, int]] = {
+    motion_phrase((fb, lr, ud)): (fb, lr, ud) for fb in (-1, 0, 1) for lr in (-1, 0, 1) for ud in (-1, 0, 1)
+}
 
 
 class SubtaskConsole:
@@ -74,6 +89,7 @@ class SubtaskConsole:
             if index < 0:
                 logger.info("[SUBTASK] %r is not in the checkpoint vocabulary; logs subtask_index -1.", text)
         self.home = indexed[-1]
+        self.motion_enabled = any("motion" in entry[2] for entry in indexed)
         shared_state.set_subtask_script(indexed[:-1])
 
     def start(self) -> None:
@@ -120,6 +136,16 @@ class SubtaskConsole:
             logger.info("[FREEZE] %s", "freeze requested" if frozen else "unfreeze requested")
         elif char in MODEL_KEYS:
             logger.info("[MODEL] %s", self.shared_state.select_policy(MODEL_KEYS[char]))
+        elif self.motion_enabled and char == MOTION_NEUTRAL_KEY:
+            phrase = self.shared_state.set_motion_axes(0, 0, 0)
+            logger.info("[MOTION] %s", phrase)
+        elif self.motion_enabled and char in MOTION_STEP_KEYS:
+            axis, delta = MOTION_STEP_KEYS[char]
+            cur_phrase = self.shared_state.subtask_metadata_snapshot().get("motion", "neutral")
+            axes = list(_PHRASE_TO_AXES.get(str(cur_phrase), (0, 0, 0)))
+            axes[axis] = max(-1, min(1, axes[axis] + delta))
+            phrase = self.shared_state.set_motion_axes(axes[0], axes[1], axes[2])
+            logger.info("[MOTION] %s", phrase)
 
     def _move(self, delta: int) -> None:
         cursor = self.shared_state.advance_subtask(delta)
@@ -136,6 +162,8 @@ def _describe(entry: tuple) -> str:
         parts.append(f"precision {meta['precision']}")
     if "contact" in meta:
         parts.append(f"contact: {phrase_for(meta['contact'])}")
+    if "motion" in meta:
+        parts.append(f"motion: {meta['motion']}")
     return f"{entry[0]} [{', '.join(parts)}]" if parts else entry[0]
 
 
@@ -232,9 +260,11 @@ def format_subtask_markdown(snapshot: tuple, home_entry: tuple | None = None) ->
         return "\n\n".join(lines)
 
     cursor = min(max(cursor, 0), total - 1)
+    cur_non_motion = {k: v for k, v in current_meta.items() if k != "motion"}
+    scr_non_motion = {k: v for k, v in script[cursor][2].items() if k != "motion"}
     home_override = bool(
         current_name is not None
-        and (current_name != script[cursor][0] or current_meta != script[cursor][2])
+        and (current_name != script[cursor][0] or cur_non_motion != scr_non_motion)
     )
     home_desc = _describe(home_entry) if home_entry is not None else "return home"
 
@@ -252,7 +282,8 @@ def format_subtask_markdown(snapshot: tuple, home_entry: tuple | None = None) ->
             ])
         )
     else:
-        lines.append(f"# ▶ [{cursor + 1}/{total}] {_describe(script[cursor])}")
+        active_entry = (script[cursor][0], script[cursor][1], current_meta or script[cursor][2])
+        lines.append(f"# ▶ [{cursor + 1}/{total}] {_describe(active_entry)}")
         nav = []
         if cursor + 1 < total:
             nav.append(f"- **Next (`n`):** `[{cursor + 2}/{total}]` {_describe(script[cursor + 1])}")
@@ -278,6 +309,8 @@ def format_subtask_markdown(snapshot: tuple, home_entry: tuple | None = None) ->
     lines.append("\n".join(checklist))
     lines.append("---")
     legend = "`[n]` next · `[b]` back · `[r]` home · `[f]` freeze"
+    if "motion" in current_meta:
+        legend += " · `[w/s a/d e/q x]` motion"
     if len(policy_names) > 1:
         legend += " · `[o/p]` swap model"
     lines.append(legend)
@@ -286,11 +319,12 @@ def format_subtask_markdown(snapshot: tuple, home_entry: tuple | None = None) ->
 
 def script_metadata(policy_cfg) -> tuple[list[dict], dict]:
     """Per-step and home prompt metadata from the policy config. Only channels whose
-    list is set contribute a key (precision int, contact code); the config has
-    already checked lengths and values."""
+    list (or caption_include_motion) is set contribute a key (precision int, contact code, motion phrase)."""
     script = getattr(policy_cfg, "eval_subtasks", None) or []
     precisions = getattr(policy_cfg, "eval_subtask_precisions", None)
     contacts = getattr(policy_cfg, "eval_subtask_contacts", None)
+    motions = getattr(policy_cfg, "eval_subtask_motions", None)
+    inc_motion = bool(getattr(policy_cfg, "caption_include_motion", False))
     steps: list[dict] = [{} for _ in script]
     home: dict = {}
     if precisions is not None:
@@ -301,6 +335,15 @@ def script_metadata(policy_cfg) -> tuple[list[dict], dict]:
         for meta, slug in zip(steps, contacts, strict=True):
             meta["contact"] = code_for(slug)
         home["contact"] = code_for(policy_cfg.eval_home_contact)
+    if motions is not None:
+        for meta, phrase in zip(steps, motions, strict=True):
+            meta["motion"] = str(phrase)
+        home["motion"] = str(getattr(policy_cfg, "eval_home_motion", "neutral"))
+    elif inc_motion:
+        default_motion = str(getattr(policy_cfg, "eval_motion", "neutral"))
+        for meta in steps:
+            meta["motion"] = default_motion
+        home["motion"] = str(getattr(policy_cfg, "eval_home_motion", default_motion))
     return steps, home
 
 

@@ -307,7 +307,18 @@ def _obs_with_depth(policy_obs: dict, env_obs: dict, cfg) -> dict:
 def _rig_history_offsets(history_offsets: dict[str, list[int]] | None, cfg) -> dict[str, list[int]] | None:
     """history_keys name every canonical role; keep the ones this rig serves (the prune
     align_rebot_buffer applies to the replay). The policy side pads the absent roles."""
-    if history_offsets is None:
+    merged = dict(history_offsets) if history_offsets is not None else {}
+    policy_cfg = getattr(cfg, "policy", None)
+    if (
+        policy_cfg is not None
+        and bool(getattr(policy_cfg, "use_wrist_depth", False))
+        and int(getattr(policy_cfg, "n_wrist_depth_steps", 1)) > 1
+    ):
+        role = str(policy_cfg.wrist_depth_camera).rsplit(".", 1)[-1]
+        depth_hist_key = f"depth.{role}.depth"
+        if depth_hist_key not in merged:
+            merged[depth_hist_key] = [-int(o) for o in policy_cfg.wrist_depth_offsets[:-1]]
+    if not merged:
         return None
     env = cfg.env
     served = {env.features_map.get(key, key) for key in env.features} | {ACTION}
@@ -315,8 +326,8 @@ def _rig_history_offsets(history_offsets: dict[str, list[int]] | None, cfg) -> d
         if getattr(camera, "use_depth", False):
             image_key = f"{OBS_IMAGES}.{cam}"
             served.add(f"depth.{env.features_map.get(image_key, image_key).rsplit('.', 1)[-1]}.depth")
-    kept = {key: offsets for key, offsets in history_offsets.items() if key in served}
-    dropped = sorted(set(history_offsets) - set(kept))
+    kept = {key: offsets for key, offsets in merged.items() if key in served}
+    dropped = sorted(set(merged) - set(kept))
     if dropped:
         logger.info("[RTC] no rig column for history keys %s; skipped", dropped)
     return kept or None
@@ -606,6 +617,25 @@ class RTCSharedState:
         """Per-step prompt metadata latched with the current step ({} = none)."""
         with self.lock:
             return dict(self.current_subtask_metadata)
+
+    def set_motion_phrase(self, phrase: str) -> str:
+        """Thread-safe oracle hook (human console or LLM controller) to set the active motion label."""
+        from lerobot.rl.flux3.rl_flux3 import MOTION_TO_INDEX
+
+        if phrase not in MOTION_TO_INDEX:
+            raise ValueError(f"Unknown motion phrase {phrase!r}; expected one of 27 canonical (FB, LR, UD) phrases")
+        with self.lock:
+            self.current_subtask_metadata["motion"] = phrase
+            return phrase
+
+    def set_motion_axes(self, fb: int, lr: int, ud: int) -> str:
+        """Thread-safe oracle hook to set motion from (-1/0/+1) (FB, LR, UD) signs."""
+        from lerobot.annotation.rebot.motion_labels import motion_phrase
+
+        phrase = motion_phrase((int(np.clip(fb, -1, 1)), int(np.clip(lr, -1, 1)), int(np.clip(ud, -1, 1))))
+        with self.lock:
+            self.current_subtask_metadata["motion"] = phrase
+            return phrase
 
     def set_subtask_script(self, script: list[tuple]) -> None:
         with self.lock:
@@ -991,6 +1021,8 @@ def rtc_inference_worker(
         subtask_interval = float(getattr(cfg.policy, "subtask_regeneration_interval", 1.0))
         last_subtask_time: float | None = None
         last_inferred_subtask: str | None = None
+        last_inferred_motion: str | None = None
+        motion_enabled = bool(getattr(cfg.policy, "caption_include_motion", False))
         last_guided_epoch: int = -1
         # Metadata steering at inference = prompt the best behavior (π0.7: quality 5,
         # no mistakes, speed 5 = the fast bucket of speed_annotate.py's fixed edges).
@@ -1013,6 +1045,7 @@ def rtc_inference_worker(
                     policy.reset()
                 last_subtask_time = None
                 last_inferred_subtask = None
+                last_inferred_motion = None
                 last_guided_epoch = -1
                 continue
 
@@ -1043,9 +1076,14 @@ def rtc_inference_worker(
                 and last_inferred_subtask is not None
                 and shared_state.subtask_snapshot()[0] != last_inferred_subtask
             )
+            motion_changed = (
+                motion_enabled
+                and last_inferred_motion is not None
+                and shared_state.subtask_metadata_snapshot().get("motion") != last_inferred_motion
+            )
             needs_post_handover_replan = (not intervening_at_start) and (last_guided_epoch != epoch_at_start)
             safe_idle = action_queue.qsize() - (execution_horizon + safety_delay)
-            if subtask_changed or intervening_at_start or needs_post_handover_replan:
+            if subtask_changed or motion_changed or intervening_at_start or needs_post_handover_replan:
                 idle_steps = 0
             elif replan_steps is not None:
                 target_launch_idx = max(0, replan_steps - model_delay)
@@ -1116,6 +1154,7 @@ def rtc_inference_worker(
                         logger.warning("[RTC_INFERENCE] Subtask snap missed vocab: %r", raw_text)
 
                 current_subtask, _ = shared_state.subtask_snapshot()
+                cycle_subtask_metadata = shared_state.subtask_metadata_snapshot()
                 cycle_metadata = _merge_subtask_metadata(inference_metadata, shared_state)
                 t_preproc_start = time.perf_counter()
                 processed_batch = trainer.build_inference_batch(
@@ -1126,6 +1165,7 @@ def rtc_inference_worker(
                     robot_type=robot_type,
                     subtask=current_subtask if subtask_enabled else None,
                     metadata=cycle_metadata,
+                    subtask_metadata=cycle_subtask_metadata,
                     gripper_torque_level=_gripper_torque_level(shared_state, cfg),
                     velocity=_velocity(shared_state, cfg),
                     velocities=shared_state.velocity_snapshot(),
@@ -1164,6 +1204,8 @@ def rtc_inference_worker(
                     guided_steps = min(guided_steps, prev_actions.shape[0])
                     prev_actions = _normalize_prev_actions_length(prev_actions, target_steps=guided_steps)
                 last_inferred_subtask = current_subtask
+                if motion_enabled:
+                    last_inferred_motion = cycle_subtask_metadata.get("motion")
                 during_steps = 0
                 if sim_delay is not None:
                     # The env executes the delay's worth of queued actions while the chunk is computed. An empty
@@ -1849,6 +1891,8 @@ def rtc_env_worker(
                     cursor = shared_state.advance_subtask(want - shared_state.subtask_cursor)
                     why = auto_subtasks.events[-1]["why"] if auto_subtasks.events else "resync"
                     logger.info("[SUBTASK] auto %s -> [%d/%d] %s", why, cursor + 1, len(shared_state.subtask_script), shared_state.subtask_script[cursor][0])
+                if bool(getattr(cfg.policy, "caption_include_motion", False)) and hasattr(auto_subtasks, "motion_oracle"):
+                    shared_state.set_motion_phrase(auto_subtasks.motion_oracle())
             if sim_clock:
                 shared_state.sim_step_done()
 
@@ -2241,6 +2285,7 @@ def _warmup_policy(policy, trainer, preprocessor, cfg, device, shared_state: RTC
         robot_type=cfg.env.robot.type if hasattr(cfg.env, "robot") else "",
         subtask=subtask,
         metadata=_merge_subtask_metadata(_constant_inference_metadata(cfg), shared_state),
+        subtask_metadata=shared_state.subtask_metadata_snapshot(),
         velocities=[],
         torques=[],
         last_action=None,

@@ -926,3 +926,459 @@ def test_uint8_image_storage_handles_resize_ulp_overshoot():
     assert stored_byte.dtype == torch.uint8
     assert int(stored_byte.max().item()) == 200
 
+
+def test_14d_pos_torque_motion_captions_and_rope_depth_val_loss_with_swap(tmp_path, monkeypatch):
+    """End-to-end check of the velocity-free 14D [pos, torque] + motion caption + rope_stem wrist depth pipeline."""
+    import json
+
+    import cv2
+    import datasets
+
+    from lerobot.configs.types import FeatureType, PolicyFeature
+    from lerobot.policies.flux3 import Flux3Policy, make_flux3_pre_post_processors
+    from lerobot.rl.flux3.inference import state_window
+    from lerobot.rl.flux3.rl_flux3 import MOTION_TO_INDEX
+    from lerobot.rl.flux3.rl_flux3_trainer import MOTION
+    from lerobot.rl.flux3.val_loss import ValLoss
+    from tests.policies.flux3.helpers import FakeVideoVAE, MockTextEncoder
+
+    class HistoryFakeVAE(FakeVideoVAE):
+        def encode_task(self, video):
+            return super().encode(video[:, :, : 1 + 4 * ((video.shape[2] - 1) // 4)])
+
+    monkeypatch.setattr(Flux3Policy, "_build_video_vae", lambda self, cfg: HistoryFakeVAE())
+    monkeypatch.setattr(
+        Flux3Policy,
+        "_build_text_encoder",
+        lambda self, cfg: MockTextEncoder(self.dit_params.context_in_dim),
+    )
+
+    # 1. Training & runtime 14D [pos, torque] state windows match bit-for-bit across [-60, -30, -15, 0].
+    rng = np.random.default_rng(11)
+    n = 96
+    table = pd.DataFrame(
+        {
+            "index": range(n),
+            "episode_index": [0] * n,
+            "frame_index": range(n),
+            "timestamp": np.arange(n, dtype=np.float32) / 30.0,
+            "task_index": [0] * n,
+            ACTION: list(rng.normal(size=(n, 7)).astype(np.float32)),
+            OBS_STATE: list(rng.normal(size=(n, 7)).astype(np.float32)),
+            windows.OBS_EFFORT: list(rng.normal(size=(n, 7)).astype(np.float32)),
+        }
+    )
+    st14 = windows.states(table, include_velocity=False)
+    assert st14.shape == (n, 14)
+    offsets = [-60, -30, -15, 0]
+    trained14 = windows.windows(st14, table, offsets)
+    effort = np.stack(table[windows.OBS_EFFORT])
+    for now in (0, 12, 45, 95):
+        kept = slice(max(0, now + 1 - 65), now + 1)
+        rt14 = state_window(trained14[now, :, :7], [], effort[kept].tolist(), offsets, include_velocity=False)
+        assert np.allclose(rt14, trained14[now], atol=1e-6)
+
+    # 2. Synthetic validation root WITHOUT observation.velocity, WITH motion_level.parquet and wrist.depth PNGs.
+    data_dir = tmp_path / "data" / "chunk-000"
+    meta_dir = tmp_path / "meta"
+    ep_depth_dir = tmp_path / "depth" / "wrist.depth" / "episode-000000"
+    data_dir.mkdir(parents=True)
+    meta_dir.mkdir(parents=True)
+    ep_depth_dir.mkdir(parents=True)
+    table.to_parquet(data_dir / "file-000.parquet")
+    pd.DataFrame({"from_index": [0], "to_index": [6], "mistake": [False]}).to_parquet(meta_dir / "mistakes.parquet")
+    pd.DataFrame({"from_index": [0], "to_index": [n], "level": ["normal"]}).to_parquet(meta_dir / "speed_level.parquet")
+    pd.DataFrame(
+        {"from_index": [0, 48], "to_index": [48, n], "motion": ["forward + down", "down"]}
+    ).to_parquet(meta_dir / "motion_level.parquet")
+    (meta_dir / "subtask_windows.json").write_text(
+        json.dumps({"episodes": {"0": [{"from_index": 0, "to_index": n, "subtask": "push in white 2x6"}]}})
+    )
+    for f_idx in range(0, n, 3):
+        cv2.imwrite(str(ep_depth_dir / f"frame-{f_idx:06d}.png"), np.full((64, 64), 800 + 5 * f_idx, dtype=np.uint16))
+
+    mot_arr = windows.motion_levels(tmp_path, n)
+    assert int(mot_arr[0]) == MOTION_TO_INDEX["forward + down"]
+    assert int(mot_arr[60]) == MOTION_TO_INDEX["down"]
+
+    norm_stats = windows.normalization_stats(
+        [tmp_path], [-1], action_representation="anchor", chunk_size=18, include_velocity=False
+    )
+    assert len(norm_stats["state"]["q01"]) == 14
+
+    class FakeValDataset14:
+        root = tmp_path
+        hf_dataset = datasets.Dataset.from_pandas(table[["index", "episode_index", "frame_index", "task_index"]])
+        meta = SimpleNamespace(
+            video_keys=[],
+            tasks=pd.DataFrame({"task_index": [0]}, index=["build on the green board"]),
+            subtasks=pd.DataFrame({"subtask_index": [0]}, index=["push in white 2x6"]),
+        )
+
+        def __len__(self):
+            return n
+
+        def __getitem__(self, idx):
+            gen = torch.Generator().manual_seed(2000 + int(idx))
+            return {
+                CAMERA: torch.rand(3, 64, 64, generator=gen),
+                "observation.images.wrist": torch.rand(3, 64, 64, generator=gen),
+            }
+
+    policy_cfg = runtime_config(
+        n_obs_steps=4,
+        obs_offsets_frames=[-60, -30, -15, 0],
+        history_snapshots=3,
+        obs_stride=30,
+        camera_snapshot_offsets_frames={
+            CAMERA: [-60, -30, 0],
+            "observation.images.wrist": [-60, -30, 0],
+        },
+        split_state_tokens=True,
+        use_wrist_depth=True,
+        wrist_depth_mode="rope_stem",
+        wrist_depth_offsets_frames=[-60, -30, 0],
+        caption_include_quality=False,
+        caption_include_speed=True,
+        caption_include_motion=True,
+        eval_speed="normal",
+        eval_motion="down",
+        action_representation="anchor",
+        canvas_hw=(64, 128),
+        image_storage_size=(64, 64),
+        chunk_size=18,
+        n_action_steps=18,
+        future_video_stride=2,
+        text_fixed_length=16,
+        normalization_stats=norm_stats,
+        dit_config={
+            "hidden_size": 64,
+            "num_heads": 2,
+            "axes_dim": [8, 8, 8, 8],
+            "depth": 1,
+            "depth_single_blocks": 1,
+            "depth_late_blocks": 0,
+        },
+        input_features={
+            CAMERA: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
+            "observation.images.wrist": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(14,)),
+        },
+    )
+    policy = Flux3Policy(policy_cfg)
+    pre, _ = make_flux3_pre_post_processors(policy_cfg)
+    cfg = SimpleNamespace(
+        policy=policy_cfg,
+        batch_size=2,
+        seed=42,
+        probe_parameters=SimpleNamespace(
+            random_seed=42,
+            enable_input_swap=True,
+            input_swap_pairs="image=10:70,state=10:70,torque=10:70,depth=10:70",
+            input_swap_factors="state,image,depth,torque",
+            input_swap_steps=2,
+        ),
+        dataset=SimpleNamespace(video_backend="pyav"),
+    )
+    val_loss = ValLoss(FakeValDataset14(), policy, pre, cfg, "cpu", n_frames=4, batch_size=2)
+    metrics = val_loss(policy)
+    assert {"val_loss_actor", "val_action_mse", "val_video_mse"} <= set(metrics)
+    for factor in ("image", "depth", "state", "torque"):
+        assert f"val_swap_{factor}" in metrics
+        assert np.isfinite(metrics[f"val_swap_{factor}"])
+    assert "val_swap_velocity" not in metrics
+    assert any("The motion is forward + down." in cap or "The motion is down." in cap for cap in val_loss._contexts)
+
+    # 3. build_training_batch + build_inference_batch emit motion clauses and stack 3-frame wrist depth.
+    from lerobot.rl.flux3.rl_flux3_trainer import WRIST_DEPTH_ROW
+
+    trainer = Flux3Trainer()
+    fake_mmap = np.stack(
+        [np.full((64, 64), 700, dtype=np.uint16), np.full((64, 64), 850, dtype=np.uint16), np.full((64, 64), 1000, dtype=np.uint16)],
+        axis=0,
+    )
+    trainer._depth_mmaps = [(0, 3, fake_mmap)]
+    trainer._depth_orig_hw = (64, 64)
+    raw_train = {
+        "complementary_info": {
+            "task_index": torch.tensor([0]),
+            "subtask_index": torch.tensor([0]),
+            MISTAKE: torch.tensor([False]),
+            SPEED: torch.tensor([1]),
+            MOTION: torch.tensor([MOTION_TO_INDEX["forward + down"]]),
+            STATE_WINDOW: torch.zeros(1, 4, 14),
+            COMMAND_WINDOW: torch.zeros(1, 4 + 18, 7),
+            WRIST_DEPTH_ROW: torch.tensor([[0, 1, 2]]),
+            f"future.{CAMERA}": torch.zeros(1, 9, 3, 64, 64, dtype=torch.uint8),
+            "future.observation.images.wrist": torch.zeros(1, 9, 3, 64, 64, dtype=torch.uint8),
+            "future_visual_valid": torch.tensor([True]),
+        }
+    }
+    obs_train = {
+        f"history.{CAMERA}": torch.zeros(1, 2, 3, 64, 64, dtype=torch.uint8),
+        CAMERA: torch.zeros(1, 3, 64, 64, dtype=torch.uint8),
+        "history.observation.images.wrist": torch.zeros(1, 2, 3, 64, 64, dtype=torch.uint8),
+        "observation.images.wrist": torch.zeros(1, 3, 64, 64, dtype=torch.uint8),
+    }
+    train_batch = trainer.build_training_batch(raw_train, obs_train, None, None, lambda b: b, FakeValDataset14(), cfg)
+    assert train_batch["task"] == [
+        "The task is to build on the green board. The current step is push in white 2x6. "
+        "No mistakes are made. The speed is normal. The motion is forward + down."
+    ]
+    assert [int(train_batch["observation.wrist_depth_frames"][0, i, 0, 0]) for i in range(3)] == [700, 850, 1000]
+
+    obs_inf = {
+        f"history.{CAMERA}": torch.zeros(1, 2, 3, 64, 64),
+        CAMERA: torch.zeros(1, 3, 64, 64),
+        "history.observation.images.wrist": torch.zeros(1, 2, 3, 64, 64),
+        "observation.images.wrist": torch.zeros(1, 3, 64, 64),
+        f"history.{OBS_STATE}": torch.zeros(1, 3, 7),
+        OBS_STATE: torch.zeros(1, 7),
+        "history.depth.wrist.depth": torch.tensor([[[[800.0]], [[950.0]]]]).expand(1, 2, 64, 64),
+        "observation.depth.wrist": torch.full((1, 64, 64), 1100.0),
+    }
+    inf_batch = trainer.build_inference_batch(
+        obs_inf,
+        "build on the green board",
+        cfg,
+        preprocessor=lambda b: b,
+        subtask="push in white 2x6",
+        subtask_metadata={"motion": "left + up"},
+        torques=[[0.25] * 7],
+        last_action=None,
+    )
+    assert inf_batch["task"] == [
+        "The task is to build on the green board. The current step is push in white 2x6. "
+        "No mistakes are made. The speed is normal. The motion is left + up."
+    ]
+    assert inf_batch[OBS_STATE].shape == (1, 4, 14)
+    assert inf_batch["observation.depth.wrist"].shape == (1, 3, 64, 64)
+    assert [int(inf_batch["observation.depth.wrist"][0, i, 0, 0]) for i in range(3)] == [800, 950, 1100]
+
+
+def test_prepare_buffer_resolves_remapped_multi_source_subtasks(tmp_path):
+    """Secondary offline buffers remap subtask/task indices into sources[0]; prepare_buffer must resolve against that vocabulary."""
+    import json
+
+    import pyarrow as pa
+
+    from lerobot.rl.buffer import ReplayBuffer
+    from lerobot.rl.offline_dataset_utils import materialize_dataset_labels
+
+    def make_root(name: str, subtasks: list[str], window_subtasks: tuple[str, str]):
+        root = tmp_path / name
+        (root / "data" / "chunk-000").mkdir(parents=True)
+        (root / "meta").mkdir(parents=True)
+        n = 6
+        rng = np.random.default_rng(7)
+        df = pd.DataFrame(
+            {
+                "index": range(n),
+                "episode_index": [0] * n,
+                "frame_index": range(n),
+                "timestamp": np.arange(n, dtype=np.float32) / 30.0,
+                "task_index": [0] * n,
+                ACTION: list(rng.normal(size=(n, 7)).astype(np.float32)),
+                OBS_STATE: list(rng.normal(size=(n, 7)).astype(np.float32)),
+                windows.OBS_EFFORT: list(rng.normal(size=(n, 7)).astype(np.float32)),
+            }
+        )
+        df.to_parquet(root / "data" / "chunk-000" / "file-000.parquet")
+        pd.DataFrame({"from_index": [], "to_index": [], "mistake": []}).to_parquet(root / "meta" / "mistakes.parquet")
+        pd.DataFrame({"from_index": [0], "to_index": [n], "level": ["fast"]}).to_parquet(
+            root / "meta" / "speed_level.parquet"
+        )
+        (root / "meta" / "subtask_windows.json").write_text(
+            json.dumps(
+                {
+                    "episodes": {
+                        "0": [
+                            {"from_index": 0, "to_index": 3, "subtask": window_subtasks[0]},
+                            {"from_index": 3, "to_index": n, "subtask": window_subtasks[1]},
+                        ]
+                    }
+                }
+            )
+        )
+        arrow_table = pa.Table.from_pandas(df[["index", "episode_index", "task_index"]], preserve_index=False)
+        ds = SimpleNamespace(
+            root=root,
+            fps=30,
+            hf_dataset=SimpleNamespace(column_names=arrow_table.column_names, data=arrow_table),
+            meta=SimpleNamespace(
+                robot_type="rebot_b601_follower",
+                tasks=pd.DataFrame({"task_index": [0]}, index=pd.Index(["build on the green board"], name="task")),
+                subtasks=pd.DataFrame(
+                    {"subtask_index": list(range(len(subtasks)))},
+                    index=pd.Index(subtasks, name="subtask"),
+                ),
+            ),
+        )
+        buf = ReplayBuffer(
+            capacity=n,
+            device="cpu",
+            state_keys=[CAMERA, "observation.images.wrist"],
+            storage_device="cpu",
+            image_storage_dtype="uint8",
+            image_storage_size=(64, 64),
+        )
+        buf.size = buf.position = n
+        buf.states = {
+            CAMERA: torch.zeros(n, 3, 4, 4, dtype=torch.uint8),
+            "observation.images.wrist": torch.zeros(n, 3, 4, 4, dtype=torch.uint8),
+        }
+        buf.next_states = buf.states
+        buf.dones = torch.zeros(n, dtype=torch.bool)
+        buf.truncateds = torch.zeros(n, dtype=torch.bool)
+        buf.complementary_info = {}
+        buf.complementary_info_keys = []
+        buf.dataset = ds
+        return ds, buf
+
+    # Primary has 3 subtasks (indices 0, 1, 2). Secondary has 2 subtasks (local indices 0, 1):
+    # - local 0 ("return home") remaps to master index 2 (collides with local range if local table were used, or OOB if len==2!)
+    # - local 1 ("push in brown 2x2") is new -> remaps to master index 3 (out of bounds for secondary's 2-entry local table).
+    main_ds, main_buf = make_root(
+        "lego1",
+        ["approach white 2x2", "grasp white 2x2", "return home"],
+        ("approach white 2x2", "return home"),
+    )
+    peer_ds, peer_buf = make_root(
+        "lego2",
+        ["return home", "push in brown 2x2"],
+        ("return home", "push in brown 2x2"),
+    )
+
+    materialize_dataset_labels(main_buf, main_ds, main_ds, source_index=0)
+    materialize_dataset_labels(peer_buf, peer_ds, main_ds, source_index=1)
+
+    cfg = SimpleNamespace(
+        policy=runtime_config(
+            split_state_tokens=True,
+            use_wrist_depth=False,
+            caption_include_quality=False,
+            caption_include_speed=True,
+            caption_include_motion=False,
+            input_features={
+                CAMERA: runtime_config().input_features[CAMERA],
+                "observation.images.wrist": runtime_config().input_features["observation.images.wrist"],
+                OBS_STATE: runtime_config().input_features[OBS_STATE].__class__(
+                    type=runtime_config().input_features[OBS_STATE].type, shape=(14,)
+                ),
+            },
+        )
+    )
+
+    trainer = Flux3Trainer()
+    trainer.sync_subtask_vocabulary(None, main_ds)
+    trainer.prepare_buffer(main_buf, cfg)
+    trainer.prepare_buffer(peer_buf, cfg)
+
+    expected = {
+        render_caption("build on the green board", sub, False, "fast")
+        for sub in ("approach white 2x2", "return home", "push in brown 2x2")
+    }
+    assert trainer._observed_captions == expected
+
+
+def test_runtime_policy_deduplicates_vae_and_chunks_large_stacked_batches(monkeypatch):
+    from lerobot.policies.flux3 import Flux3Policy
+    from lerobot.policies.flux3.wrist_depth import wrist_depth_observation_key
+    from lerobot.rl.flux3.inference import COMMAND_HISTORY, Flux3RuntimePolicy
+    from tests.policies.flux3.helpers import FakeVideoVAE, MockTextEncoder
+
+    vae_calls: list[int] = []
+
+    class CountingHistoryVAE(FakeVideoVAE):
+        def encode_task(self, video):
+            vae_calls.append(int(video.shape[0]))
+            return super().encode(video[:, :, : 1 + 4 * ((video.shape[2] - 1) // 4)])
+
+    monkeypatch.setattr(Flux3Policy, "_build_video_vae", lambda self, cfg: CountingHistoryVAE())
+    monkeypatch.setattr(
+        Flux3Policy,
+        "_build_text_encoder",
+        lambda self, cfg: MockTextEncoder(self.dit_params.context_in_dim),
+    )
+
+    stats = {
+        "state": {"q01": [-1.0] * 14, "q99": [1.0] * 14},
+        "action": {"q01": [[-1.0] * 7 for _ in range(18)], "q99": [[1.0] * 7 for _ in range(18)]},
+    }
+    cfg = runtime_config(
+        action_representation="anchor",
+        split_state_tokens=True,
+        n_obs_steps=4,
+        obs_offsets_frames=[-60, -30, -15, 0],
+        camera_snapshot_offsets_frames={CAMERA: [-60, -30, 0]},
+        camera_layout="single",
+        camera_keys=[CAMERA],
+        use_wrist_depth=True,
+        wrist_depth_mode="rope_stem",
+        wrist_depth_camera=CAMERA,
+        wrist_depth_offsets_frames=[-60, -30, 0],
+        canvas_hw=(64, 64),
+        chunk_size=18,
+        n_action_steps=18,
+        future_video_stride=1,
+        text_fixed_length=16,
+        num_inference_steps=2,
+        normalization_stats=stats,
+        input_features={
+            CAMERA: runtime_config().input_features[CAMERA],
+            OBS_STATE: runtime_config().input_features[OBS_STATE].__class__(
+                type=runtime_config().input_features[OBS_STATE].type, shape=(14,)
+            ),
+        },
+        dit_config={
+            "hidden_size": 64,
+            "num_heads": 2,
+            "axes_dim": [8, 8, 8, 8],
+            "depth": 1,
+            "depth_single_blocks": 1,
+            "depth_late_blocks": 0,
+        },
+    )
+    policy = Flux3RuntimePolicy(cfg).eval()
+    b = 40  # > max_dit_batch (32), with only 2 unique camera/depth windows (as in 64-cell input_swap)
+    cam_a = torch.zeros(1, 3, 3, 64, 64)
+    cam_d = torch.ones(1, 3, 3, 64, 64) * 0.5
+    dep_a = torch.full((1, 3, 32, 32), 100.0)
+    dep_d = torch.full((1, 3, 32, 32), 150.0)
+    d_key = wrist_depth_observation_key(cfg)
+    cams = torch.cat([cam_a if i % 2 == 0 else cam_d for i in range(b)], dim=0)
+    deps = torch.cat([dep_a if i % 3 == 0 else dep_d for i in range(b)], dim=0)
+    states = torch.linspace(-0.5, 0.5, b * 4 * 14).reshape(b, 4, 14)
+    past = torch.zeros(b, 4, 7)
+    tasks = [f"caption_{i % 4}" for i in range(b)]
+    n_pred = policy.packer.predicted_latent_frames(cfg)
+    g = torch.Generator().manual_seed(7)
+    vid_noise = torch.randn(1, 96, n_pred, *cfg.future_latent_hw, generator=g).expand(b, -1, -1, -1, -1).contiguous()
+    act_noise = torch.randn(1, cfg.action_dim, cfg.chunk_size, generator=g).expand(b, -1, -1).contiguous()
+
+    stacked_out = policy.predict_action_chunk(
+        {"task": tasks, CAMERA: cams, d_key: deps, OBS_STATE: states, COMMAND_HISTORY: past},
+        noise=act_noise,
+        video_noise=vid_noise,
+    )
+    assert sum(vae_calls) == 6, f"Expected Video VAE to encode 2 unique videos x 3 snapshots = 6 frames instead of {b * 3}, got {vae_calls}"
+    assert stacked_out.shape == (b, 18, 7)
+
+    # Compare rows in both microbatches (row 0 and row 35) against single-row inference at the same noise.
+    for idx in (0, 1, 35):
+        single_out = policy.predict_action_chunk(
+            {
+                "task": [tasks[idx]],
+                CAMERA: cams[idx : idx + 1],
+                d_key: deps[idx : idx + 1],
+                OBS_STATE: states[idx : idx + 1],
+                COMMAND_HISTORY: past[idx : idx + 1],
+            },
+            noise=act_noise[idx : idx + 1],
+            video_noise=vid_noise[idx : idx + 1],
+        )
+        assert torch.allclose(stacked_out[idx], single_out[0], atol=1e-4, rtol=1e-4)
+
+
+
+

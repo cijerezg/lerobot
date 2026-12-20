@@ -38,6 +38,8 @@ from lerobot.policies.flux3.wrist_depth import (
     DEFAULT_CAM_TO_TOOL_R,
     DEFAULT_CAM_TO_TOOL_T,
     DEFAULT_D405_INTRINSICS,
+    DEFAULT_LOG_SCALE_M,
+    WRIST_DEPTH_MODES,
     wrist_camera_grid,
     wrist_depth_feature_dim,
 )
@@ -164,13 +166,16 @@ class Flux3Config(PreTrainedConfig):
     camera_layout: str = "side_by_side"
     camera_keys: list[str] | None = None
     canvas_hw: tuple[int, int] = (256, 512)
-    # Near-field tool-frame wrist depth tokens (opt-in; 52x52 -> 4x4 fold -> 13x13 tokens entering single_blocks).
+    # Near-field tool-frame wrist depth tokens (opt-in; "legacy" 52x52 MLP or "rope_stem" 2-block 4D RoPE stem).
     use_wrist_depth: bool = False
+    wrist_depth_mode: str = "legacy"
     wrist_depth_camera: str = "observation.images.wrist"
+    wrist_depth_offsets_frames: list[int] | None = None
     wrist_depth_subgrid: int = 4
     wrist_depth_z_min_m: float = 0.04
     wrist_depth_z_max_m: float = 0.25
-    wrist_depth_dropout: float = 0.10
+    wrist_depth_log_scale_m: float = DEFAULT_LOG_SCALE_M
+    wrist_depth_dropout: float = 0.0
     wrist_depth_intrinsics: list[float] = field(default_factory=lambda: list(DEFAULT_D405_INTRINSICS))
     wrist_depth_cam_to_tool_r: list[list[float]] = field(
         default_factory=lambda: [list(r) for r in DEFAULT_CAM_TO_TOOL_R]
@@ -305,6 +310,24 @@ class Flux3Config(PreTrainedConfig):
                 raise ValueError(
                     f"len(obs_offsets_frames) ({len(self.obs_offsets_frames)}) must equal n_obs_steps ({self.n_obs_steps})"
                 )
+        if self.wrist_depth_mode not in WRIST_DEPTH_MODES:
+            raise ValueError(f"wrist_depth_mode must be one of {WRIST_DEPTH_MODES}, got {self.wrist_depth_mode!r}")
+        if self.wrist_depth_offsets_frames is not None:
+            self.wrist_depth_offsets_frames = [int(o) for o in self.wrist_depth_offsets_frames]
+            if (
+                not self.wrist_depth_offsets_frames
+                or self.wrist_depth_offsets_frames[-1] != 0
+                or any(
+                    a >= b
+                    for a, b in zip(self.wrist_depth_offsets_frames, self.wrist_depth_offsets_frames[1:], strict=False)
+                )
+            ):
+                raise ValueError(
+                    "wrist_depth_offsets_frames must be strictly ascending non-positive integers ending at 0, "
+                    f"got {self.wrist_depth_offsets_frames!r}"
+                )
+            if self.wrist_depth_mode == "legacy" and len(self.wrist_depth_offsets_frames) != 1:
+                raise ValueError("legacy wrist_depth_mode supports only a single [0] offset; use wrist_depth_mode='rope_stem'")
         if self.camera_snapshot_offsets_frames is not None:
             self.camera_snapshot_offsets_frames = {
                 str(cam): [int(o) for o in offs] for cam, offs in self.camera_snapshot_offsets_frames.items()
@@ -397,6 +420,25 @@ class Flux3Config(PreTrainedConfig):
     @property
     def state_dim(self) -> int:
         return int(self.robot_state_feature.shape[0])
+
+    @property
+    def include_velocity(self) -> bool:
+        return self.state_dim >= 3 * self.action_dim
+
+    @property
+    def split_state_groups(self) -> int:
+        return (self.state_dim // self.action_dim) if self.split_state_tokens else 1
+
+    @property
+    def wrist_depth_offsets(self) -> list[int]:
+        """Frame offsets of the wrist depth snapshots relative to now (e.g. [-60, -30, 0])."""
+        if self.wrist_depth_offsets_frames is not None:
+            return list(self.wrist_depth_offsets_frames)
+        return [0]
+
+    @property
+    def n_wrist_depth_steps(self) -> int:
+        return len(self.wrist_depth_offsets)
 
     @property
     def obs_offsets(self) -> list[int]:
@@ -544,6 +586,8 @@ class Flux3Config(PreTrainedConfig):
                 raise ValueError("wrist_depth_subgrid must be >= 1")
             if not (0.0 < self.wrist_depth_z_min_m < self.wrist_depth_z_max_m):
                 raise ValueError("wrist_depth_z_min_m / z_max_m must satisfy 0 < z_min < z_max")
+            if not (math.isfinite(self.wrist_depth_log_scale_m) and self.wrist_depth_log_scale_m > 0.0):
+                raise ValueError("wrist_depth_log_scale_m must be finite and > 0")
             if not (0.0 <= self.wrist_depth_dropout < 1.0):
                 raise ValueError("wrist_depth_dropout must be in [0, 1)")
             if len(self.wrist_depth_intrinsics) != 4:
@@ -573,15 +617,19 @@ class Flux3Config(PreTrainedConfig):
                         f"Partial future_cameras currently supports 1 camera or all cameras, got {self.future_cameras}"
                     )
                 packing.camera_canvas_bounds(self, self.future_cameras[0])
-        if self.split_state_tokens and state_dim != 3 * self.action_dim:
+        if self.split_state_tokens and state_dim not in (2 * self.action_dim, 3 * self.action_dim):
             raise ValueError(
-                f"split_state_tokens=True requires state_dim == 3 * action_dim ([pos, vel, torque]), "
-                f"got state_dim={state_dim}, action_dim={self.action_dim}"
+                f"split_state_tokens=True requires state_dim == 2 * action_dim ([pos, torque]) or "
+                f"3 * action_dim ([pos, vel, torque]), got state_dim={state_dim}, action_dim={self.action_dim}"
             )
 
     @property
     def wrist_depth_in_dim(self) -> int | None:
-        return wrist_depth_feature_dim(self.wrist_depth_subgrid) if self.use_wrist_depth else None
+        return (
+            wrist_depth_feature_dim(self.wrist_depth_subgrid, mode=self.wrist_depth_mode)
+            if self.use_wrist_depth
+            else None
+        )
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(

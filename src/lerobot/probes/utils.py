@@ -97,9 +97,10 @@ def makedirs(*paths: str) -> None:
 DEPLOYMENT_METADATA = {"quality": 5, "mistake": False, "speed": 5}
 
 # Rows a flux3 frame carries next to VELOCITY_KEY (`probe_complementary.*`): the motor torques of
-# the state window and the commands before the frame.
+# the state window, the commands before the frame, and the frame's motion-level index.
 MOTOR_TORQUE_KEY = "motor_torque"
 COMMAND_HISTORY_KEY = "command_history"
+MOTION_INDEX_KEY = "motion_index"
 
 _PACK_DROPOUT_FIELDS = (
     "subtask_dropout",
@@ -726,26 +727,52 @@ def probe_frame_inputs(
         obs[f"probe_complementary.{key}"] = column[global_idx][None]
 
     if cfg.policy.type == "flux3_rl":
-        # The state tokens: position, velocity and torque at each observation time, and the
+        # The state tokens: position (+ optional velocity) + torque at each observation time, and the
         # commands before the frame (the anchor of the delta actions).
-        from lerobot.probes.adapters.flux3 import frame_windows
+        from lerobot.probes.adapters.flux3 import MOTION_INDEX_KEY, frame_windows
 
         state_window, commands = frame_windows(dataset, cfg.policy, global_idx)
         n_joints = commands.shape[-1]
         obs["history.observation.state"] = state_window[None, :-1, :n_joints]
-        obs[f"probe_complementary.{VELOCITY_KEY}"] = state_window[None, :, n_joints : 2 * n_joints]
-        obs[f"probe_complementary.{MOTOR_TORQUE_KEY}"] = state_window[None, :, 2 * n_joints :]
+        if cfg.policy.include_velocity:
+            obs[f"probe_complementary.{VELOCITY_KEY}"] = state_window[None, :, n_joints : 2 * n_joints]
+            obs[f"probe_complementary.{MOTOR_TORQUE_KEY}"] = state_window[None, :, 2 * n_joints :]
+        else:
+            obs[f"probe_complementary.{MOTOR_TORQUE_KEY}"] = state_window[None, :, n_joints : 2 * n_joints]
         obs[f"probe_complementary.{COMMAND_HISTORY_KEY}"] = commands[None]
+        if getattr(cfg.policy, "caption_include_motion", False) and getattr(dataset, "root", None) is not None:
+            from lerobot.rl.flux3 import windows as flux3_windows
+
+            mot_cache_key = ("motion_levels", str(dataset.root))
+            if not hasattr(probe_frame_inputs, "_motion_cache"):
+                probe_frame_inputs._motion_cache = {}
+            if mot_cache_key not in probe_frame_inputs._motion_cache:
+                probe_frame_inputs._motion_cache[mot_cache_key] = flux3_windows.motion_levels(dataset.root, len(dataset))
+            mot_idx = int(probe_frame_inputs._motion_cache[mot_cache_key][global_idx])
+            obs[f"probe_complementary.{MOTION_INDEX_KEY}"] = torch.tensor([[mot_idx]], dtype=torch.long)
         if with_depth and getattr(cfg.policy, "use_wrist_depth", False) and depth_present:
             from lerobot.policies.flux3.wrist_depth import wrist_depth_observation_key
-            from lerobot.rl.flux3.wrist_depth_data import load_causal_wrist_depth_png, wrist_depth_role
-
-            depth = load_causal_wrist_depth_png(
-                dataset.root, episode_idx, frame_idx, depth_role=wrist_depth_role(cfg.policy)
+            from lerobot.rl.flux3.wrist_depth_data import (
+                load_causal_wrist_depth_png,
+                load_causal_wrist_depth_window,
+                wrist_depth_role,
             )
-            obs[wrist_depth_observation_key(cfg.policy)] = torch.from_numpy(
-                depth.astype(np.float32)
-            ).reshape(1, 1, *depth.shape)
+
+            role = wrist_depth_role(cfg.policy)
+            if cfg.policy.n_wrist_depth_steps > 1:
+                depth = load_causal_wrist_depth_window(
+                    dataset.root, episode_idx, frame_idx, cfg.policy.wrist_depth_offsets, depth_role=role
+                )
+                obs[wrist_depth_observation_key(cfg.policy)] = torch.from_numpy(
+                    depth.astype(np.float32)
+                ).unsqueeze(0)
+            else:
+                depth = load_causal_wrist_depth_png(
+                    dataset.root, episode_idx, frame_idx, depth_role=role
+                )
+                obs[wrist_depth_observation_key(cfg.policy)] = torch.from_numpy(
+                    depth.astype(np.float32)
+                ).reshape(1, 1, *depth.shape)
 
     result = {
         "obs": obs,

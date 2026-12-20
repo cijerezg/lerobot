@@ -13,11 +13,15 @@ import torchvision.transforms.functional as F_vision
 from torch import nn
 
 from lerobot.policies.flux3 import Flux3Policy, make_flux3_pre_post_processors
-from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_GRID, wrist_depth_observation_key
+from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_FRAMES, WRIST_DEPTH_GRID, wrist_depth_observation_key
 from lerobot.rl.flux3 import windows
 from lerobot.rl.flux3.inference import COMMAND_HISTORY, Flux3RuntimePolicy, chunk_postprocessor, state_window
-from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS, render_caption
-from lerobot.rl.flux3.wrist_depth_data import load_or_build_root_depth_cache
+from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, SPEED_LEVELS, render_caption
+from lerobot.rl.flux3.wrist_depth_data import (
+    depth_window_rows,
+    load_or_build_root_depth_cache,
+    load_or_build_root_depth_frames_cache,
+)
 from lerobot.rl.offline_dataset_utils import (
     _idx_to_subtask_name,
     _idx_to_task_name,
@@ -30,12 +34,13 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.transition import move_transition_to_device
 
 # Buffer columns of one frame's training window.
-STATE_WINDOW = "flux3_state_window"  # [n_obs_steps, 21]
+STATE_WINDOW = "flux3_state_window"  # [n_obs_steps, 14 or 21]
 COMMAND_WINDOW = "flux3_command_window"  # [n_obs_steps + chunk_size, 7], absolute commands
 MISTAKE = "flux3_mistake"
 SPEED = "flux3_speed"
 QUALITY_HIGH = "flux3_quality_high"
-WRIST_DEPTH_ROW = "flux3_wrist_depth_row"  # int32 row into Flux3Trainer._depth_grid_table
+MOTION = "flux3_motion"
+WRIST_DEPTH_ROW = "flux3_wrist_depth_row"  # int32 row(s) into Flux3Trainer depth cache
 
 
 class Flux3Trainer(Trainer):
@@ -43,7 +48,12 @@ class Flux3Trainer(Trainer):
         super().__init__()
         self._depth_chunks: list[torch.Tensor] = []
         self._depth_grid_table: torch.Tensor | None = None
+        self._depth_mmaps: list[tuple[int, int, np.memmap]] = []
+        self._depth_orig_hw: tuple[int, int] | None = None
         self._depth_row_offset: int = 0
+        self._observed_captions: set[str] = set()
+        self._vocabulary_dataset: Any = None
+
     def make_policy(self, cfg) -> nn.Module:
         if cfg.policy.pretrained_path:
             saved = json.loads((Path(cfg.policy.pretrained_path) / "config.json").read_text())
@@ -55,6 +65,7 @@ class Flux3Trainer(Trainer):
             cfg.policy.delta_absolute_dims,
             action_representation=cfg.policy.action_representation,
             chunk_size=cfg.policy.chunk_size,
+            include_velocity=cfg.policy.include_velocity,
         )
         cfg.policy.normalization_stats = stats
         for stream, q in stats.items():
@@ -69,6 +80,9 @@ class Flux3Trainer(Trainer):
 
     def make_processors(self, cfg, dataset=None, is_main_process: bool = True) -> tuple:
         return make_flux3_pre_post_processors(cfg.policy)
+
+    def sync_subtask_vocabulary(self, preprocessor, dataset, is_main_process: bool = True) -> None:
+        self._vocabulary_dataset = dataset
 
     def freeze_model(self, policy: nn.Module, cfg) -> None:
         if hasattr(policy, "apply_freeze"):
@@ -86,10 +100,25 @@ class Flux3Trainer(Trainer):
         # one optimizer, two parameter groups: the trunk, and the fresh heads at their own rate
         return [{"name": "policy", "lr": cfg.policy.optimizer_lr, "params": policy.get_optim_params()}]
 
+    def _gather_depth_memmap_frames(self, global_rows: np.ndarray) -> np.ndarray:
+        """Gather ``[*global_rows.shape, px_h, px_w]`` uint16 frames across registered root memmaps."""
+        flat = global_rows.reshape(-1)
+        if not self._depth_mmaps:
+            raise RuntimeError("No wrist depth memmaps prepared")
+        _, _, first_mm = self._depth_mmaps[0]
+        px_h, px_w = first_mm.shape[1], first_mm.shape[2]
+        out = np.empty((len(flat), px_h, px_w), dtype=np.uint16)
+        for lo, hi, mm in self._depth_mmaps:
+            mask = (flat >= lo) & (flat < hi)
+            if mask.any():
+                out[mask] = mm[flat[mask] - lo]
+        return out.reshape(*global_rows.shape, px_h, px_w)
+
     def prepare_buffer(self, buffer, cfg) -> None:
         policy_cfg = cfg.policy
         root = buffer.dataset.root
-        frames = windows.read_frames(root)
+        inc_vel = policy_cfg.include_velocity
+        frames = windows.read_frames(root, include_velocity=inc_vel)
         n = len(frames)
         speed = windows.speed_levels(root, n)
         subtask = buffer.complementary_info["subtask_index"][:n]
@@ -97,25 +126,90 @@ class Flux3Trainer(Trainer):
             raise ValueError(
                 f"{root}: {int((subtask < 0).sum())} frames without a subtask, {int((speed < 0).sum())} without a speed level"
             )
-        state_window = windows.windows(windows.states(frames), frames, policy_cfg.obs_offsets)
+        state_window_arr = windows.windows(
+            windows.states(frames, include_velocity=inc_vel), frames, policy_cfg.obs_offsets
+        )
         command_window = windows.windows(
             np.stack(frames[ACTION]).astype(np.float32),
             frames,
             range(-policy_cfg.n_obs_steps, policy_cfg.chunk_size),
         )
-        _install_buffer_column(buffer, STATE_WINDOW, torch.as_tensor(state_window), fill_value=0)
+        mistake_arr = windows.mistakes(root, n)
+        _install_buffer_column(buffer, STATE_WINDOW, torch.as_tensor(state_window_arr), fill_value=0)
         _install_buffer_column(buffer, COMMAND_WINDOW, torch.as_tensor(command_window), fill_value=0)
-        _install_buffer_column(buffer, MISTAKE, torch.as_tensor(windows.mistakes(root, n)), fill_value=False)
+        _install_buffer_column(buffer, MISTAKE, torch.as_tensor(mistake_arr), fill_value=False)
         _install_buffer_column(buffer, SPEED, torch.as_tensor(speed))
-        if getattr(policy_cfg, "caption_include_quality", False):
-            _install_buffer_column(buffer, QUALITY_HIGH, torch.as_tensor(windows.quality_high(root, n)), fill_value=False)
+
+        inc_qual = bool(getattr(policy_cfg, "caption_include_quality", False))
+        inc_spd = bool(getattr(policy_cfg, "caption_include_speed", True))
+        inc_mot = bool(getattr(policy_cfg, "caption_include_motion", False))
+        qual_arr = windows.quality_high(root, n) if inc_qual else None
+        if qual_arr is not None:
+            _install_buffer_column(buffer, QUALITY_HIGH, torch.as_tensor(qual_arr), fill_value=False)
+        mot_arr = windows.motion_levels(root, n) if inc_mot else None
+        if mot_arr is not None:
+            if (mot_arr < 0).any():
+                raise ValueError(f"{root}: {int((mot_arr < 0).sum())} frames without a motion level")
+            _install_buffer_column(buffer, MOTION, torch.as_tensor(mot_arr), fill_value=0)
+
+        # Record observed captions in this buffer so _warm_and_offload_text_encoder warms only realized prompts
+        # rather than the full (subtasks x quality x speed x 27-motion) Cartesian explosion.
+        # complementary_info["task_index"] / ["subtask_index"] are remapped into the collection-wide
+        # vocabulary dataset (sources[0]), not buffer.dataset's local table.
+        vocab_dataset = getattr(buffer, "vocabulary_dataset", None) or self._vocabulary_dataset or buffer.dataset
+        task_map = _idx_to_task_name(vocab_dataset)
+        subtask_map = _idx_to_subtask_name(vocab_dataset)
+        task_col = buffer.complementary_info.get("task_index")
+        t_list = task_col[:n].tolist() if task_col is not None else [0] * n
+        s_list = subtask.tolist()
+        seen_tuples = set(
+            zip(
+                t_list,
+                s_list,
+                mistake_arr.tolist(),
+                speed.tolist(),
+                qual_arr.tolist() if qual_arr is not None else [None] * n,
+                mot_arr.tolist() if mot_arr is not None else [None] * n,
+                strict=True,
+            )
+        )
+        for t_i, s_i, m_b, sp_i, q_b, mo_i in seen_tuples:
+            task_txt = task_map.get(int(t_i), str(policy_cfg.task))
+            sub_txt = subtask_map[int(s_i)]
+            self._observed_captions.add(
+                render_caption(
+                    task_txt,
+                    sub_txt,
+                    bool(m_b),
+                    SPEED_LEVELS[int(sp_i)],
+                    quality_high=(bool(q_b) if inc_qual and q_b is not None else None),
+                    include_speed=inc_spd,
+                    motion=(MOTION_LEVELS[int(mo_i)] if inc_mot and mo_i is not None else None),
+                )
+            )
+
         if getattr(policy_cfg, "use_wrist_depth", False):
-            grids, frame_to_row = load_or_build_root_depth_cache(root, policy_cfg, device=policy_cfg.device)
-            global_rows = torch.from_numpy(frame_to_row.astype(np.int32)) + int(self._depth_row_offset)
-            self._depth_row_offset += int(len(grids))
-            self._depth_chunks.append(grids)
-            self._depth_grid_table = torch.cat(self._depth_chunks, dim=0)
-            _install_buffer_column(buffer, WRIST_DEPTH_ROW, global_rows, fill_value=-1)
+            if getattr(policy_cfg, "wrist_depth_mode", "legacy") == "rope_stem":
+                mmap, frame_to_row, orig_hw = load_or_build_root_depth_frames_cache(root, policy_cfg)
+                if self._depth_orig_hw is None:
+                    self._depth_orig_hw = orig_hw
+                win_rows = depth_window_rows(
+                    frame_to_row,
+                    frames["episode_index"].to_numpy(dtype=np.int64),
+                    policy_cfg.wrist_depth_offsets,
+                )
+                lo = int(self._depth_row_offset)
+                hi = lo + int(len(mmap))
+                self._depth_row_offset = hi
+                self._depth_mmaps.append((lo, hi, mmap))
+                _install_buffer_column(buffer, WRIST_DEPTH_ROW, torch.from_numpy(win_rows) + lo, fill_value=lo)
+            else:
+                grids, frame_to_row = load_or_build_root_depth_cache(root, policy_cfg, device=policy_cfg.device)
+                global_rows = torch.from_numpy(frame_to_row.astype(np.int32)) + int(self._depth_row_offset)
+                self._depth_row_offset += int(len(grids))
+                self._depth_chunks.append(grids)
+                self._depth_grid_table = torch.cat(self._depth_chunks, dim=0)
+                _install_buffer_column(buffer, WRIST_DEPTH_ROW, global_rows, fill_value=-1)
         buffer.use_drq = False
         if policy_cfg.conditioning == "history" and getattr(buffer, "history_offsets", None):
             expected_img_back = [-o for o in policy_cfg.image_obs_offsets[:-1]]
@@ -139,8 +233,10 @@ class Flux3Trainer(Trainer):
         subtasks = _idx_to_subtask_name(dataset)
         inc_qual = bool(getattr(cfg.policy, "caption_include_quality", False))
         inc_spd = bool(getattr(cfg.policy, "caption_include_speed", True))
+        inc_mot = bool(getattr(cfg.policy, "caption_include_motion", False))
         qual_list = info[QUALITY_HIGH].tolist() if (inc_qual and QUALITY_HIGH in info) else [None] * batch_size
-        batch = {
+        mot_list = info[MOTION].tolist() if (inc_mot and MOTION in info) else [None] * batch_size
+        batch: dict[str, Any] = {
             "task": [
                 render_caption(
                     task,
@@ -149,13 +245,15 @@ class Flux3Trainer(Trainer):
                     SPEED_LEVELS[speed],
                     quality_high=(bool(q) if inc_qual and q is not None else None),
                     include_speed=inc_spd,
+                    motion=(MOTION_LEVELS[int(mo)] if inc_mot and mo is not None else None),
                 )
-                for task, subtask, mistake, speed, q in zip(
+                for task, subtask, mistake, speed, q, mo in zip(
                     tasks,
                     info["subtask_index"].tolist(),
                     info[MISTAKE].tolist(),
                     info[SPEED].tolist(),
                     qual_list,
+                    mot_list,
                     strict=True,
                 )
             ],
@@ -170,10 +268,20 @@ class Flux3Trainer(Trainer):
             )
             batch[camera] = video.float() / 255
         if getattr(cfg.policy, "use_wrist_depth", False):
-            if self._depth_grid_table is None:
-                raise RuntimeError("use_wrist_depth=True but Flux3Trainer._depth_grid_table was not prepared")
-            rows = info[WRIST_DEPTH_ROW].long().cpu()
-            batch[WRIST_DEPTH_GRID] = self._depth_grid_table[rows].to(info[WRIST_DEPTH_ROW].device)
+            dev = info[WRIST_DEPTH_ROW].device
+            if getattr(cfg.policy, "wrist_depth_mode", "legacy") == "rope_stem":
+                rows_np = info[WRIST_DEPTH_ROW].detach().cpu().numpy().astype(np.int64, copy=False)
+                frames_u16 = self._gather_depth_memmap_frames(rows_np)
+                batch[WRIST_DEPTH_FRAMES] = torch.from_numpy(frames_u16.astype(np.int32)).to(dev)
+                if self._depth_orig_hw is not None:
+                    batch["observation.wrist_depth_orig_hw"] = torch.tensor(
+                        self._depth_orig_hw, dtype=torch.int64, device=dev
+                    )
+            else:
+                if self._depth_grid_table is None:
+                    raise RuntimeError("use_wrist_depth=True but Flux3Trainer._depth_grid_table was not prepared")
+                rows = info[WRIST_DEPTH_ROW].long().cpu()
+                batch[WRIST_DEPTH_GRID] = self._depth_grid_table[rows].to(dev)
         batch = preprocessor(batch)
         # a window that reaches past the end of its episode is left out of the loss
         batch["action_is_pad"] = ~info["future_visual_valid"]
@@ -186,31 +294,62 @@ class Flux3Trainer(Trainer):
     def _warm_and_offload_text_encoder(self, raw_policy: Flux3Policy, dataset, device, cfg) -> None:
         target_dev = torch.device(device)
         tasks = sorted(set(_idx_to_task_name(dataset).values()) | {str(cfg.policy.task)})
-        subtasks_set = set(_idx_to_subtask_name(dataset).values())
-        subtasks_set.update(getattr(cfg.policy, "eval_subtasks", None) or ())
-        eval_home = getattr(cfg.policy, "eval_home_subtask", None)
-        if eval_home:
-            subtasks_set.add(str(eval_home))
         inc_qual = bool(getattr(cfg.policy, "caption_include_quality", False))
         inc_spd = bool(getattr(cfg.policy, "caption_include_speed", True))
-        qual_opts = (False, True) if inc_qual else (None,)
-        spd_opts = SPEED_LEVELS if inc_spd else (SPEED_LEVELS[0],)
+        inc_mot = bool(getattr(cfg.policy, "caption_include_motion", False))
         captions = {""}
-        for task in tasks:
-            for subtask in sorted(subtasks_set):
-                for mistake in (False, True):
-                    for q_opt in qual_opts:
-                        for speed in spd_opts:
-                            captions.add(
-                                render_caption(
-                                    task,
-                                    subtask,
-                                    mistake,
-                                    speed,
-                                    quality_high=q_opt,
-                                    include_speed=inc_spd,
-                                )
+        if self._observed_captions:
+            captions.update(self._observed_captions)
+            eval_subs = set(getattr(cfg.policy, "eval_subtasks", None) or ())
+            eval_home = getattr(cfg.policy, "eval_home_subtask", None)
+            if eval_home:
+                eval_subs.add(str(eval_home))
+            eval_mots = {str(getattr(cfg.policy, "eval_motion", "neutral"))}
+            if getattr(cfg.policy, "eval_subtask_motions", None):
+                eval_mots.update(str(m) for m in cfg.policy.eval_subtask_motions)
+            if getattr(cfg.policy, "eval_home_motion", None):
+                eval_mots.add(str(cfg.policy.eval_home_motion))
+            mot_opts = tuple(sorted(eval_mots)) if inc_mot else (None,)
+            for task in tasks:
+                for subtask in sorted(eval_subs):
+                    for mo in mot_opts:
+                        captions.add(
+                            render_caption(
+                                task,
+                                subtask,
+                                False,
+                                str(getattr(cfg.policy, "eval_speed", "fast")),
+                                quality_high=(True if inc_qual else None),
+                                include_speed=inc_spd,
+                                motion=mo,
                             )
+                        )
+        else:
+            subtasks_set = set(_idx_to_subtask_name(dataset).values())
+            subtasks_set.update(getattr(cfg.policy, "eval_subtasks", None) or ())
+            eval_home = getattr(cfg.policy, "eval_home_subtask", None)
+            if eval_home:
+                subtasks_set.add(str(eval_home))
+            qual_opts = (False, True) if inc_qual else (None,)
+            spd_opts = SPEED_LEVELS if inc_spd else (SPEED_LEVELS[0],)
+            mot_opts = MOTION_LEVELS if inc_mot else (None,)
+            for task in tasks:
+                for subtask in sorted(subtasks_set):
+                    for mistake in (False, True):
+                        for q_opt in qual_opts:
+                            for speed in spd_opts:
+                                for mo in mot_opts:
+                                    captions.add(
+                                        render_caption(
+                                            task,
+                                            subtask,
+                                            mistake,
+                                            speed,
+                                            quality_high=q_opt,
+                                            include_speed=inc_spd,
+                                            motion=mo,
+                                        )
+                                    )
         for cap in sorted(captions):
             raw_policy._context(cap, target_dev)
         raw_policy.offload_text_encoder()
@@ -306,23 +445,37 @@ class Flux3Trainer(Trainer):
         return preprocessor, chunk_postprocessor(postprocessor)
 
     def build_inference_batch(self, observation: dict, task_str: str, cfg, **context) -> dict[str, Any]:
-        """The training batch's inputs from the runtime's observation (batch of 1, history windows oldest first).
-
-        context: preprocessor, subtask, velocities / torques (raw readings of the episode's last control steps),
-        last_action (the command before now, None at the start of an episode).
-        """
+        """The training batch's inputs from the runtime's observation (batch of 1, history windows oldest first)."""
         policy_cfg = cfg.policy
-        velocities = context["velocities"]
-        torques = context["torques"]
-        if not velocities:  # warm-up, before the first reading
-            velocities = torques = [[0.0] * policy_cfg.action_dim]
+        inc_vel = policy_cfg.include_velocity
+        velocities = context.get("velocities") or []
+        torques = context.get("torques") or []
+        if not torques:  # warm-up, before the first reading
+            torques = [[0.0] * policy_cfg.action_dim]
+        if inc_vel and not velocities:
+            velocities = [[0.0] * policy_cfg.action_dim]
         positions = torch.cat([observation[f"history.{OBS_STATE}"], observation[OBS_STATE][:, None]], dim=1)
-        state = state_window(positions[0].float().cpu().numpy(), velocities, torques, policy_cfg.obs_offsets)
+        state = state_window(
+            positions[0].float().cpu().numpy(),
+            velocities,
+            torques,
+            policy_cfg.obs_offsets,
+            include_velocity=inc_vel,
+        )
         last_action = context["last_action"]
         if last_action is None:  # no command yet: the arm holds its position
             last_action = observation[OBS_STATE]
         inc_qual = bool(getattr(policy_cfg, "caption_include_quality", False))
         inc_spd = bool(getattr(policy_cfg, "caption_include_speed", True))
+        inc_mot = bool(getattr(policy_cfg, "caption_include_motion", False))
+        motion_str: str | None = None
+        if inc_mot:
+            meta = context.get("subtask_metadata") or context.get("metadata") or {}
+            motion_str = str(
+                meta.get("motion")
+                or context.get("motion")
+                or getattr(policy_cfg, "eval_motion", "neutral")
+            )
         batch = {
             "task": [
                 render_caption(
@@ -332,6 +485,7 @@ class Flux3Trainer(Trainer):
                     policy_cfg.eval_speed,
                     quality_high=(True if inc_qual else None),
                     include_speed=inc_spd,
+                    motion=motion_str,
                 )
             ],
             OBS_STATE: torch.as_tensor(state)[None],
@@ -348,6 +502,16 @@ class Flux3Trainer(Trainer):
             raw_d = torch.as_tensor(observation[depth_key], dtype=torch.float32)
             if raw_d.ndim == 2:
                 raw_d = raw_d.unsqueeze(0)
+            role = policy_cfg.wrist_depth_camera.rsplit(".", 1)[-1]
+            hist_depth_key = f"history.depth.{role}.depth"
+            if policy_cfg.n_wrist_depth_steps > 1 and hist_depth_key in observation:
+                hist_d = torch.as_tensor(observation[hist_depth_key], dtype=torch.float32)
+                if hist_d.ndim == 5 and hist_d.shape[2] == 1:
+                    hist_d = hist_d.squeeze(2)
+                elif hist_d.ndim == 3:
+                    hist_d = hist_d.unsqueeze(0)
+                cur_3d = raw_d.squeeze(1) if raw_d.ndim == 4 else raw_d
+                raw_d = torch.cat([hist_d, cur_3d[:, None]], dim=1)
             batch[depth_key] = raw_d
         return context["preprocessor"](batch)
 

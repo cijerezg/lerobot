@@ -243,3 +243,101 @@ def test_subtask_rerun_markdown_updates_across_keys():
     assert "`[p] 001200`" in md1
     assert "# 🏠 [HOME] return home" in md1
     assert "grasp white 2x6 along long side" in md1
+
+
+def test_motion_oracle_keys_and_rig_depth_history_injection():
+    from types import SimpleNamespace
+
+    from lerobot.configs.types import FeatureType, PolicyFeature
+    from lerobot.rl.flux3.rl_flux3 import Flux3RLConfig
+    from lerobot.rl.rtc_actor_runtime import _rig_history_offsets
+    from lerobot.rl.subtask_console import (
+        SubtaskConsole,
+        format_subtask_markdown,
+        script_metadata,
+        subtask_hud_snapshot,
+    )
+
+    cfg = Flux3RLConfig(
+        caption_include_motion=True,
+        eval_motion="neutral",
+        eval_subtasks=["approach white 2x6 along long side", "push in white 2x6"],
+        eval_home_subtask="return home",
+        use_wrist_depth=True,
+        wrist_depth_mode="rope_stem",
+        wrist_depth_offsets_frames=[-60, -30, 0],
+        obs_offsets_frames=[-60, -30, -15, 0],
+        n_obs_steps=4,
+        history_snapshots=3,
+        canvas_hw=(416, 832),
+        camera_keys=["observation.images.top", "observation.images.wrist"],
+        input_features={
+            "observation.images.top": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 416, 416)),
+            "observation.images.wrist": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 416, 416)),
+            "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(14,)),
+        },
+        output_features={"action": PolicyFeature(type=FeatureType.ACTION, shape=(7,))},
+    )
+    cfg.memory.history_keys = ["observation.images.top", "observation.images.wrist"]
+    cfg.memory.history_offsets_seconds = [-2.0, -1.0]
+
+    # _rig_history_offsets auto-injects depth.wrist.depth lookbacks without needing it in memory.history_keys
+    fake_env = SimpleNamespace(
+        fps=30,
+        features={"observation.images.top": {}, "observation.images.wrist": {}, "observation.state": {}},
+        features_map={},
+        robot=SimpleNamespace(
+            cameras={"top": SimpleNamespace(use_depth=False), "wrist": SimpleNamespace(use_depth=True)}
+        ),
+    )
+    base_offsets = {
+        "observation.images.top": [60, 30],
+        "observation.images.wrist": [60, 30],
+        "observation.state": [60, 30, 15],
+    }
+    rig_offsets = _rig_history_offsets(base_offsets, SimpleNamespace(policy=cfg, env=fake_env))
+    assert rig_offsets["observation.images.top"] == [60, 30]
+    assert rig_offsets["observation.images.wrist"] == [60, 30]
+    assert rig_offsets["observation.state"] == [60, 30, 15]
+    assert rig_offsets["depth.wrist.depth"] == [60, 30]
+
+    metadata, home_metadata = script_metadata(cfg)
+    assert metadata == [{"motion": "neutral"}, {"motion": "neutral"}]
+    assert home_metadata == {"motion": "neutral"}
+
+    shared = RTCSharedState()
+    shared.episode_active = True
+    console = SubtaskConsole(
+        cfg.eval_subtasks,
+        cfg.eval_home_subtask,
+        [],
+        shared,
+        metadata=metadata,
+        home_metadata=home_metadata,
+    )
+    assert console.motion_enabled is True
+    assert shared.subtask_metadata_snapshot() == {"motion": "neutral"}
+
+    # w (+FB), d (-LR = right), q (-UD = down) -> "forward + right + down"
+    console._on_press(SimpleNamespace(char="w"))
+    console._on_press(SimpleNamespace(char="d"))
+    console._on_press(SimpleNamespace(char="q"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "forward + right + down"
+
+    # Clamped at +1/-1 on repeated presses; x resets to neutral
+    console._on_press(SimpleNamespace(char="w"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "forward + right + down"
+    md_live = format_subtask_markdown(subtask_hud_snapshot(shared), home_entry=console.home)
+    assert "[motion: forward + right + down]" in md_live
+    assert "`[w/s a/d e/q x]` motion" in md_live
+    assert "[HOME]" not in md_live  # live motion change must NOT masquerade as home override!
+
+    console._on_press(SimpleNamespace(char="x"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "neutral"
+
+    # Programmatic LLM oracle hooks on RTCSharedState
+    assert shared.set_motion_axes(-1, 1, 1) == "backward + left + up"
+    assert shared.set_motion_phrase("down") == "down"
+    with pytest.raises(ValueError, match="Unknown motion phrase"):
+        shared.set_motion_phrase("teleport sideways")
+

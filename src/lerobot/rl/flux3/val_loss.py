@@ -34,12 +34,16 @@ from lerobot.policies.flux3.f3 import (
     sampling,
     times_to_ids,
 )
-from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_GRID
+from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_FRAMES, WRIST_DEPTH_GRID
 from lerobot.probes.objective import flow_timestep_grid
 from lerobot.rl.flux3 import windows
 from lerobot.rl.flux3.inference import COMMAND_HISTORY
-from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS, render_caption
-from lerobot.rl.flux3.wrist_depth_data import load_or_build_root_depth_cache
+from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, SPEED_LEVELS, render_caption
+from lerobot.rl.flux3.wrist_depth_data import (
+    depth_window_rows,
+    load_or_build_root_depth_cache,
+    load_or_build_root_depth_frames_cache,
+)
 from lerobot.rl.offline_dataset_utils import (
     _idx_to_subtask_name,
     _subtask_indices_from_windows,
@@ -78,7 +82,7 @@ def _prepare_storage_images(frames: torch.Tensor, policy_cfg) -> torch.Tensor:
     return frames
 
 
-_SWAP_FACTORS_ORDER = ("image", "depth", "state", "velocity", "torque")
+_SWAP_FACTORS_ORDER = ("image", "depth", "state", "velocity", "torque", "subtask", "motion", "subtask_motion")
 
 
 def _parse_targeted_swap_pairs(
@@ -90,6 +94,7 @@ def _parse_targeted_swap_pairs(
     state_dim: int,
     action_dim: int,
     enabled_factors: set[str],
+    caption_include_motion: bool = False,
 ) -> list[tuple[int, int, str]]:
     """Parse ``group=anchor:donor,...`` into targeted single-factor ``(anchor, donor, factor)`` contrasts."""
     grid = np.arange(0, n_frames, max(int(stride), 1), dtype=np.int64)
@@ -106,15 +111,25 @@ def _parse_targeted_swap_pairs(
         return before if abs(idx - before) <= abs(after - idx) else after
 
     def factor_supported(f: str) -> bool:
+        if f == "subtask_motion":
+            if not caption_include_motion:
+                return False
+            if enabled_factors and not (
+                "subtask_motion" in enabled_factors or {"subtask", "motion"} <= enabled_factors
+            ):
+                return False
+            return True
         if enabled_factors and f not in enabled_factors:
             return False
         if f == "depth":
             return bool(use_wrist_depth)
         if f == "velocity":
-            return state_dim >= 2 * action_dim
-        if f == "torque":
             return state_dim >= 3 * action_dim
-        return f in ("image", "state")
+        if f == "torque":
+            return state_dim >= 2 * action_dim
+        if f == "motion":
+            return bool(caption_include_motion)
+        return f in ("image", "state", "subtask")
 
     raw_pairs: list[tuple[int, int, str]] = []
     skipped_oob = 0
@@ -140,12 +155,15 @@ def _parse_targeted_swap_pairs(
         )
 
     has_explicit_depth = any(g == "depth" for _, _, g in raw_pairs)
+    has_explicit_tm = any(g == "subtask_motion" for _, _, g in raw_pairs)
     contrasts: list[tuple[int, int, str]] = []
     for anchor, donor, group in raw_pairs:
         if factor_supported(group):
             contrasts.append((anchor, donor, group))
         if group == "image" and not has_explicit_depth and factor_supported("depth"):
             contrasts.append((anchor, donor, "depth"))
+        if group == "subtask" and not has_explicit_tm and factor_supported("subtask_motion"):
+            contrasts.append((anchor, donor, "subtask_motion"))
     return contrasts
 
 
@@ -184,7 +202,8 @@ class ValLoss:
         )
 
         root = Path(val_dataset.root)
-        frames = windows.read_frames(root)
+        inc_vel = policy_cfg.include_velocity
+        frames = windows.read_frames(root, include_velocity=inc_vel)
         sched = _read_schedule_columns(root)
         n = len(frames)
 
@@ -198,7 +217,7 @@ class ValLoss:
             )
 
         state_windows = windows.windows(
-            windows.states(frames),
+            windows.states(frames, include_velocity=inc_vel),
             frames,
             policy_cfg.obs_offsets if policy_cfg.conditioning == "history" else [0],
         )
@@ -244,7 +263,11 @@ class ValLoss:
         subtask_names = _idx_to_subtask_name(val_dataset)
         inc_qual = bool(getattr(policy_cfg, "caption_include_quality", False))
         inc_spd = bool(getattr(policy_cfg, "caption_include_speed", True))
+        inc_mot = bool(getattr(policy_cfg, "caption_include_motion", False))
         qual_flags = windows.quality_high(root, n) if inc_qual else None
+        mot_flags = windows.motion_levels(root, n) if inc_mot else None
+        if mot_flags is not None and (mot_flags < 0).any():
+            raise ValueError(f"{root}: {int((mot_flags < 0).sum())} frames without a motion level")
         captions_all = [
             render_caption(
                 task,
@@ -253,6 +276,7 @@ class ValLoss:
                 SPEED_LEVELS[int(speed[idx])],
                 quality_high=(bool(qual_flags[idx]) if qual_flags is not None else None),
                 include_speed=inc_spd,
+                motion=(MOTION_LEVELS[int(mot_flags[idx])] if mot_flags is not None else None),
             )
             for task, idx in zip(tasks, sample_indices.tolist(), strict=True)
         ]
@@ -277,9 +301,25 @@ class ValLoss:
         video_backend = getattr(getattr(cfg, "dataset", None), "video_backend", None)
         has_videos = bool(getattr(getattr(val_dataset, "meta", None), "video_keys", None))
         val_depth_grids: torch.Tensor | None = None
+        val_depth_frames_u16: np.ndarray | None = None
+        val_depth_orig_hw: tuple[int, int] | None = None
+        depth_table: torch.Tensor | None = None
+        depth_mmap: np.memmap | None = None
+        depth_win_rows_all: np.ndarray | None = None
+        frame_to_row: np.ndarray | None = None
+        is_rope_depth = getattr(policy_cfg, "wrist_depth_mode", "legacy") == "rope_stem"
         if getattr(policy_cfg, "use_wrist_depth", False):
-            depth_table, frame_to_row = load_or_build_root_depth_cache(root, policy_cfg, device=self._device)
-            val_depth_grids = depth_table[torch.from_numpy(frame_to_row[sample_indices]).long()]
+            if is_rope_depth:
+                depth_mmap, frame_to_row, val_depth_orig_hw = load_or_build_root_depth_frames_cache(root, policy_cfg)
+                depth_win_rows_all = depth_window_rows(
+                    frame_to_row,
+                    episodes_col,
+                    policy_cfg.wrist_depth_offsets,
+                )
+                val_depth_frames_u16 = np.asarray(depth_mmap[depth_win_rows_all[sample_indices]])
+            else:
+                depth_table, frame_to_row = load_or_build_root_depth_cache(root, policy_cfg, device=self._device)
+                val_depth_grids = depth_table[torch.from_numpy(frame_to_row[sample_indices]).long()]
 
         was_training = policy.training
         policy.eval()
@@ -318,6 +358,14 @@ class ValLoss:
                     }
                     if val_depth_grids is not None:
                         raw_batch[WRIST_DEPTH_GRID] = val_depth_grids[start:end]
+                    elif val_depth_frames_u16 is not None:
+                        raw_batch[WRIST_DEPTH_FRAMES] = torch.from_numpy(
+                            val_depth_frames_u16[start:end].astype(np.int32)
+                        )
+                        if val_depth_orig_hw is not None:
+                            raw_batch["observation.wrist_depth_orig_hw"] = torch.tensor(
+                                val_depth_orig_hw, dtype=torch.int64
+                            )
                     batch = preprocessor(raw_batch)
                     cams = policy._cameras(batch)
                     state, past_actions = policy._conditioning_inputs(batch)
@@ -372,7 +420,11 @@ class ValLoss:
                         )
                         if getattr(policy_cfg, "use_wrist_depth", False):
                             depth_packed = {
-                                k: v.detach().cpu()
+                                k: (
+                                    v.to(policy.dtype_).detach().cpu()
+                                    if v.is_floating_point()
+                                    else v.detach().cpu()
+                                )
                                 for k, v in policy._depth_conditioning(
                                     batch, group_idxs, self._device, apply_dropout=False
                                 ).items()
@@ -395,10 +447,14 @@ class ValLoss:
                     sched=sched,
                     subtask_idx=subtask_idx,
                     subtask_names=subtask_names,
+                    mot_flags=mot_flags,
                     state_windows=state_windows,
                     command_windows=command_windows,
-                    depth_table=depth_table if getattr(policy_cfg, "use_wrist_depth", False) else None,
-                    frame_to_row=frame_to_row if getattr(policy_cfg, "use_wrist_depth", False) else None,
+                    depth_table=depth_table,
+                    frame_to_row=frame_to_row,
+                    depth_mmap=depth_mmap,
+                    depth_win_rows_all=depth_win_rows_all,
+                    val_depth_orig_hw=val_depth_orig_hw,
                     episodes_col=episodes_col,
                     timestamps_col=timestamps_col,
                     video_backend=video_backend,
@@ -431,10 +487,14 @@ class ValLoss:
         sched: pd.DataFrame,
         subtask_idx: torch.Tensor,
         subtask_names: dict[int, str],
+        mot_flags: np.ndarray | None,
         state_windows: np.ndarray,
         command_windows: np.ndarray,
         depth_table: torch.Tensor | None,
         frame_to_row: np.ndarray | None,
+        depth_mmap: np.memmap | None,
+        depth_win_rows_all: np.ndarray | None,
+        val_depth_orig_hw: tuple[int, int] | None,
         episodes_col: np.ndarray,
         timestamps_col: np.ndarray,
         video_backend: str | None,
@@ -457,6 +517,7 @@ class ValLoss:
             state_dim=int(policy_cfg.state_dim),
             action_dim=int(policy_cfg.action_dim),
             enabled_factors=enabled_factors,
+            caption_include_motion=bool(getattr(policy_cfg, "caption_include_motion", False)),
         )
         if not contrasts:
             return
@@ -493,6 +554,7 @@ class ValLoss:
         eval_speed = str(getattr(policy_cfg, "eval_speed", "fast"))
         inc_qual_ev = bool(getattr(policy_cfg, "caption_include_quality", False))
         inc_spd_ev = bool(getattr(policy_cfg, "caption_include_speed", True))
+        inc_mot_ev = bool(getattr(policy_cfg, "caption_include_motion", False))
         eval_captions = [
             render_caption(
                 task,
@@ -501,6 +563,11 @@ class ValLoss:
                 eval_speed,
                 quality_high=(True if inc_qual_ev else None),
                 include_speed=inc_spd_ev,
+                motion=(
+                    MOTION_LEVELS[int(mot_flags[idx])]
+                    if (inc_mot_ev and mot_flags is not None)
+                    else (str(getattr(policy_cfg, "eval_motion", "neutral")) if inc_mot_ev else None)
+                ),
             )
             for task, idx in zip(swap_tasks, unique_idxs.tolist(), strict=True)
         ]
@@ -519,6 +586,14 @@ class ValLoss:
             )
         if depth_table is not None and frame_to_row is not None:
             raw_obs_batch[WRIST_DEPTH_GRID] = depth_table[torch.from_numpy(frame_to_row[unique_idxs]).long()]
+        elif depth_mmap is not None and depth_win_rows_all is not None:
+            raw_obs_batch[WRIST_DEPTH_FRAMES] = torch.from_numpy(
+                np.asarray(depth_mmap[depth_win_rows_all[unique_idxs]]).astype(np.int32)
+            )
+            if val_depth_orig_hw is not None:
+                raw_obs_batch["observation.wrist_depth_orig_hw"] = torch.tensor(
+                    val_depth_orig_hw, dtype=torch.int64
+                )
 
         obs_batch = preprocessor(raw_obs_batch)
         cams_m = policy._cameras(obs_batch)
@@ -563,7 +638,10 @@ class ValLoss:
         depth_cond_all: dict[str, torch.Tensor] | None = None
         if getattr(policy_cfg, "use_wrist_depth", False):
             d_part = policy._depth_conditioning(obs_batch, list(range(m)), self._device, apply_dropout=False)
-            depth_cond_all = {k: v.detach().cpu() for k, v in d_part.items()}
+            depth_cond_all = {
+                k: (v.to(policy.dtype_).detach().cpu() if v.is_floating_point() else v.detach().cpu())
+                for k, v in d_part.items()
+            }
 
         ck = f"x_{policy.modality}_cond"
         d_act = int(policy_cfg.action_dim)
@@ -619,9 +697,32 @@ class ValLoss:
             elif factor == "velocity":
                 st_swap[:, :, d_act : 2 * d_act] = states_cpu[d_loc : d_loc + 1, :, d_act : 2 * d_act]
             elif factor == "torque":
-                st_swap[:, :, 2 * d_act : 3 * d_act] = states_cpu[d_loc : d_loc + 1, :, 2 * d_act : 3 * d_act]
+                trq_start = 2 * d_act if int(policy_cfg.state_dim) >= 3 * d_act else d_act
+                st_swap[:, :, trq_start : trq_start + d_act] = states_cpu[
+                    d_loc : d_loc + 1, :, trq_start : trq_start + d_act
+                ]
 
-            swap_r = append_row(v_src, dep_src, st_swap, pa_swap, selected_eval_caps[a_loc])
+            swap_cap = selected_eval_caps[a_loc]
+            if factor in ("subtask", "motion", "subtask_motion"):
+                sub_src = donor if factor in ("subtask", "subtask_motion") else anchor
+                mot_src = donor if factor in ("motion", "subtask_motion") else anchor
+                swap_cap = render_caption(
+                    swap_tasks[a_loc],
+                    subtask_names[int(subtask_idx[sub_src])],
+                    False,
+                    eval_speed,
+                    quality_high=(True if inc_qual_ev else None),
+                    include_speed=inc_spd_ev,
+                    motion=(
+                        MOTION_LEVELS[int(mot_flags[mot_src])]
+                        if (inc_mot_ev and mot_flags is not None)
+                        else (str(getattr(policy_cfg, "eval_motion", "neutral")) if inc_mot_ev else None)
+                    ),
+                )
+                if swap_cap not in self._contexts:
+                    self._contexts[swap_cap] = policy._context(swap_cap, self._device)[0].detach().cpu()
+
+            swap_r = append_row(v_src, dep_src, st_swap, pa_swap, swap_cap)
             factor_rows[factor].append((anch_r, swap_r))
 
         cap_groups: dict[int, list[int]] = defaultdict(list)

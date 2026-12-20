@@ -746,6 +746,7 @@ def materialize_dataset_labels(
     tip_target: bool = False,
 ) -> None:
     """Overlay current labels on heavy cache data without decoding video."""
+    buffer.vocabulary_dataset = vocabulary_dataset
     task_indices = _dataset_index_column(dataset, "task_index")
     if task_indices is None:
         raise ValueError(f"Offline dataset {dataset.root} has no task_index column.")

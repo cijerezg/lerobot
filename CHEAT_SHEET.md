@@ -72,7 +72,7 @@ uv run --no-project --python .venv/bin/python python -m lerobot.scripts.lerobot_
     --image-storage-dtype uint8 \
     --image-stride 3
 
-For `flux3_rl`: `--image-storage-size 448 448 --image-stride 1 --no-depth` (every frame; depth is recorded at 10 Hz and not read).
+For `flux3_rl`: `--image-storage-size 448 448 --image-stride 1 --no-depth` (every RGB frame; 10 Hz wrist depth PNGs are cached separately on first startup in `outputs/cache/flux3_wrist_depth_v1/`).
 
 ## Offline training
 
@@ -94,7 +94,7 @@ uv run aim up --repo ./aim
 
 ## Inference (standalone, RTC)
 
-Loads `inference_checkpoint_path` from config_rl.yaml. `inference_send_actions_to_robot: false` = read-only preflight. Subtasks: `n` next, `b` back, `r` home. `f` freezes both arms in place (policy idles, nothing recorded) so you can rearrange the scene; press again to resume.
+Loads `inference_checkpoint_path` from config_rl.yaml. `inference_send_actions_to_robot: false` = read-only preflight. Subtasks: `n` next, `b` back, `r` home. Motion oracle (when `caption_include_motion: true`): `w`/`s` forward/backward, `a`/`d` left/right, `e`/`q` up/down, `x` neutral. `f` freezes both arms in place (policy idles, nothing recorded) so you can rearrange the scene; press again to resume.
 
 ```bash
 uv run python -m lerobot.rl.inference_async --config_path=config_rl.yaml

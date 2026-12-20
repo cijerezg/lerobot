@@ -18,6 +18,13 @@ in bit order) from:
     X  tip_target     the tip target of the prompt's target clause (``policy.tip_target``):
                       the offset to the next gripper event, or "no target in the wrist view"
     G  gripper_torque the level of the prompt's gripper torque clause (``policy.gripper_torque``)
+    Q  torque         the motor torques of the state tokens (``flux3_rl``)
+    M  motion         the frame's 3D motion direction clause ("The motion is ...")
+
+When both ``subtask`` (T) and ``motion`` (M) are switches, the probe also surfaces their
+tied ``T+M`` cell (and ``all but T+M``) alongside ``T only`` and ``M only``, plus their
+two-way interaction share and ``TM / max(T, M)`` synergy ratio, testing whether contradictory
+single flips are suppressed while coherent ``T+M`` flips steer together.
 
 The default is ``state,image,subtask``, the S/I/T cube of every run so far; with memory
 on, ``state,image,state_history,image_history`` asks whether the past is read at all,
@@ -134,12 +141,14 @@ import numpy as np
 import torch
 from matplotlib.patches import Patch
 
+from lerobot.annotation.rebot.motion_labels import motion_phrase
 from lerobot.configs import parser
 from lerobot.configs.train import TrainRLServerPipelineConfig
 from lerobot.probes.base import ProbablePolicy
 from lerobot.probes.manifest import Metric, Panel, write_index
 from lerobot.probes.utils import (
     COMMAND_HISTORY_KEY,
+    MOTION_INDEX_KEY,
     MOTOR_TORQUE_KEY,
     as_image,
     build_episode_index,
@@ -165,21 +174,31 @@ from lerobot.utils.utils import init_logging
 # the bit order of the cube.
 FACTOR_LETTERS = {
     "state": "S", "image": "I", "subtask": "T", "state_history": "P", "image_history": "H", "depth": "D",
-    "velocity": "V", "tip_target": "X", "gripper_torque": "G", "torque": "Q",
+    "velocity": "V", "tip_target": "X", "gripper_torque": "G", "torque": "Q", "motion": "M",
 }
 FACTOR_WORDS = {
     "state": "state", "image": "images", "subtask": "subtask text",
     "state_history": "past states", "image_history": "past images", "depth": "depth",
-    "velocity": "velocity", "tip_target": "tip target", "gripper_torque": "gripper torque", "torque": "torque",
+    "velocity": "velocity", "tip_target": "tip target", "gripper_torque": "gripper torque",
+    "torque": "torque", "motion": "motion",
 }
-INTERACTION_NAMES = {2: "two_way", 3: "three_way", 4: "four_way", 5: "five_way"}
+INTERACTION_NAMES = {
+    2: "two_way", 3: "three_way", 4: "four_way", 5: "five_way",
+    6: "six_way", 7: "seven_way", 8: "eight_way",
+}
 # Switches that select observation keys; the subtask switch selects the prompt text.
-OBS_FACTORS = ("state", "image", "state_history", "image_history", "depth", "velocity", "tip_target", "gripper_torque", "torque")
+OBS_FACTORS = (
+    "state", "image", "state_history", "image_history", "depth",
+    "velocity", "tip_target", "gripper_torque", "torque", "motion",
+)
 # The prompt columns of probe_frame_inputs and the switch each one belongs to (motor torque: flux3's state tokens).
 PROMPT_COLUMN_FACTORS = {
     VELOCITY_KEY: "velocity", TIP_TARGET_KEY: "tip_target", GRIPPER_TORQUE_LEVEL_KEY: "gripper_torque",
-    MOTOR_TORQUE_KEY: "torque",
+    MOTOR_TORQUE_KEY: "torque", MOTION_INDEX_KEY: "motion",
 }
+_MOTION_PHRASES: tuple[str, ...] = tuple(
+    motion_phrase((fb, lr, ud)) for fb in (-1, 0, 1) for lr in (-1, 0, 1) for ud in (-1, 0, 1)
+)
 DEFAULT_FACTORS = "state,image,subtask"
 DONOR_KINDS = ("same_episode", "matched", "random")
 # A same-episode donor sits at least this far from the anchor in time: closer frames
@@ -192,8 +211,13 @@ MATCH_GRIPPER_TOL = 25.0
 # before its state-follow ratio is read; below it the ratio is a division by noise.
 STATE_FOLLOW_MIN_STD = 0.05
 
-FACTOR_COLORS = {"state": "#1f77b4", "image": "#2ca02c", "subtask": "#ff7f0e", "state_history": "#9467bd", "image_history": "#17becf", "depth": "#8c564b", "velocity": "#e377c2", "tip_target": "#bcbd22", "gripper_torque": "#7f7f7f", "torque": "#d62728"}
-INTERACTION_COLORS = ["#bbbbbb", "#777777", "#444444", "#222222"]  # two-way, three-way, ... in the shares figure
+FACTOR_COLORS = {
+    "state": "#1f77b4", "image": "#2ca02c", "subtask": "#ff7f0e", "state_history": "#9467bd",
+    "image_history": "#17becf", "depth": "#8c564b", "velocity": "#e377c2", "tip_target": "#bcbd22",
+    "gripper_torque": "#7f7f7f", "torque": "#d62728", "motion": "#0099aa",
+}
+TIED_TM_COLOR = "#7b2cbf"
+INTERACTION_COLORS = ["#cccccc", "#999999", "#707070", "#4d4d4d", "#303030", "#181818", "#0c0c0c"]
 REF_COLOR = "#000000"
 ALL_DONOR_COLOR = "#d62728"
 KIND_COLORS = {
@@ -206,6 +230,9 @@ KIND_COLORS = {
     "depth": "#8c564b",
     "image": "#2ca02c",
     "state": "#1f77b4",
+    "subtask": "#ff7f0e",
+    "motion": "#0099aa",
+    "subtask_motion": "#7b2cbf",
 }
 _FALLBACK_KIND_COLORS = ["#17becf", "#8c564b", "#e377c2", "#bcbd22", "#7f7f7f"]
 KIND_LABELS = {
@@ -218,6 +245,9 @@ KIND_LABELS = {
     "depth": "depth pairs",
     "image": "image pairs",
     "state": "state pairs",
+    "subtask": "subtask + motion pairs",
+    "motion": "motion pairs",
+    "subtask_motion": "subtask + motion pairs",
 }
 
 
@@ -304,6 +334,14 @@ class Cube:
         return "subtask" in self.factors
 
     @property
+    def has_motion(self) -> bool:
+        return "motion" in self.factors
+
+    @property
+    def has_tied_text_motion(self) -> bool:
+        return self.has_text and self.has_motion
+
+    @property
     def fixed_text(self) -> str:
         """What every cell keeps from the anchor besides the switches, for captions."""
         return "under the anchor's metadata" if "depth" in self.factors else "under the anchor's depth"
@@ -313,6 +351,16 @@ class Cube:
         """The T switch's bit, or 0 when the subtask text is not a switch (no cell then
         depends on whether the two texts differ)."""
         return 1 << self.index("subtask") if self.has_text else 0
+
+    @property
+    def motion_bit(self) -> int:
+        """The M switch's bit, or 0 when motion is not a switch."""
+        return 1 << self.index("motion") if self.has_motion else 0
+
+    @property
+    def tm_mask(self) -> int:
+        """Tied subtask + motion mask (T|M), or 0 unless both are switches."""
+        return (self.text_bit | self.motion_bit) if self.has_tied_text_motion else 0
 
     def index(self, factor: str) -> int:
         return self.factors.index(factor)
@@ -340,12 +388,29 @@ class Cube:
         for i in range(len(self.factors)):
             if mask == self.all_but(i):
                 return f"all but {self.letters[i]}"
+        if self.has_tied_text_motion:
+            if mask == self.tm_mask:
+                return "T+M"
+            if mask == (self.all_donor ^ self.tm_mask):
+                return "all but T+M"
         return self.code(mask)
 
+    @property
+    def n_left_shown(self) -> int:
+        """Number of single-stream (plus tied T+M) cells before the first separator in shown_cells()."""
+        extra = 1 if (self.has_tied_text_motion and self.tm_mask != self.all_donor) else 0
+        return len(self.factors) + extra
+
     def shown_cells(self) -> list[int]:
-        """Single-stream cells, then two-stream cells, then the all-donor corner."""
+        """Single-stream cells (plus tied T+M when both T and M are switches), all-but cells, then all-donor."""
         n = len(self.factors)
-        cells = [self.single_in(i) for i in range(n)] + [self.all_but(i) for i in range(n)] + [self.all_donor]
+        left = [self.single_in(i) for i in range(n)]
+        if self.has_tied_text_motion and self.tm_mask != self.all_donor:
+            left.append(self.tm_mask)
+        middle = [self.all_but(i) for i in range(n)]
+        if self.has_tied_text_motion and (self.all_donor ^ self.tm_mask) != 0:
+            middle.append(self.all_donor ^ self.tm_mask)
+        cells = [*left, *middle, self.all_donor]
         return list(dict.fromkeys(cells))  # with two switches "all but" repeats the singles
 
 
@@ -542,6 +607,23 @@ def _factorial_shares(cells: np.ndarray, cube: Cube) -> dict[str, float]:
     return shares
 
 
+def _tm_interaction_share(cells: np.ndarray, cube: Cube) -> float | None:
+    """Two-way Walsh interaction contrast $\\|\\beta_{\\{T, M\\}}\\|^2 / \\sum_{S \\neq \\emptyset} \\|\\beta_S\\|^2$."""
+    if not cube.has_tied_text_motion:
+        return None
+    x = cells.reshape(cube.n_cells, -1)
+    masks = np.arange(cube.n_cells)
+    total = 0.0
+    tm_val = 0.0
+    for subset in range(1, cube.n_cells):
+        sign = np.where([bin(m & subset).count("1") % 2 == 0 for m in masks], 1.0, -1.0)
+        val = float(np.square((sign[:, None] * x).mean(axis=0)).sum())
+        total += val
+        if subset == cube.tm_mask:
+            tm_val = val
+    return tm_val / total if total > 0 else 0.0
+
+
 def _effect_shares(shares: dict[str, float], cube: Cube) -> dict[str, float]:
     """The variance shares without the square: $\\|\\beta_S\\|$ over the sum of the $\\|\\beta_S\\|$, so the bands add to 1.
 
@@ -606,18 +688,25 @@ def _quartiles(values) -> dict:
     }
 
 
+def _motion_phrase_from_obs(obs: dict) -> str | None:
+    key = f"probe_complementary.{MOTION_INDEX_KEY}"
+    if key not in obs:
+        return None
+    idx = int(obs[key].reshape(-1)[0].item())
+    return _MOTION_PHRASES[idx] if 0 <= idx < len(_MOTION_PHRASES) else None
+
+
 def _summarize(rows: list[dict], horizon: int, cube: Cube, donor_kinds: tuple[str, ...] = DONOR_KINDS) -> dict:
     by_kind = {kind: [r for r in rows if r["donor_kind"] == kind] for kind in donor_kinds}
     codes = [cube.code(m) for m in range(cube.n_cells)]
     n_joints = len(rows[0]["per_joint"][0])
     t_bit = cube.text_bit
-    # Numbers that isolate the T switch are read over the pairs whose texts differ: the
-    # T cells (other than the all-donor corner, which a duplicated T cell leaves as it
-    # was), the T main effect, and the variance shares that carry T contrasts. Without a
-    # T switch nothing is filtered (t_bit is 0 and t_share_keys empty).
-    t_share_keys = {"subtask", *cube.interaction_keys} if cube.has_text else set()
-    # The cell the demo-gap readouts compare the whole frame against: the images alone,
-    # or the first switch when the images are not one.
+    m_bit = cube.motion_bit
+    tm_mask = cube.tm_mask
+    # Numbers that isolate the T (or M) switch are read over the pairs whose texts (or motion
+    # labels) differ when any such pairs exist in the donor kind; targeted groups that hold
+    # subtask constant (e.g. torque, depth, motion) fall back to all pairs in that group so
+    # T cleanly reads 0 rather than None.
     scene_factor = "image" if "image" in cube.factors else cube.factors[0]
     summary: dict = {
         "cells": codes,
@@ -632,19 +721,56 @@ def _summarize(rows: list[dict], horizon: int, cube: Cube, donor_kinds: tuple[st
         "over_subtask_differs": {
             "cells": [code for c, code in enumerate(codes) if c & t_bit and c != cube.all_donor],
             "main_effect": ["subtask"] if cube.has_text else [],
-            "variance_share": sorted(t_share_keys),
+            "variance_share": ["subtask"] if cube.has_text else [],
         },
         "kinds": {},
     }
     for kind in donor_kinds:
         rows_k = by_kind[kind]
-        rows_t = [r for r in rows_k if r["subtask_differs"]] if cube.has_text else rows_k
+        rows_t_diff = [r for r in rows_k if r["subtask_differs"]] if cube.has_text else rows_k
+        rows_m_diff = [r for r in rows_k if r.get("motion_differs", True)] if cube.has_motion else rows_k
+        rows_tm_both = (
+            [r for r in rows_k if r["subtask_differs"] and r.get("motion_differs", True)]
+            if cube.has_tied_text_motion
+            else []
+        )
+        rows_tm_any = (
+            [r for r in rows_k if r["subtask_differs"] or r.get("motion_differs", True)]
+            if cube.has_tied_text_motion
+            else []
+        )
+        rows_t = rows_t_diff if rows_t_diff else rows_k
+        rows_m = rows_m_diff if rows_m_diff else rows_k
+        rows_tm = rows_tm_both if rows_tm_both else (rows_tm_any if rows_tm_any else rows_k)
 
         def rows_for_cell(mask: int) -> list[dict]:
-            return rows_t if mask & t_bit and mask != cube.all_donor else rows_k
+            if mask == cube.all_donor or mask == 0:
+                return rows_k
+            if cube.has_tied_text_motion and mask == tm_mask:
+                return rows_tm
+            has_t = bool(mask & t_bit)
+            has_m = bool(mask & m_bit)
+            if has_t and not has_m:
+                return rows_t
+            if has_m and not has_t:
+                return rows_m
+            if has_t and has_m:
+                return rows_tm
+            return rows_k
 
         def rows_for_factor(factor: str) -> list[dict]:
-            return rows_t if factor == "subtask" else rows_k
+            if factor == "subtask":
+                return rows_t
+            if factor == "motion":
+                return rows_m
+            return rows_k
+
+        def rows_for_share(key: str) -> list[dict]:
+            if key == "subtask":
+                return rows_t
+            if key == "motion":
+                return rows_m
+            return rows_k
 
         gaps = np.array([r["demo_gap"] for r in rows_k])
         policy = np.array([r["rms"][cube.all_donor] for r in rows_k])
@@ -652,7 +778,8 @@ def _summarize(rows: list[dict], horizon: int, cube: Cube, donor_kinds: tuple[st
         curves = [r["state_follow"] for r in rows_k if r["state_follow"] is not None]
         block: dict = {
             "n_pairs": len(rows_k),
-            "subtask_differs_n": len(rows_t),
+            "subtask_differs_n": len(rows_t_diff) if cube.has_text else len(rows_k),
+            "motion_differs_n": len(rows_m_diff) if cube.has_motion else len(rows_k),
             "arm_gap_deg": _quartiles([r["donor"]["arm_gap_deg"] for r in rows_k]),
             "gripper_gap": _quartiles([r["donor"]["gripper_gap"] for r in rows_k]),
             "time_gap_s": _quartiles([r["donor"]["time_gap_s"] for r in rows_k]),
@@ -667,11 +794,11 @@ def _summarize(rows: list[dict], horizon: int, cube: Cube, donor_kinds: tuple[st
                 factor: _quartiles([r["main_effect"][factor] for r in rows_for_factor(factor)]) for factor in cube.factors
             },
             "variance_share": {
-                key: _quartiles([r["shares"][key] for r in (rows_t if key in t_share_keys else rows_k)])
+                key: _quartiles([r["shares"][key] for r in rows_for_share(key)])
                 for key in cube.share_keys
             },
             "effect_share": {
-                key: _quartiles([_effect_shares(r["shares"], cube)[key] for r in (rows_t if key in t_share_keys else rows_k)])
+                key: _quartiles([_effect_shares(r["shares"], cube)[key] for r in rows_for_share(key)])
                 for key in (*cube.factors, *cube.interaction_keys)
             },
             "per_joint_single_in": {
@@ -696,17 +823,46 @@ def _summarize(rows: list[dict], horizon: int, cube: Cube, donor_kinds: tuple[st
         # Headline numbers, keyed by switch name: the manifest's lookup follows dots into
         # dicts and the cell codes carry dots of their own.
         interactions = [block["variance_share"][key]["median"] for key in cube.interaction_keys]
-        block["headline"] = {
+        single_in_disp = {
+            factor: block["displacement"][cube.code(cube.single_in(i))]["median"] for i, factor in enumerate(cube.factors)
+        }
+        headline: dict = {
             "variance_share": {factor: block["variance_share"][factor]["median"] for factor in cube.factors},
             "interactions": None if any(v is None for v in interactions) else float(sum(interactions)),
-            "single_in_displacement": {
-                factor: block["displacement"][cube.code(cube.single_in(i))]["median"] for i, factor in enumerate(cube.factors)
-            },
+            "single_in_displacement": single_in_disp,
             "all_donor_displacement": block["displacement"][cube.code(cube.all_donor)]["median"],
             "policy_over_demo_gap": block["policy_over_demo_gap"]["median"],
             "spearman_all_donor_vs_demo_gap": block["spearman_all_donor_vs_demo_gap"],
-            "subtask_differs_fraction": len(rows_t) / max(len(rows_k), 1),
+            "subtask_differs_fraction": (len(rows_t_diff) if cube.has_text else len(rows_k)) / max(len(rows_k), 1),
         }
+        if cube.has_motion:
+            headline["motion_differs_fraction"] = len(rows_m_diff) / max(len(rows_k), 1)
+        if cube.has_tied_text_motion:
+            tm_code = cube.code(tm_mask)
+            tm_over_max = [
+                r["rms"][tm_mask] / max(r["rms"][t_bit], r["rms"][m_bit], 1e-9)
+                for r in rows_tm
+                if max(r["rms"][t_bit], r["rms"][m_bit]) > 1e-6 or r["rms"][tm_mask] > 1e-6
+            ]
+            tm_over_sum = [
+                r["rms"][tm_mask] / max(r["rms"][t_bit] + r["rms"][m_bit], 1e-9)
+                for r in rows_tm
+                if (r["rms"][t_bit] + r["rms"][m_bit]) > 1e-6 or r["rms"][tm_mask] > 1e-6
+            ]
+            tm_inter = [r.get("tm_interaction", 0.0) for r in rows_tm if r.get("tm_interaction") is not None]
+            block["tied_subtask_motion"] = {
+                "n_both_differ": len(rows_tm_both),
+                "displacement": block["displacement"][tm_code],
+                "tm_over_max_single": _quartiles(tm_over_max),
+                "tm_over_sum_single": _quartiles(tm_over_sum),
+                "tm_interaction_share": _quartiles(tm_inter),
+                "per_joint": _median_curve([r["per_joint"][tm_mask] for r in rows_tm], n_joints),
+                "per_step": _median_curve([r["per_step"][tm_mask] for r in rows_tm], horizon),
+            }
+            single_in_disp["subtask_motion"] = block["displacement"][tm_code]["median"]
+            headline["tm_over_max_single"] = block["tied_subtask_motion"]["tm_over_max_single"]["median"]
+            headline["tm_interaction_share"] = block["tied_subtask_motion"]["tm_interaction_share"]["median"]
+        block["headline"] = headline
         summary["kinds"][kind] = block
     return summary
 
@@ -780,7 +936,9 @@ def _kind_legend(ax, summary: dict, loc: str = "upper left") -> None:
             else f"n={block['n_pairs']}, median arm gap {block['arm_gap_deg']['median']:.0f} deg"
         )
         if "subtask" in summary["factors"]:
-            detail += f"; T differs on {block['subtask_differs_n']}/{block['n_pairs']}"
+            detail += f"; T differs {block['subtask_differs_n']}/{block['n_pairs']}"
+        if "motion" in summary["factors"]:
+            detail += f"; M differs {block.get('motion_differs_n', block['n_pairs'])}/{block['n_pairs']}"
         handles.append(Patch(facecolor=_kind_color(kind, k_idx), label=f"{_kind_label(kind)}  ({detail})"))
     ax.legend(handles=handles, fontsize=8, loc=loc, title="donor", title_fontsize=8)
 
@@ -790,19 +948,31 @@ def _render_distributions(rows: list[dict], summary: dict, output_path: str, cub
     by_kind = {kind: [r for r in rows if r["donor_kind"] == kind] for kind in kinds}
     cells = cube.shown_cells()
     reseed = summary["reseed_distance"]["median"]
-    fig, ax = plt.subplots(figsize=(13, 6.4))
+    fig_w = max(13.0, 0.92 * len(cells))
+    fig, ax = plt.subplots(figsize=(fig_w, 6.4))
     n_k = len(kinds)
     offsets = np.linspace(-0.28, 0.28, n_k) if n_k > 1 else np.array([0.0])
     box_w = min(0.22, 0.68 / max(n_k, 1))
     t_bit = cube.text_bit
+    m_bit = cube.motion_bit
+    tm_mask = cube.tm_mask
     for pos, mask in enumerate(cells):
         for k_idx, (offset, kind) in enumerate(zip(offsets, kinds)):
             rows_k = by_kind[kind]
-            if mask & t_bit and mask != cube.all_donor:
-                rows_k = [r for r in rows_k if r["subtask_differs"]]
+            if mask != cube.all_donor:
+                if cube.has_tied_text_motion and mask == tm_mask:
+                    both = [r for r in rows_k if r["subtask_differs"] and r.get("motion_differs", True)]
+                    either = [r for r in rows_k if r["subtask_differs"] or r.get("motion_differs", True)]
+                    rows_k = both if both else (either if either else rows_k)
+                elif (mask & t_bit) and not (mask & m_bit):
+                    diff_t = [r for r in rows_k if r["subtask_differs"]]
+                    rows_k = diff_t if diff_t else rows_k
+                elif (mask & m_bit) and not (mask & t_bit):
+                    diff_m = [r for r in rows_k if r.get("motion_differs", True)]
+                    rows_k = diff_m if diff_m else rows_k
             _box(ax, pos + offset, [r["rms"][mask] for r in rows_k], _kind_color(kind, k_idx), width=box_w)
-    # Separators: after the single-stream cells and before the all-donor corner.
-    for boundary in (len(cube.factors) - 0.5, len(cells) - 1.5):
+    # Separators: after the single-stream (+ tied T+M) cells and before the all-donor corner.
+    for boundary in (cube.n_left_shown - 0.5, len(cells) - 1.5):
         ax.axvline(boundary, color="#dddddd", linewidth=0.8)
     if reseed:
         ax.axhline(reseed, color="#555555", linestyle="--", linewidth=0.9)
@@ -810,7 +980,8 @@ def _render_distributions(rows: list[dict], summary: dict, output_path: str, cub
     ax.set_yscale("log")
     ax.set_ylabel("displacement from the anchor's own chunk  (normalized RMS)", fontsize=9)
     ax.set_xticks(range(len(cells)))
-    ax.set_xticklabels([cube.label(m) for m in cells], fontsize=9)
+    rot = 20 if len(cells) > 11 else 0
+    ax.set_xticklabels([cube.label(m) for m in cells], fontsize=8.5 if len(cells) > 11 else 9, rotation=rot, ha="right" if rot else "center")
     ax.set_title(
         f"How far each cell's chunk moves from the anchor's own — {summary['n_anchors']} anchors, one flow seed",
         fontsize=10.5,
@@ -834,19 +1005,26 @@ def _render_distributions(rows: list[dict], summary: dict, output_path: str, cub
 
 def _render_per_joint(summary: dict, joint_names: list[str], output_path: str, cube: Cube) -> None:
     kinds = summary["donor_kinds"]
-    fig, axes = plt.subplots(len(kinds), 2, figsize=(13, 3.6 * len(kinds)), gridspec_kw={"width_ratios": [1.15, 1.0]})
+    fig, axes = plt.subplots(len(kinds), 2, figsize=(13, 3.8 * len(kinds)), gridspec_kw={"width_ratios": [1.18, 1.0]})
     axes = np.atleast_2d(axes)
     for row, kind in enumerate(kinds):
         block = summary["kinds"][kind]
-        matrix = np.array([block["per_joint_single_in"][f] for f in cube.factors], dtype=np.float64)
+        rows_mat = [block["per_joint_single_in"][f] for f in cube.factors]
+        y_labels = [
+            f"{cube.letters[i]} only ({f})"
+            + (f" [n={block['subtask_differs_n']}]" if f == "subtask" else "")
+            + (f" [n={block.get('motion_differs_n', block['n_pairs'])}]" if f == "motion" else "")
+            for i, f in enumerate(cube.factors)
+        ]
+        if cube.has_tied_text_motion and "tied_subtask_motion" in block:
+            rows_mat.append(block["tied_subtask_motion"]["per_joint"])
+            y_labels.append(f"T+M tied [n={block['tied_subtask_motion']['n_both_differ']}]")
+        matrix = np.array(rows_mat, dtype=np.float64)
         vmax = float(np.nanmax(matrix)) if np.isfinite(matrix).any() else 1.0
         ax = axes[row, 0]
         im = ax.imshow(matrix, aspect="auto", cmap="magma")
-        ax.set_yticks(range(len(cube.factors)))
-        ax.set_yticklabels(
-            [f"{cube.letters[i]} only ({f})" + (f" [n={block['subtask_differs_n']}]" if f == "subtask" else "") for i, f in enumerate(cube.factors)],
-            fontsize=8,
-        )
+        ax.set_yticks(range(len(y_labels)))
+        ax.set_yticklabels(y_labels, fontsize=8)
         ax.set_xticks(range(len(joint_names)))
         ax.set_xticklabels(joint_names, rotation=30, ha="right", fontsize=7.5)
         for i in range(matrix.shape[0]):
@@ -859,6 +1037,8 @@ def _render_per_joint(summary: dict, joint_names: list[str], output_path: str, c
         ax = axes[row, 1]
         for i, f in enumerate(cube.factors):
             ax.plot(block["per_step_single_in"][f], color=FACTOR_COLORS[f], label=f"{cube.letters[i]} only")
+        if cube.has_tied_text_motion and "tied_subtask_motion" in block:
+            ax.plot(block["tied_subtask_motion"]["per_step"], color=TIED_TM_COLOR, linewidth=1.8, label="T+M tied")
         ax.set_xlabel("chunk step", fontsize=8)
         ax.set_ylabel("RMS over joints (normalized)", fontsize=8)
         ax.set_title(f"{_kind_label(kind)}: median displacement per chunk step", fontsize=9)
@@ -875,7 +1055,7 @@ def _render_shares(summary: dict, output_path: str, cube: Cube, squared: bool = 
     keys = (*cube.factors, *cube.interaction_keys)
     labels = {**{f: f"{f} (main effect)" for f in cube.factors}, **{k: f"{k.replace('_', '-')} interactions" for k in cube.interaction_keys}}
     colors = [*(FACTOR_COLORS[f] for f in cube.factors), *INTERACTION_COLORS[: len(cube.interaction_keys)]]
-    fig, ax = plt.subplots(figsize=(8.5, 4.8))
+    fig, ax = plt.subplots(figsize=(max(8.5, 1.45 * len(kinds)), 4.8))
     for x, kind in enumerate(kinds):
         block = summary["kinds"][kind]["variance_share" if squared else "effect_share"]
         values = np.array([block[k]["median"] or 0.0 for k in keys])
@@ -1017,39 +1197,77 @@ def _render_state_follow(summary: dict, output_path: str, cube: Cube) -> None:
 
 def _cell_lines(cube: Cube) -> list[tuple[int, str, str, float, str]]:
     """(mask, label, colour, width, dash) per drawn cell: the reference and the all-donor
-    corner heavy, one stream from the donor solid, two streams dotted."""
+    corner heavy, one stream from the donor solid (plus tied T+M), all-but-one dotted."""
     lines = [
         (0, f"anchor's own ({cube.code(0)})", REF_COLOR, 2.2, "-"),
         (cube.all_donor, f"all donor ({cube.code(cube.all_donor)})", ALL_DONOR_COLOR, 1.8, "-"),
     ]
     lines += [(cube.single_in(i), f"{cube.letters[i]} only ({f})", FACTOR_COLORS[f], 1.3, "-") for i, f in enumerate(cube.factors)]
+    if cube.has_tied_text_motion and cube.tm_mask != cube.all_donor:
+        lines.append((cube.tm_mask, "T+M tied (subtask+motion)", TIED_TM_COLOR, 1.7, "-"))
     lines += [(cube.all_but(i), f"all but {cube.letters[i]}", FACTOR_COLORS[f], 0.9, ":") for i, f in enumerate(cube.factors)]
+    if cube.has_tied_text_motion and (cube.all_donor ^ cube.tm_mask) != 0:
+        lines.append((cube.all_donor ^ cube.tm_mask, "all but T+M", TIED_TM_COLOR, 0.95, ":"))
     return lines
 
 
-def _pair_notes(kind: str, label: str, subtask: str | None, row: dict, cube: Cube) -> str:
+def _pair_notes(kind: str, label: str, subtask: str | None, row: dict, cube: Cube, *, max_rows: int | None = None) -> str:
     """The pair's numbers as one monospace block, for the example figure and the dashboard rail."""
-    order = np.argsort(row["rms"])[::-1]
+    order = [int(m) for m in np.argsort(row["rms"])[::-1] if int(m) != 0]
+    if max_rows is not None and len(order) > max_rows:
+        priority = set(cube.shown_cells())
+        kept = [m for m in order if m in priority]
+        for m in order:
+            if len(kept) >= max_rows:
+                break
+            if m not in priority:
+                kept.append(m)
+        shown_order = sorted(kept, key=lambda m: row["rms"][m], reverse=True)
+        omitted = len(order) - len(shown_order)
+    else:
+        shown_order = order
+        omitted = 0
     table = "\n".join(
-        f"{cube.label(m):>10}  {cube.code(m)}  {row['rms'][m]:.4f}   {row['rms_abs_deg'][m]:6.2f} deg" for m in order if m
+        f"{cube.label(m):>12}  {cube.code(m)}  {row['rms'][m]:.4f}   {row['rms_abs_deg'][m]:6.2f} deg" for m in shown_order
     )
+    if omitted > 0:
+        table += f"\n  (+{omitted} intermediate cells in trace.html / input_swap.json)"
     shares = "  ".join(f"{cube.letters[i]} {row['shares'][f]:.2f}" for i, f in enumerate(cube.factors))
     interactions = sum(row["shares"][key] for key in cube.interaction_keys)
     gap = f"arm gap {row['donor']['arm_gap_deg']:.1f} deg, gripper gap {row['donor']['gripper_gap']:.0f}"
     if row["donor"]["time_gap_s"] is not None:
         gap = f"time gap {row['donor']['time_gap_s']:.0f} s, " + gap
-    same_text = "" if row["subtask_differs"] or not cube.has_text else "   (same text: the T cells duplicate their partners)"
+    same_text = "" if row["subtask_differs"] or not cube.has_text else "   (same text: T is a no-op)"
+    mot_line = ""
+    if row.get("motion") is not None or row.get("donor_motion") is not None:
+        same_mot = "" if row.get("motion_differs", True) or not cube.has_motion else "   (same motion: M is a no-op)"
+        mot_line = f"motion   anchor: {row.get('motion')!r}   donor: {row.get('donor_motion')!r}{same_mot}\n"
+    tm_line = ""
+    if cube.has_tied_text_motion:
+        t_rms = row["rms"][cube.text_bit]
+        m_rms = row["rms"][cube.motion_bit]
+        tm_rms = row["rms"][cube.tm_mask]
+        ratio = tm_rms / max(t_rms, m_rms, 1e-9)
+        tm_inter = row.get("tm_interaction") or 0.0
+        tm_line = (
+            f"tied T+M {tm_rms:.4f} vs T only {t_rms:.4f}, M only {m_rms:.4f}  "
+            f"(TM/max = {ratio:.2f}x, T×M share = {tm_inter:.2f})\n"
+        )
     return (
         f"donor: {_kind_label(kind)}  ({gap});  {label};  cube spread {row['shares']['spread']:.4f}\n"
         f"subtask  anchor: {subtask!r}   donor: {row['donor_subtask']!r}{same_text}\n"
+        f"{mot_line}"
+        f"{tm_line}"
         f"variance shares  {shares}  interactions {interactions:.2f}\n"
         f"demonstrations' gap {row['demo_gap']:.4f}   all-donor displacement {row['rms'][cube.all_donor]:.4f}\n\n"
-        f"      cell  code  from anchor   RMS deg\n{table}"
+        f"        cell  code  from anchor   RMS deg\n{table}"
     )
 
 
 def _depth_image(tensor) -> np.ndarray:
     depth = tensor.detach().float().cpu().squeeze().numpy()
+    while depth.ndim > 2:
+        depth = depth[-1]  # multi-step causal depth window (oldest first): show current frame
     return np.where(depth > 0, depth, np.nan)
 
 
@@ -1124,10 +1342,11 @@ def _render_example(
 
     ax_text = fig.add_subplot(grid[3, 3:6])
     ax_text.axis("off")
-    ax_text.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.0, 1.0), fontsize=7.8, ncol=3, frameon=False)
+    ax_text.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.0, 1.0), fontsize=7.2 if len(lines) > 12 else 7.8, ncol=3, frameon=False)
     ax_text.text(
-        0.0, 0.62, _pair_notes(kind, percentile_label, anchor_frame["subtask"], row, cube),
-        fontsize=7.2, family="monospace", va="top", transform=ax_text.transAxes,
+        0.0, 0.58 if len(lines) > 12 else 0.62,
+        _pair_notes(kind, percentile_label, anchor_frame["subtask"], row, cube, max_rows=14),
+        fontsize=6.9 if len(lines) > 12 else 7.2, family="monospace", va="top", transform=ax_text.transAxes,
     )
     fig.suptitle(
         f"input swap — anchor ep{anchor_frame['episode_idx']} fr{anchor_frame['frame_idx']} "
@@ -1149,13 +1368,17 @@ def _trace_record(anchor_frame: dict, donor_frame: dict, row: dict, chunks: dict
     for who, frame in (("anchor", anchor_frame), ("donor", donor_frame)):
         for key in sorted(k for k in frame["obs"] if str(k).startswith("observation.images.")):
             cameras.append({"label": f"{who} · {str(key).rsplit('.', 1)[-1]}", "src": _image_data_uri(frame["obs"][key])})
+    a_mot = row.get("motion")
+    d_mot = row.get("donor_motion")
+    a_sub_txt = f"{anchor_frame['subtask'] or '(no clause)'}" + (f" [{a_mot}]" if a_mot else "")
+    d_sub_txt = f"{donor_frame['subtask'] or '(no clause)'}" + (f" [{d_mot}]" if d_mot else "")
     return {
         "label": (
             f"{label}: anchor ep{anchor_frame['episode_idx']} fr{anchor_frame['frame_idx']} ← donor "
             f"ep{donor_frame['episode_idx']} fr{donor_frame['frame_idx']} ({_kind_label(row['donor_kind'])})"
         ),
         "slider": f"ep{anchor_frame['episode_idx']}:{anchor_frame['frame_idx']}←ep{donor_frame['episode_idx']}:{donor_frame['frame_idx']}",
-        "subtask": f"anchor: {anchor_frame['subtask'] or '(no clause)'}   |   donor: {donor_frame['subtask'] or '(no clause)'}",
+        "subtask": f"anchor: {a_sub_txt}   |   donor: {d_sub_txt}",
         "cameras": cameras,
         "notes": _pair_notes(row["donor_kind"], label, anchor_frame["subtask"], row, cube),
         "cells_deg": chunks["unnorm"],
@@ -1384,6 +1607,37 @@ def _write_manifest(output_dir: str, summary: dict, example_files: list[tuple[st
                     ) + " The baseline is the median distance between two flow seeds on the same input, for scale.",
                 )
             )
+        if cube.has_tied_text_motion:
+            is_tm_primary = (kind == "matched") if has_matched else (kind in ("subtask", "subtask_motion"))
+            metrics.append(
+                Metric(
+                    f"kinds.{kind}.headline.single_in_displacement.subtask_motion",
+                    f"{kind}: chunk displacement when subtask + motion (T+M) come from the donor together",
+                    fmt=3,
+                    baseline=reseed,
+                    primary=is_tm_primary,
+                    trend=is_tm_primary,
+                    note="Median normalized RMS distance from the anchor's own chunk when both subtask and motion flip together while S/I/D/Q stay the anchor's.",
+                )
+            )
+            metrics.append(
+                Metric(
+                    f"kinds.{kind}.headline.tm_over_max_single",
+                    f"{kind}: tied T+M displacement over max(T only, M only)",
+                    fmt=2,
+                    baseline=1.0,
+                    primary=is_tm_primary,
+                    trend=is_tm_primary,
+                    note="Above 1: tying subtask and motion together steers stronger than either switch alone (which is contradictory on cross-subtask pairs).",
+                )
+            )
+            metrics.append(
+                Metric(
+                    f"kinds.{kind}.headline.tm_interaction_share",
+                    f"{kind}: share of the cube's variance from the two-way T×M interaction",
+                    fmt=2,
+                )
+            )
         metrics.append(
             Metric(
                 f"kinds.{kind}.headline.all_donor_displacement",
@@ -1573,11 +1827,19 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
 
     rows: list[dict] = []
     chunks_by_pair: dict[tuple[int, str], dict] = {}
+    frame_cache: dict[int, dict] = {}
+
+    def get_frame(gidx: int) -> dict:
+        g = int(gidx)
+        if g not in frame_cache:
+            frame_cache[g] = probe_frame_inputs(dataset, cfg, g, chunk_size)
+        return frame_cache[g]
+
     consistency = None
     started = time.time()
     try:
         for a_idx, anchor_gidx in enumerate(anchors):
-            anchor = probe_frame_inputs(dataset, cfg, anchor_gidx, chunk_size)
+            anchor = get_frame(anchor_gidx)
             groups, fixed = _factor_keys(anchor["obs"], cube)
             n_joints = int(anchor["gt_actions"].shape[-1])
             anchor_state = anchor["state"].numpy().astype(np.float64)
@@ -1592,7 +1854,7 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
 
             for k_idx, kind in enumerate(row_kinds):
                 donor_info = donors[kind]
-                donor = probe_frame_inputs(dataset, cfg, donor_info["global_idx"], chunk_size)
+                donor = get_frame(donor_info["global_idx"])
                 cells = [_cell(anchor["obs"], donor["obs"], mask, groups, fixed, cube) for mask in range(cube.n_cells)]
                 subtasks = _cell_subtasks(anchor["subtask"], donor["subtask"], cube)
                 noise = base_noise.expand(cube.n_cells, *base_noise.shape[1:])
@@ -1627,6 +1889,8 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
                 gt_donor_norm = adapter.normalize_gt_actions(donor["gt_actions"], donor["state"]).numpy()[:, :n_joints]
                 donor_state = donor["state"].numpy().astype(np.float64)
                 follow = _state_follow(cells_deg, anchor_state[:n_joints], donor_state[:n_joints], table["state_std"][:n_joints], cube)
+                anchor_mot = _motion_phrase_from_obs(anchor["obs"])
+                donor_mot = _motion_phrase_from_obs(donor["obs"])
                 rows.append({
                     "donor_kind": kind,
                     "anchor": {"global_idx": int(anchor_gidx), "episode": int(anchor["episode_idx"]), "frame": int(anchor["frame_idx"])},
@@ -1634,6 +1898,9 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
                     "subtask": anchor["subtask"],
                     "donor_subtask": donor["subtask"],
                     "subtask_differs": (anchor["subtask"] or "") != (donor["subtask"] or ""),
+                    "motion": anchor_mot,
+                    "donor_motion": donor_mot,
+                    "motion_differs": (anchor_mot or "") != (donor_mot or "") if (anchor_mot is not None or donor_mot is not None) else False,
                     "prompt_columns": {
                         key: {"anchor": anchor["obs"][f"probe_complementary.{key}"].flatten().tolist(),
                               "donor": donor["obs"][f"probe_complementary.{key}"].flatten().tolist()}
@@ -1646,6 +1913,7 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
                     "per_step": [_rms(cells_norm[m] - cells_norm[0], axis=1).tolist() for m in range(cube.n_cells)],
                     "main_effect": _main_effects(cells_norm, cube),
                     "shares": _factorial_shares(cells_norm, cube),
+                    "tm_interaction": _tm_interaction_share(cells_norm, cube),
                     "demo_gap": float(_rms(gt_donor_norm[:horizon] - gt_anchor_norm[:horizon])),
                     "reseed_distance": float(np.mean([_rms(norm[cube.n_cells + k] - cells_norm[0]) for k in range(n_reseeds)])) if k_idx == 0 else None,
                     "state_follow": follow.tolist() if follow is not None else None,
@@ -1662,10 +1930,11 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
             focus = next(r for r in rows[-len(row_kinds):] if r["donor_kind"] == focus_kind)
             elapsed = time.time() - started
             singles = "/".join(f"{focus['rms'][cube.single_in(i)]:.3f}" for i in range(len(cube.factors)))
+            tm_extra = f"  T+M {focus['rms'][cube.tm_mask]:.3f}" if cube.has_tied_text_motion else ""
             logging.info(
                 f"[input_swap] anchor {a_idx + 1}/{len(anchors)} ep{anchor['episode_idx']} fr{anchor['frame_idx']}"
                 f"  {focus_kind} (arm gap {focus['donor']['arm_gap_deg']:.1f} deg) {'/'.join(cube.letters)} only = "
-                f"{singles}  all {focus['rms'][cube.all_donor]:.3f}"
+                f"{singles}{tm_extra}  all {focus['rms'][cube.all_donor]:.3f}"
                 f"{'' if focus['subtask_differs'] or not cube.has_text else '  [same subtask text]'}"
                 f"  ({elapsed / (a_idx + 1):.1f} s/anchor)"
             )
@@ -1714,8 +1983,8 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
     example_files: list[tuple[str, str]] = []
     trace_records: list[dict] = []
     for row, file, caption, label in examples:
-        anchor = probe_frame_inputs(dataset, cfg, row["anchor"]["global_idx"], chunk_size)
-        donor = probe_frame_inputs(dataset, cfg, row["donor"]["global_idx"], chunk_size)
+        anchor = get_frame(row["anchor"]["global_idx"])
+        donor = get_frame(row["donor"]["global_idx"])
         chunks = chunks_by_pair[(row["anchor"]["global_idx"], row["donor"]["global_idx"])]
         _render_example(os.path.join(output_dir, file), row["donor_kind"], label, anchor, donor, row, chunks, joint_names, fps, cube)
         example_files.append((file, caption))
@@ -1742,11 +2011,13 @@ def run(adapter, dataset, cfg, output_dir: str) -> None:
             head = summary["kinds"][kind]["headline"]
             shares = "  ".join(f"{cube.letters[i]} {_fmt(head['variance_share'][f], 2)}" for i, f in enumerate(cube.factors))
             single = "  ".join(f"{cube.letters[i]} {_fmt(head['single_in_displacement'][f], 3)}" for i, f in enumerate(cube.factors))
+            if cube.has_tied_text_motion:
+                single += f"  T+M {_fmt(head['single_in_displacement'].get('subtask_motion'), 3)} ({_fmt(head.get('tm_over_max_single'), 2)}x)"
             block = summary["kinds"][kind]
             logging.info(
                 f"[input_swap] {kind}: variance shares {shares}  single-stream displacement {single}  "
                 f"all donor {head['all_donor_displacement']:.3f}  policy/demo gap {head['policy_over_demo_gap']:.2f}"
-                + (f"  (subtask text differs on {block['subtask_differs_n']}/{block['n_pairs']} pairs)" if cube.has_text else "")
+                + (f"  (subtask differs {block['subtask_differs_n']}/{block['n_pairs']})" if cube.has_text else "")
             )
     logging.info(
         f"[input_swap] reseed distance {summary['reseed_distance']['median']:.3f}; wrote {output_dir} in {time.time() - started:.0f} s"

@@ -196,15 +196,39 @@ class Flux3RuntimePolicy(Flux3Policy):
 
         out = torch.empty(b, cfg.chunk_size, cfg.action_dim, device=states.device, dtype=torch.float32)
         for idxs in groups.values():
-            videos = torch.stack(
-                [
-                    packing.materialize_video(
-                        cams[i], None, states.device, layout=cfg.camera_layout, canvas_hw=cfg.canvas_hw
+            if len(idxs) > 1:
+                unique_cam_idxs: list[int] = []
+                cam_inv: list[int] = []
+                for i in idxs:
+                    matched_u = next(
+                        (u_pos for u_pos, u_i in enumerate(unique_cam_idxs) if torch.equal(cams[i], cams[u_i])),
+                        None,
                     )
-                    for i in idxs
-                ]
-            )
-            cond = self.packer.pack_video(cfg, self.frozen.video_vae, videos, targets=False)
+                    if matched_u is None:
+                        matched_u = len(unique_cam_idxs)
+                        unique_cam_idxs.append(i)
+                    cam_inv.append(matched_u)
+                uniq_videos = torch.stack(
+                    [
+                        packing.materialize_video(
+                            cams[u_i], None, states.device, layout=cfg.camera_layout, canvas_hw=cfg.canvas_hw
+                        )
+                        for u_i in unique_cam_idxs
+                    ]
+                )
+                uniq_vid_cond = self.packer.pack_video(cfg, self.frozen.video_vae, uniq_videos, targets=False)
+                inv_t = torch.tensor(cam_inv, device=states.device, dtype=torch.long)
+                cond = {k: v[inv_t] for k, v in uniq_vid_cond.items()}
+            else:
+                videos = torch.stack(
+                    [
+                        packing.materialize_video(
+                            cams[i], None, states.device, layout=cfg.camera_layout, canvas_hw=cfg.canvas_hw
+                        )
+                        for i in idxs
+                    ]
+                )
+                cond = self.packer.pack_video(cfg, self.frozen.video_vae, videos, targets=False)
             cond.update(
                 self.packer.pack_actions(
                     cfg,
@@ -213,23 +237,81 @@ class Flux3RuntimePolicy(Flux3Policy):
                     targets=False,
                 )
             )
-            cond.update(self._depth_conditioning(batch, idxs, states.device, apply_dropout=False))
+            if len(idxs) > 1 and getattr(cfg, "use_wrist_depth", False):
+                from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_FRAMES, WRIST_DEPTH_GRID, wrist_depth_observation_key
+
+                d_key = (
+                    WRIST_DEPTH_FRAMES
+                    if WRIST_DEPTH_FRAMES in batch
+                    else (WRIST_DEPTH_GRID if WRIST_DEPTH_GRID in batch else wrist_depth_observation_key(cfg))
+                )
+                if d_key in batch:
+                    d_src = torch.as_tensor(batch[d_key])
+                    uniq_d_idxs: list[int] = []
+                    d_inv: list[int] = []
+                    for i in idxs:
+                        matched_d = next(
+                            (u_pos for u_pos, u_i in enumerate(uniq_d_idxs) if torch.equal(d_src[i], d_src[u_i])),
+                            None,
+                        )
+                        if matched_d is None:
+                            matched_d = len(uniq_d_idxs)
+                            uniq_d_idxs.append(i)
+                        d_inv.append(matched_d)
+                    uniq_depth_cond = self._depth_conditioning(batch, uniq_d_idxs, states.device, apply_dropout=False)
+                    d_inv_t = torch.tensor(d_inv, device=states.device, dtype=torch.long)
+                    depth_cond = {k: v[d_inv_t] for k, v in uniq_depth_cond.items()}
+                else:
+                    depth_cond = self._depth_conditioning(batch, idxs, states.device, apply_dropout=False)
+            else:
+                depth_cond = self._depth_conditioning(batch, idxs, states.device, apply_dropout=False)
+            cond.update(depth_cond)
             sub_gen = [generator[i] for i in idxs] if isinstance(generator, list | tuple) else generator
             sub_prev = prev_chunk_left_over
             if sub_prev is not None and sub_prev.ndim == 3 and sub_prev.shape[0] == b:
                 sub_prev = sub_prev[idxs]
             sub_action_noise = noise[idxs] if noise is not None else None
             sub_video_noise = video_noise[idxs] if video_noise is not None else None
-            chunks = self._sample_batch(
-                cond,
-                [captions[i] for i in idxs],
-                generator=sub_gen,
-                action_noise=sub_action_noise,
-                video_noise=sub_video_noise,
-                inference_delay=inference_delay,
-                prev_chunk_left_over=sub_prev,
-                execution_horizon=execution_horizon,
-            )
+            max_dit_batch = 32
+            if (
+                len(idxs) > max_dit_batch
+                and sub_action_noise is not None
+                and sub_video_noise is not None
+                and not isinstance(sub_gen, list | tuple)
+            ):
+                chunk_parts = []
+                for s in range(0, len(idxs), max_dit_batch):
+                    e = min(s + max_dit_batch, len(idxs))
+                    sub_cond = {k: v[s:e] for k, v in cond.items()}
+                    part_prev = (
+                        sub_prev[s:e]
+                        if (sub_prev is not None and sub_prev.ndim == 3 and sub_prev.shape[0] == len(idxs))
+                        else sub_prev
+                    )
+                    chunk_parts.append(
+                        self._sample_batch(
+                            sub_cond,
+                            [captions[i] for i in idxs[s:e]],
+                            generator=sub_gen,
+                            action_noise=sub_action_noise[s:e],
+                            video_noise=sub_video_noise[s:e],
+                            inference_delay=inference_delay,
+                            prev_chunk_left_over=part_prev,
+                            execution_horizon=execution_horizon,
+                        )
+                    )
+                chunks = torch.cat(chunk_parts, dim=0)
+            else:
+                chunks = self._sample_batch(
+                    cond,
+                    [captions[i] for i in idxs],
+                    generator=sub_gen,
+                    action_noise=sub_action_noise,
+                    video_noise=sub_video_noise,
+                    inference_delay=inference_delay,
+                    prev_chunk_left_over=sub_prev,
+                    execution_horizon=execution_horizon,
+                )
             out[idxs] = self._flip(chunks).float()
         return out
 

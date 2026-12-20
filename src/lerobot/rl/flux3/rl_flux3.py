@@ -12,7 +12,7 @@ from lerobot.rl.shared_config import MemoryConfig
 
 SPEED_LEVELS = ("slow", "normal", "fast")
 MOTION_LEVELS: tuple[str, ...] = tuple(
-    motion_phrase(fb, lr, ud) for fb in (-1, 0, 1) for lr in (-1, 0, 1) for ud in (-1, 0, 1)
+    motion_phrase((fb, lr, ud)) for fb in (-1, 0, 1) for lr in (-1, 0, 1) for ud in (-1, 0, 1)
 )
 MOTION_TO_INDEX: dict[str, int] = {phrase: idx for idx, phrase in enumerate(MOTION_LEVELS)}
 
@@ -21,6 +21,8 @@ MOTION_TO_INDEX: dict[str, int] = {phrase: idx for idx, phrase in enumerate(MOTI
 @dataclass
 class Flux3RLConfig(Flux3Config):
     task: str = ""
+    caption_dropout: float = 0.0
+    wrist_depth_dropout: float = 0.0
     push_to_hub: bool = False
     offline_steps: int = 10000
     gradient_accumulation_steps: int = 1

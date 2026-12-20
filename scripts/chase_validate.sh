@@ -128,6 +128,18 @@ while :; do
 
     rc=1; deferred=0
     for (( try=1; try<=RETRIES+1; try++ )); do
+      if (( try > 1 )); then
+        if handled "$step"; then
+          log "skip retry of $step (already marked handled)"
+          deferred=1; break
+        fi
+        latest="$(newest)"
+        if [[ -n "$latest" && "$latest" != "$step" ]] && ! handled "$latest" && settled "$RUN/checkpoints/$latest"; then
+          : > "$STATE/$step.skipped"
+          log "skip retry of $step (superseded by newer checkpoint $latest)"
+          deferred=1; break
+        fi
+      fi
       log "probe $step  attempt $try/$((RETRIES+1))  -> $STATE/log.$step"
       exec 9>"$LOCK"
       if ! flock -w "$LOCKWAIT" 9; then
