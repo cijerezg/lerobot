@@ -491,8 +491,9 @@ def pack_history_actions(
     stride: int = 1,
     obs_offsets: Sequence[int] | None = None,
     split_state_tokens: bool = False,
+    split_state_groups: int | None = None,
 ) -> dict[str, Tensor]:
-    """Unscaled state history, optionally concatenated with past actions or split into [pos, vel, torque]."""
+    """Unscaled state history, optionally concatenated with past actions or split into [pos, torque] / [pos, vel, torque]."""
     b, history, _ = states.shape
     if obs_offsets is not None:
         if len(obs_offsets) != history:
@@ -503,12 +504,15 @@ def pack_history_actions(
     if split_state_tokens:
         if past_actions is not None:
             raise ValueError("split_state_tokens cannot be combined with past_actions")
-        if states.shape[-1] % 3 != 0:
-            raise ValueError(f"split_state_tokens requires state width divisible by 3, got {states.shape[-1]}")
-        d_group = states.shape[-1] // 3
-        cond = states.reshape(b, history, 3, d_group).reshape(b, history * 3, d_group)
-        t_ids = times_to_ids(times_1d).repeat_interleave(3)
-        l_ids = torch.tensor([-1, -2, -3], dtype=torch.int64, device=states.device).repeat(history)
+        n_groups = int(split_state_groups) if split_state_groups is not None else 3
+        if n_groups < 2 or states.shape[-1] % n_groups != 0:
+            raise ValueError(
+                f"split_state_tokens requires state width divisible by {n_groups}, got {states.shape[-1]}"
+            )
+        d_group = states.shape[-1] // n_groups
+        cond = states.reshape(b, history, n_groups, d_group).reshape(b, history * n_groups, d_group)
+        t_ids = times_to_ids(times_1d).repeat_interleave(n_groups)
+        l_ids = (-torch.arange(1, n_groups + 1, dtype=torch.int64, device=states.device)).repeat(history)
         zeros = torch.zeros_like(t_ids)
         cond_ids = torch.stack([t_ids, zeros, zeros, l_ids], dim=-1).unsqueeze(0).expand(b, -1, -1).contiguous()
     else:
@@ -879,6 +883,7 @@ def history_pack_actions(
         stride=config.obs_stride,
         obs_offsets=config.obs_offsets if config.obs_offsets_frames is not None else None,
         split_state_tokens=config.split_state_tokens,
+        split_state_groups=config.split_state_groups if config.split_state_tokens else None,
     )
 
 

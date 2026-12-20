@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from lerobot.annotation.rebot.motion_labels import motion_phrase
 from lerobot.configs import PreTrainedConfig
 from lerobot.policies.flux3 import Flux3Config
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.rl.shared_config import MemoryConfig
 
 SPEED_LEVELS = ("slow", "normal", "fast")
+MOTION_LEVELS: tuple[str, ...] = tuple(
+    motion_phrase(fb, lr, ud) for fb in (-1, 0, 1) for lr in (-1, 0, 1) for ud in (-1, 0, 1)
+)
+MOTION_TO_INDEX: dict[str, int] = {phrase: idx for idx, phrase in enumerate(MOTION_LEVELS)}
 
 
 @PreTrainedConfig.register_subclass("flux3_rl")
@@ -56,19 +61,23 @@ class Flux3RLConfig(Flux3Config):
     action_step_limits: list[float] | None = field(
         default_factory=lambda: [5.0, 6.0, 8.0, 5.0, 4.0, 9.0, 50.0]
     )
-    # The caption's speed clause, one of SPEED_LEVELS.
+    # The caption's speed and motion clauses, one of SPEED_LEVELS / MOTION_LEVELS.
     eval_speed: str = "normal"
-    # Optional caption toggles (defaults match existing checkpoints & roots without quality_high.parquet).
+    eval_motion: str = "neutral"
+    # Optional caption toggles (defaults match existing checkpoints & roots without quality_high / motion_level).
     caption_include_speed: bool = True
     caption_include_quality: bool = False
+    caption_include_motion: bool = False
     # The rollout's steps in order, as the subtask console and the sim scorer walk them. The caption
-    # uses the text only; precision and contact are accepted because the sim tasks pass them.
+    # uses the text (plus optional motion); precision and contact are accepted because the sim tasks pass them.
     eval_subtasks: list[str] = field(default_factory=list)
     eval_home_subtask: str = "return to home"
     eval_subtask_precisions: list[int] | None = None
     eval_subtask_contacts: list[str] | None = None
+    eval_subtask_motions: list[str] | None = None
     eval_home_precision: int = 1
     eval_home_contact: str = "na"
+    eval_home_motion: str = "neutral"
 
 
 def render_caption(
@@ -79,6 +88,7 @@ def render_caption(
     *,
     quality_high: bool | None = None,
     include_speed: bool = True,
+    motion: str | None = None,
 ) -> str:
     mistakes = "Mistakes are made." if mistake else "No mistakes are made."
     parts = [f"The task is to {task}.", f"The current step is {subtask}.", mistakes]
@@ -86,4 +96,6 @@ def render_caption(
         parts.append("The quality is high." if quality_high else "The quality is standard.")
     if include_speed:
         parts.append(f"The speed is {speed}.")
+    if motion is not None:
+        parts.append(f"The motion is {motion}.")
     return " ".join(parts)

@@ -234,17 +234,27 @@ class Flux3RuntimePolicy(Flux3Policy):
         return out
 
 
-def state_window(positions: np.ndarray, velocities, torques, offsets) -> np.ndarray:
-    """[len(offsets), 21]: position, smoothed velocity, smoothed torque of the 7 motors at now + offsets.
+def state_window(
+    positions: np.ndarray,
+    velocities,
+    torques,
+    offsets,
+    *,
+    include_velocity: bool = True,
+) -> np.ndarray:
+    """[len(offsets), 21 or 14]: position (+ optional smoothed velocity) + smoothed torque at now + offsets.
 
     ``positions`` is the window itself. ``velocities`` and ``torques`` are the raw readings of the
     episode's last control steps, oldest first, the last one now; they are smoothed as in
     ``windows.states`` and held at the episode's first reading as in ``windows.windows``.
     """
-    velocity = smooth_velocity(np.array(velocities))
     torque = np.stack([smooth_gripper_torque(joint) for joint in np.array(torques, dtype=np.float64).T], axis=1)
-    index = np.clip(len(velocity) - 1 + np.asarray(offsets), 0, None)
-    return np.concatenate([positions, velocity[index], torque[index]], axis=1).astype(np.float32)
+    index = np.clip(len(torque) - 1 + np.asarray(offsets), 0, None)
+    if not include_velocity:
+        return np.concatenate([positions, torque[index]], axis=1).astype(np.float32)
+    velocity = smooth_velocity(np.array(velocities))
+    vel_index = np.clip(len(velocity) - 1 + np.asarray(offsets), 0, None)
+    return np.concatenate([positions, velocity[vel_index], torque[index]], axis=1).astype(np.float32)
 
 
 def chunk_postprocessor(postprocessor):

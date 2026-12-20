@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS
+from lerobot.rl.flux3.rl_flux3 import MOTION_TO_INDEX, SPEED_LEVELS
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.gripper_torque import smooth_gripper_torque
 from lerobot.utils.motor_velocity import smooth_velocity
@@ -18,9 +18,11 @@ OBS_VELOCITY = "observation.velocity"
 OBS_EFFORT = "observation.effort"
 
 
-def read_frames(root) -> pd.DataFrame:
+def read_frames(root, *, include_velocity: bool = True) -> pd.DataFrame:
     files = sorted(Path(root).glob("data/*/*.parquet"))
-    columns = ["index", "episode_index", ACTION, OBS_STATE, OBS_VELOCITY, OBS_EFFORT]
+    columns = ["index", "episode_index", ACTION, OBS_STATE, OBS_EFFORT]
+    if include_velocity:
+        columns.insert(4, OBS_VELOCITY)
     return pd.concat(pd.read_parquet(f, columns=columns) for f in files).sort_values("index").reset_index(drop=True)
 
 
@@ -33,17 +35,19 @@ def episode_bounds(frames: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     return np.repeat(starts, lengths), np.repeat(ends, lengths)
 
 
-def states(frames: pd.DataFrame) -> np.ndarray:
-    """[frames, 21]: position, smoothed velocity, smoothed torque of the 7 motors."""
+def states(frames: pd.DataFrame, *, include_velocity: bool = True) -> np.ndarray:
+    """[frames, 21] ([pos, vel, torque]) or [frames, 14] ([pos, torque]) of the 7 motors."""
     first, _ = episode_bounds(frames)
     cuts = np.unique(first)[1:]
-    velocity = np.concatenate([smooth_velocity(part) for part in np.split(np.stack(frames[OBS_VELOCITY]), cuts)])
     torque = np.concatenate(
         [
             np.stack([smooth_gripper_torque(joint) for joint in part.T], axis=1)
             for part in np.split(np.stack(frames[OBS_EFFORT]).astype(np.float64), cuts)
         ]
     )
+    if not include_velocity:
+        return np.concatenate([np.stack(frames[OBS_STATE]), torque], axis=1).astype(np.float32)
+    velocity = np.concatenate([smooth_velocity(part) for part in np.split(np.stack(frames[OBS_VELOCITY]), cuts)])
     return np.concatenate([np.stack(frames[OBS_STATE]), velocity, torque], axis=1).astype(np.float32)
 
 
@@ -92,10 +96,11 @@ def normalization_stats(
     chunk_size: int | None = None,
     symmetric_deltas: bool = False,
     first_step_from_state: bool = False,
+    include_velocity: bool = True,
 ) -> dict[str, dict[str, list[float]]]:
-    """Pooled 1% / 99% quantiles of the 21-wide state and of the action targets."""
-    tables = [read_frames(root) for root in roots]
-    all_states = [states(t) for t in tables]
+    """Pooled 1% / 99% quantiles of the 21-wide (or 14-wide) state and of the action targets."""
+    tables = [read_frames(root, include_velocity=include_velocity) for root in roots]
+    all_states = [states(t, include_velocity=include_velocity) for t in tables]
     if action_representation == "anchor":
         if chunk_size is None or chunk_size < 1:
             raise ValueError("anchor normalization_stats requires chunk_size >= 1")
@@ -167,3 +172,14 @@ def quality_high(root, frames: int) -> np.ndarray:
     for row in pd.read_parquet(path).itertuples():
         flags[row.from_index : row.to_index] = True
     return flags
+
+
+def motion_levels(root, frames: int) -> np.ndarray:
+    """[frames] index into MOTION_LEVELS from meta/motion_level.parquet; -1 = no motion label."""
+    levels = np.full(frames, -1, dtype=np.int64)
+    path = Path(root) / "meta/motion_level.parquet"
+    if not path.exists():
+        return levels
+    for row in pd.read_parquet(path).itertuples():
+        levels[row.from_index : row.to_index] = MOTION_TO_INDEX[str(row.motion)]
+    return levels
