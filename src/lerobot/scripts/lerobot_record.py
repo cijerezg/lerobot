@@ -19,8 +19,11 @@ tool — no policy inference.  For deploying trained policies, use
 
 For the ReBot B601 follower, press H while recording to park and end the episode.
 The return motion (including RGB/depth) is recorded. With --teleop.variant=102HD,
-the leader follows the park ramp and is released after arrival. The follower holds
-during reset; an encoder-only leader must be returned to the matching pose by hand.
+the leader follows the park ramp and is released after arrival, F freezes/unfreezes
+both arms, P scales arm motion for precision alignment, and contact haptics (toggle
+with C) keeps the leader unloaded in free space while adding light resistance when
+the follower stalls or presses against an obstacle. The follower holds during reset;
+an encoder-only leader must be returned to the matching pose by hand.
 Right/left arrows and Escape retain their normal end/re-record/stop controls.
 
 Requires: pip install 'lerobot[core_scripts]'  (includes dataset + hardware + viz extras)
@@ -446,166 +449,228 @@ def record_loop(
 
     control_interval = 1 / fps
 
+    contact_haptics: rebot_102_leader.RebotContactHaptics | None = None
+    if (
+        isinstance(robot, rebot_b601_follower.RebotB601Follower)
+        and isinstance(teleop, rebot_102_leader.RebotArm102Leader)
+        and isinstance(teleop.config, rebot_102_leader.RebotArm102LeaderConfig)
+        and teleop.config.variant == "102HD"
+        and hold_position is None
+    ):
+        contact_haptics = rebot_102_leader.RebotContactHaptics(
+            teleop.config,
+            follower_position_kp=getattr(robot.config, "position_kp", None),
+            follower_pos_vel_velocity=getattr(robot.config, "pos_vel_velocity", None),
+        )
+    haptics_was_active = False
+
     no_action_count = 0
     timestamp = 0
     start_episode_t = time.perf_counter()
     precision_anchor = None  # leader pose at precision-mode entry
     precision_target = None  # last scaled action sent in precision mode
-    while timestamp < control_time_s:
-        start_loop_t = time.perf_counter()
+    try:
+        while timestamp < control_time_s:
+            start_loop_t = time.perf_counter()
 
-        if events.get("precision") and hold_position is not None:
-            # The follower is parked: nothing to scale.
-            events["precision"] = False
+            if events.get("precision") and hold_position is not None:
+                # The follower is parked: nothing to scale.
+                events["precision"] = False
 
-        # P again, or any hotkey that hands the follower back to the raw leader pose, leaves precision mode.
-        if precision_anchor is not None and (
-            not events["precision"]
-            or events.get("frozen")
-            or events["exit_early"]
-            or events.get("return_home")
-        ):
-            events["precision"] = False
-            precision_anchor = None
-            _resync_leader(
-                robot=robot,
-                teleop=teleop,
-                target=precision_target,
-                fps=fps,
-                teleop_action_processor=teleop_action_processor,
-                robot_action_processor=robot_action_processor,
-            )
-            # Resync time does not count toward the episode.
-            start_episode_t += time.perf_counter() - start_loop_t
-            continue
-
-        if events["exit_early"]:
-            events["exit_early"] = False
-            break
-
-        if events.get("frozen"):
-            if hold_position is not None:
-                # The follower is parked and the leader is free: nothing to freeze.
-                events["frozen"] = False
-            else:
-                _hold_frozen(
+            # P again, or any hotkey that hands the follower back to the raw leader pose, leaves precision mode.
+            if precision_anchor is not None and (
+                not events["precision"]
+                or events.get("frozen")
+                or events["exit_early"]
+                or events.get("return_home")
+            ):
+                if contact_haptics is not None:
+                    if haptics_was_active:
+                        teleop.clear_haptics()
+                        haptics_was_active = False
+                    contact_haptics.reset()
+                events["precision"] = False
+                precision_anchor = None
+                _resync_leader(
                     robot=robot,
                     teleop=teleop,
-                    events=events,
+                    target=precision_target,
                     fps=fps,
                     teleop_action_processor=teleop_action_processor,
                     robot_action_processor=robot_action_processor,
-                    robot_observation_processor=robot_observation_processor,
-                    display_data=display_data,
-                    display_compressed_images=display_compressed_images,
                 )
-                # Frozen time does not count toward the episode.
+                # Resync time does not count toward the episode.
                 start_episode_t += time.perf_counter() - start_loop_t
                 continue
 
-        if events.get("return_home"):
-            events["return_home"] = False
-            if dataset is not None and isinstance(robot, rebot_b601_follower.RebotB601Follower):
-                return _park_and_record(
-                    robot=robot,
-                    teleop=teleop,
-                    events=events,
-                    fps=fps,
-                    dataset=dataset,
-                    robot_observation_processor=robot_observation_processor,
-                    single_task=single_task,
-                    display_data=display_data,
-                    display_compressed_images=display_compressed_images,
-                    depth_stride=depth_stride,
+            if events["exit_early"]:
+                events["exit_early"] = False
+                break
+
+            if events.get("frozen"):
+                if hold_position is not None:
+                    # The follower is parked and the leader is free: nothing to freeze.
+                    events["frozen"] = False
+                else:
+                    if contact_haptics is not None:
+                        if haptics_was_active:
+                            teleop.clear_haptics()
+                            haptics_was_active = False
+                        contact_haptics.reset()
+                    _hold_frozen(
+                        robot=robot,
+                        teleop=teleop,
+                        events=events,
+                        fps=fps,
+                        teleop_action_processor=teleop_action_processor,
+                        robot_action_processor=robot_action_processor,
+                        robot_observation_processor=robot_observation_processor,
+                        display_data=display_data,
+                        display_compressed_images=display_compressed_images,
+                    )
+                    # Frozen time does not count toward the episode.
+                    start_episode_t += time.perf_counter() - start_loop_t
+                    continue
+
+            if events.get("return_home"):
+                events["return_home"] = False
+                if dataset is not None and isinstance(robot, rebot_b601_follower.RebotB601Follower):
+                    if contact_haptics is not None:
+                        if haptics_was_active:
+                            teleop.clear_haptics()
+                            haptics_was_active = False
+                        contact_haptics.reset()
+                    return _park_and_record(
+                        robot=robot,
+                        teleop=teleop,
+                        events=events,
+                        fps=fps,
+                        dataset=dataset,
+                        robot_observation_processor=robot_observation_processor,
+                        single_task=single_task,
+                        display_data=display_data,
+                        display_compressed_images=display_compressed_images,
+                        depth_stride=depth_stride,
+                    )
+
+            # Get robot observation
+            obs = robot.get_observation()
+
+            # Applies a pipeline to the raw robot observation, default is IdentityProcessor
+            obs_processed = robot_observation_processor(obs)
+
+            if dataset is not None:
+                observation_frame = build_dataset_frame(dataset.features, obs_processed, prefix=OBS_STR)
+
+            # Get action from teleop
+            raw_leader_act: RobotAction | None = None
+            if hold_position is not None:
+                # Keep the follower parked while the user resets the scene and leader.
+                action_values = hold_position
+                robot_action_to_send = hold_position
+            elif isinstance(teleop, Teleoperator):
+                act = teleop.get_action()
+                raw_leader_act = act
+                if robot.name == "unitree_g1":
+                    teleop.send_feedback(obs)
+
+                if precision_anchor is None and events.get("precision"):
+                    precision_anchor = act
+                    logging.info("Precision mode on. Press P to leave.")
+                # The anchor is the mode: a P pressed mid-tick takes effect at the top of the next
+                # tick, through the resync.
+                if precision_anchor is not None:
+                    scale = teleop.config.precision_scale
+                    act = {
+                        key: value
+                        if key == "gripper.pos"
+                        else precision_anchor[key] + scale * (value - precision_anchor[key])
+                        for key, value in act.items()
+                    }
+                    precision_target = act
+
+                # Applies a pipeline to the raw teleop action, default is IdentityProcessor
+                act_processed_teleop = teleop_action_processor((act, obs))
+                action_values = act_processed_teleop
+                robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
+
+            elif isinstance(teleop, list):
+                arm_action = teleop_arm.get_action()
+                arm_action = {f"arm_{k}": v for k, v in arm_action.items()}
+                keyboard_action = teleop_keyboard.get_action()
+                base_action = robot._from_keyboard_to_base_action(keyboard_action)
+                act = {**arm_action, **base_action} if len(base_action) > 0 else arm_action
+                act_processed_teleop = teleop_action_processor((act, obs))
+                action_values = act_processed_teleop
+                robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
+            else:
+                no_action_count += 1
+                if no_action_count == 1 or no_action_count % 10 == 0:
+                    logging.warning(
+                        "No teleoperator provided, skipping action generation. "
+                        "This is likely to happen when resetting the environment without a teleop device. "
+                        "The robot won't be at its rest position at the start of the next episode."
+                    )
+                continue
+
+            # Send action to robot
+            # Action can eventually be clipped using `max_relative_target`,
+            # so action actually sent is saved in the dataset. action = postprocessor.process(action)
+            # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
+            _sent_action = robot.send_action(robot_action_to_send)
+
+            if contact_haptics is not None and raw_leader_act is not None:
+                haptics_on = events.get("contact_haptics", teleop.config.contact_haptics)
+                if haptics_on:
+                    haptic_out = contact_haptics.step(
+                        leader_action=raw_leader_act,
+                        follower_action=_sent_action,
+                        observation=obs,
+                    )
+                    try:
+                        teleop.apply_haptics(
+                            damping_mw=haptic_out.damping_mw,
+                            spring_targets=haptic_out.spring_targets,
+                        )
+                        haptics_was_active = haptic_out.is_active
+                    except TeleopFeedbackError:
+                        events["contact_haptics"] = False
+                        contact_haptics.reset()
+                        haptics_was_active = False
+                        logging.exception("Leader contact haptics faulted; disabling haptics and continuing.")
+                elif haptics_was_active:
+                    teleop.clear_haptics()
+                    contact_haptics.reset()
+                    haptics_was_active = False
+                else:
+                    contact_haptics.reset()
+
+            # Write to dataset
+            if dataset is not None:
+                action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
+                frame = {**observation_frame, **action_frame, "task": single_task}
+                dataset.add_frame(frame)
+                write_depth(dataset, obs, depth_stride)  # PNG16 depth alongside the dataset (uint16-preserving), post-add for correct indices
+
+            if display_data:
+                log_rerun_data(
+                    observation=obs_processed, action=action_values, compress_images=display_compressed_images
                 )
 
-        # Get robot observation
-        obs = robot.get_observation()
+            dt_s = time.perf_counter() - start_loop_t
 
-        # Applies a pipeline to the raw robot observation, default is IdentityProcessor
-        obs_processed = robot_observation_processor(obs)
-
-        if dataset is not None:
-            observation_frame = build_dataset_frame(dataset.features, obs_processed, prefix=OBS_STR)
-
-        # Get action from teleop
-        if hold_position is not None:
-            # Keep the follower parked while the user resets the scene and leader.
-            action_values = hold_position
-            robot_action_to_send = hold_position
-        elif isinstance(teleop, Teleoperator):
-            act = teleop.get_action()
-            if robot.name == "unitree_g1":
-                teleop.send_feedback(obs)
-
-            if precision_anchor is None and events.get("precision"):
-                precision_anchor = act
-                logging.info("Precision mode on. Press P to leave.")
-            # The anchor is the mode: a P pressed mid-tick takes effect at the top of the next
-            # tick, through the resync.
-            if precision_anchor is not None:
-                scale = teleop.config.precision_scale
-                act = {
-                    key: value
-                    if key == "gripper.pos"
-                    else precision_anchor[key] + scale * (value - precision_anchor[key])
-                    for key, value in act.items()
-                }
-                precision_target = act
-
-            # Applies a pipeline to the raw teleop action, default is IdentityProcessor
-            act_processed_teleop = teleop_action_processor((act, obs))
-            action_values = act_processed_teleop
-            robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
-
-        elif isinstance(teleop, list):
-            arm_action = teleop_arm.get_action()
-            arm_action = {f"arm_{k}": v for k, v in arm_action.items()}
-            keyboard_action = teleop_keyboard.get_action()
-            base_action = robot._from_keyboard_to_base_action(keyboard_action)
-            act = {**arm_action, **base_action} if len(base_action) > 0 else arm_action
-            act_processed_teleop = teleop_action_processor((act, obs))
-            action_values = act_processed_teleop
-            robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
-        else:
-            no_action_count += 1
-            if no_action_count == 1 or no_action_count % 10 == 0:
+            sleep_time_s: float = control_interval - dt_s
+            if sleep_time_s < 0:
                 logging.warning(
-                    "No teleoperator provided, skipping action generation. "
-                    "This is likely to happen when resetting the environment without a teleop device. "
-                    "The robot won't be at its rest position at the start of the next episode."
+                    f"Record loop is running slower ({1 / dt_s:.1f} Hz) than the target FPS ({fps} Hz). Dataset frames might be dropped and robot control might be unstable. Common causes are: 1) Camera FPS not keeping up 2) Policy inference taking too long 3) CPU starvation"
                 )
-            continue
 
-        # Send action to robot
-        # Action can eventually be clipped using `max_relative_target`,
-        # so action actually sent is saved in the dataset. action = postprocessor.process(action)
-        # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
-        _sent_action = robot.send_action(robot_action_to_send)
+            precise_sleep(max(sleep_time_s, 0.0))
 
-        # Write to dataset
-        if dataset is not None:
-            action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
-            frame = {**observation_frame, **action_frame, "task": single_task}
-            dataset.add_frame(frame)
-            write_depth(dataset, obs, depth_stride)  # PNG16 depth alongside the dataset (uint16-preserving), post-add for correct indices
-
-        if display_data:
-            log_rerun_data(
-                observation=obs_processed, action=action_values, compress_images=display_compressed_images
-            )
-
-        dt_s = time.perf_counter() - start_loop_t
-
-        sleep_time_s: float = control_interval - dt_s
-        if sleep_time_s < 0:
-            logging.warning(
-                f"Record loop is running slower ({1 / dt_s:.1f} Hz) than the target FPS ({fps} Hz). Dataset frames might be dropped and robot control might be unstable. Common causes are: 1) Camera FPS not keeping up 2) Policy inference taking too long 3) CPU starvation"
-            )
-
-        precise_sleep(max(sleep_time_s, 0.0))
-
-        timestamp = time.perf_counter() - start_episode_t
+            timestamp = time.perf_counter() - start_episode_t
+    finally:
+        if contact_haptics is not None and haptics_was_active:
+            teleop.clear_haptics()
 
     if precision_anchor is not None:
         # The episode timed out in precision mode: the next loop starts 1:1.
@@ -722,11 +787,14 @@ def record(
         enable_freeze = (
             isinstance(teleop, rebot_102_leader.RebotArm102Leader) and teleop.config.variant == "102HD"
         )
+        enable_contact_haptics = enable_freeze and enable_return_home
         listener, events = init_keyboard_listener(
             enable_return_home=enable_return_home,
             enable_freeze=enable_freeze,
             # Precision needs the same leader: it is driven back onto the follower on exit.
             enable_precision=enable_freeze and enable_return_home,
+            enable_contact_haptics=enable_contact_haptics,
+            initial_contact_haptics=enable_contact_haptics and teleop.config.contact_haptics,
         )
         if enable_return_home:
             logging.info(
@@ -738,6 +806,12 @@ def record(
             logging.info(
                 f"P = precision mode on/off (follower moves {teleop.config.precision_scale}x the leader,"
                 " gripper 1:1)."
+            )
+        if enable_contact_haptics:
+            state_str = "on" if teleop.config.contact_haptics else "off"
+            logging.info(
+                f"C = contact haptics on/off (currently {state_str}, "
+                f"mode={teleop.config.haptic_mode}, gain={teleop.config.haptic_gain:g})."
             )
 
         if not cfg.dataset.streaming_encoding:

@@ -3,7 +3,7 @@
     uv run python -m lerobot.annotation.rebot.sheets <root> <out dir> <episode> --step 90
     uv run python -m lerobot.annotation.rebot.sheets <root> <out dir> <episode> --start 1050 --end 1400 --step 30 --tag fine
 
-Writes <out dir>/ep<E>_<tag>_<first>-<last>.png. Without --end the episode's last frame is added.
+Writes <out dir>/ep<E>_<tag>_<first>-<last>.jpg. Without --end the episode's last frame is added.
 """
 
 import argparse
@@ -29,5 +29,5 @@ if __name__ == "__main__":
         frames = sorted(set(frames + [rec["frames"] - 1]))
     for p in range(0, len(frames), PER_SHEET):
         part = frames[p : p + PER_SHEET]
-        name = f"ep{args.episode}_{args.tag}_{part[0]:05d}-{part[-1]:05d}.png"
-        print(sheet(rec, part, Path(args.out) / name, cols=4, size=(400, 300)))
+        name = f"ep{args.episode}_{args.tag}_{part[0]:05d}-{part[-1]:05d}.jpg"
+        print(sheet(rec, part, Path(args.out) / name, cols=4, size=(320, 240)))

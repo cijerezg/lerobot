@@ -457,13 +457,6 @@ LEGO_FULL_LAYOUTS = tuple(
     if len(placements) == 1
     for level in ("", "_near", "_turned")
 )
-# 16-scene core LEGO eval set mirroring SMALL_LAYOUTS (4 families x {1 park, 2 near, 1 turned}, 360 sim-s/pass)
-LEGO_LAYOUTS = (
-    "lego_2x6_across", "lego_2x6_across_near", "lego_2x6_west_near", "lego_2x6_across_turned",
-    "lego_2x4_blue", "lego_2x4_blue_near", "lego_2x4_white_near", "lego_2x4_blue_turned",
-    "lego_2x2_east", "lego_2x2_east_near", "lego_2x2_west_near", "lego_2x2_east_turned",
-    "lego_special_corner", "lego_special_corner_near", "lego_special_2x3_near", "lego_special_corner_turned",
-)
 
 
 def _lego_hold_task(placement: LegoPlacement) -> Task:
@@ -515,6 +508,22 @@ _LEGO_HOLD_PLACEMENTS: dict[str, LegoPlacement] = {
 }
 TASKS.update({name: _lego_hold_task(p) for name, p in _LEGO_HOLD_PLACEMENTS.items()})
 LEGO_HOLD_LAYOUTS = tuple(_LEGO_HOLD_PLACEMENTS)
+
+# 20-scene core LEGO eval set (2026-12-19, 360 sim-s/pass = 2,880 sim-s at 8 seeds):
+# - 10 pick-and-place scenes: 4 full park (30s) + 2 non-duplicated lateral near (20s) + 4 wrist-turned (20s) = 240 sim-s
+#   (the 4 trivial 27 mm 'ontop' near starts and 2 base-duplicated near starts were retired in favour of directional pairs)
+# - 10 challenging directional held-brick scenes: 5 matched Left/Right counterfactual pairs (12s each) = 120 sim-s
+LEGO_LAYOUTS = (
+    "lego_2x6_across", "lego_2x6_across_turned",
+    "lego_2x4_blue", "lego_2x4_blue_turned",
+    "lego_2x2_east", "lego_2x2_west_near", "lego_2x2_east_turned",
+    "lego_special_corner", "lego_special_2x3_near", "lego_special_corner_turned",
+    "lego_hold_v_west_far_2x6", "lego_hold_v_east_far_2x4",
+    "lego_hold_off_further_left", "lego_hold_off_back_right",
+    "lego_hold_rot_left_2x4", "lego_hold_rot_right_2x4",
+    "lego_hold_top_color_left", "lego_hold_top_color_right",
+    "lego_hold_top_same_left", "lego_hold_top_same_right",
+)
 
 # The eval set (run_sim_eval.sh): the twin levels in order; a layout runs through its placements twin_<...>_p<k> on disk (``variants``).
 LAYOUTS = tuple(name for name in TASKS if name.startswith("twin_"))

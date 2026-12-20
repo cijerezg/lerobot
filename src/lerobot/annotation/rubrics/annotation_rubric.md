@@ -14,6 +14,7 @@ read off the frames.
 |---|---|---|---|
 | subtask | segment | section 2 | gripper signal proposes the boundaries, frames decide |
 | speed | segment | slow / normal / fast | computed (section 3) |
+| motion | frame | forward/backward, left/right, up/down (`neutral`) | computed from FK (section 3.1) |
 | mistake | span | type (section 4) | frames + signals |
 | quality | segment | high, or nothing | frames decide, tip path as support (section 5) |
 | tip target | frame | offset to the next gripper event | computed (section 6) |
@@ -30,10 +31,12 @@ every episode (list below; a new object or place gets a new line there).
 |---|---|---|---|
 | approach | approach `<object>` | end of the previous segment | 2.5 s before the hold starts |
 | grasp | grasp `<object>` | 2.5 s before the hold starts | the hold starts (object gripped) |
-| move | move `<object>` to `<place>` | the hold starts | the object is at its place, about 1 s before the gripper opens |
-| release | release `<object>` | end of move | 1 s after the gripper opens, fingers clear |
-| reposition | reposition `<object>` | the fingers touch the object | they leave it |
-| return home | return home | end of the last release | the arm rests |
+| move | move `<object>` to `<place>` | the hold starts | the object arrives at its place (~0.5–1 s before opening, or when `adjust` starts) |
+| adjust | adjust `<object>` | back-and-forth fitting starts (held at target, or after release) | alignment ends (opening starts, or arm lifts / switches to `push in`) |
+| release | release `<object>` | end of `move` (or open onset after pre-release `adjust`) | ~1 s after the gripper opens, fingers clear (or post-release `adjust` / `push in` starts) |
+| push in | push in `<object>` | gripper closes to press down on top of the placed object | arm lifts away after the last downward press |
+| reposition | reposition `<object>` | the fingers touch the loose object on the table | they leave it |
+| return home | return home | end of the last step | the arm rests |
 
 - **Object** = what it is, with the colour only when the scene holds the same thing in several colours: `die`, `nut`,
   `ring`, `screwdriver`, `hex key`, `yellow plug`, `red plug`, `blue plug`, `bit` (screwdriver bit), `bottle` (black spray bottle), `cup` (when the cup itself is picked up).
@@ -42,14 +45,12 @@ every episode (list below; a new object or place gets a new line there).
   plugs` / `red plugs` / `blue plugs` (its compartment of the box), `to the top left drawer`, `on the other cup` (a cup stacked on a cup), `to box` (nuts dropped
   into the clear parts box), `to basket` (the wicker basket). Example texts: "approach die", "grasp die", "move die to cup", "release die",
   "move yellow plug with the other yellow plugs", "move nut to peg".
-- The place is where the object ends up in that segment. Fitting or re-seating the object at its place is part of the
-  move.
+- The place is where the object ends up in that segment. On non-Lego tidy-up tasks, brief seating at the place stays inside `move`; on Lego assembly (section 2.1), sustained back-and-forth fitting at the target studs (`>= 1.5 s`) is split out as `adjust <piece>`.
 - A segment shorter than 1 s between a failed grasp and its retry is merged into the retry grasp.
 - **Hold starts** = the first frame the gripper stops closing on the object. Read it from the gripper torque rise
   (the angle is clipped at 0 on thin objects).
 - **Grasp is shorter than 2.5 s** when the previous segment ended later than that; it then starts where that one ended.
-- **Reposition** = the object is pushed, nudged or dragged into a better pose without being carried. A second close
-  on the same object after letting go is a new approach + grasp, not a reposition.
+- **Reposition** = a loose object **on the table** is pushed, nudged, flipped or separated from another piece into a better pose for grasping, without being carried. Aligning or squaring a piece at its target spot on the Lego board is `adjust <piece>`, never `reposition`. A second close on the same object after letting go is a new `approach` + `grasp`, not a `reposition`.
 - **Failed grasp** (nothing held after the close): the segment stays `grasp <object>` and gets a mistake (section 4);
   it runs from 2.5 s before the fingers shut to the frame they reopen. What follows is `approach <object>`.
 - **The tube episode** (episode 0 of `rebot_teleop_2026-11-25-cut-v2`, the only one) keeps the tube texts of the
@@ -59,28 +60,40 @@ every episode (list below; a new object or place gets a new line there).
   episode ends when its last useful step is done.
 - The task string stays the operator's short goal ("tidy up the table", or "build on the green board" for Lego).
 
-### 2.1 Lego board assembly (`build on the green board`, 2026-12-13)
+### 2.1 Lego board assembly (`build on the green board`, revised 2026-12-19)
 
 - **Board coordinate system (`8 x 16` green baseplate):**
   - One yellow `2x2` L-corner piece (3 studs) is glued to a corner of the green board. **`(0, 0)`** is the outermost corner stud *under* that yellow piece, **`x ∈ 0..15`** runs along the **long 16-stud edge** away from `(0, 0)`, and **`y ∈ 0..7`** runs along the **short 8-stud edge** away from `(0, 0)` (so the glued yellow L-piece itself covers `(0, 0)`, `(1, 0)` and `(0, 1)`).
   - Verify stud coordinates against the piece size: a `WxL` brick placed axis-aligned covers `(x1, y1)-(x2, y2)` with `x1 <= x2`, `y1 <= y2`, and `{x2 - x1 + 1, y2 - y1 + 1} == {W, L}`.
-- **Piece naming & duplicates:**
-  - Format `<color> <WxL>` with `W <= L`: e.g. `white 2x6`, `white 2x4`, `white 2x3`, `white 2x2`, `white 1x6`, `white 1x4`, `tan 2x4`, `tan 2x3`, `brown 2x4`, `brown 2x2`, `light blue 2x4`, `light blue 2x2`, `green 2x4`, `green 2x2`, `yellow 2x2`, `grey 2x2`, `white 2x2 corner`, `light blue 2x2 corner`, `yellow 2x2 corner`, `grey 2x2 corner`.
-  - On `approach` and `grasp`, when duplicate loose pieces of the same `<color> <WxL>` sit on the table, disambiguate relative to the green board in the fixed top-camera view (`north of the green board` = upper part of top view, `south of the green board` = lower/near-robot part, `west of the green board` = left, `east of the green board` = right). Once grasped (`move`, `release`, `adjust`, `push in`), omit the location phrase.
+  - **Edge overhangs:** If a brick lands partially overhanging the baseplate edge by 1–2 studs while overlapping the board, write its true grid coordinates (e.g. `y1 = -1` or `x2 = 16`) so `{x2 - x1 + 1, y2 - y1 + 1} == {W, L}` still holds. Its sub-episode `outcome` is `"success"` if the in-bounds studs interlock and the brick stays seated as part of the build, or `"mistake"` (`drop`) if it fails to interlock or falls off.
+- **Piece naming & location disambiguation:**
+  - Format `<color> <WxL>` with `W <= L`: e.g. `white 2x6`, `white 2x4`, `white 2x3`, `white 2x2`, `white 1x6`, `white 1x4`, `tan 2x4`, `tan 2x3`, `tan 2x2`, `brown 2x4`, `brown 2x2`, `light blue 2x4`, `light blue 2x2`, `green 2x4`, `green 2x2`, `yellow 2x2`, `grey 2x4`, `grey 2x3`, `grey 2x2`, `orange 2x3`, `white 2x2 corner`, `light blue 2x2 corner`, `yellow 2x2 corner`, `grey 2x2 corner`.
+  - On `approach` and `grasp`:
+    - When duplicate loose pieces of the same `<color> <WxL>` sit on the table, disambiguate relative to the green board in the fixed top-camera view using canonical single-word compass directions: `{north, south, east, west, northwest, northeast, southwest, southeast} of the green board` (`north` = upper part of top view, `south` = lower/near-robot part, `west` = left, `east` = right; never hyphenate `northwest`, `southeast`, etc.).
+    - When picking or re-picking a piece that is **already resting on the green board or assembly**, append **`on the green board`** (e.g. `approach brown 2x4 on the green board along long side`).
+    - Once grasped (`move`, `adjust`, `release`, `push in`), omit the location phrase.
 - **Grasp orientation on `approach` and `grasp`:**
   - For rectangular bricks (`W < L`): append **`along long side`** when the two finger pads contact/run parallel to the long faces (narrow 1- or 2-stud grip span, `grip_angle` during hold typically `-5°..-48°`), or **`along short side`** when the finger pads contact the two short ends (wide 3-, 4- or 6-stud grip span, `grip_angle` during hold typically `-65°..-155°`).
   - Omit `along ...` on symmetric `2x2` squares and `2x2 corner` pieces.
 - **Lego step sequence (per piece):**
   1. `approach`: `approach <piece>[ <location>][ along long side | along short side]` (end of previous step to ~2.5 s before hold starts).
   2. `grasp`: `grasp <piece>[ <location>][ along long side | along short side]` (~2.5 s before hold starts to hold starts).
-  3. `move`: `move <piece> to (x1, y1)-(x2, y2)[ on top of <color WxL> | second layer | third layer]` (hold starts until the piece arrives on the target studs, ~0.5–1 s before fingers open). For a `2x2 corner` piece (3 studs), write `move <piece> to (x1, y1)-(x2, y2) open (xo, yo)` naming the empty stud of its `2x2` box. When stacking above Layer 1, add `on top of <color WxL>` if resting cleanly on one piece, or `second layer` / `third layer` if spanning multiple pieces.
-  4. `release`: `release <piece>` (fingers open to leave the piece on the studs, until fingers clear or begin adjusting / closing to push).
-  5. `adjust` *(optional)*: `adjust <piece>` (fingers nudge, tap or align the released piece into stud alignment without lifting/carrying it elsewhere).
-  6. `push in`: `push in <piece>` (gripper closes — typically near `0°` as a plunger — and presses down onto the piece to snap it onto the studs, including multi-spot taps along a long brick, until the arm lifts away for the next piece or `return home`).
-  7. `return home`: `return home` (at episode end when the arm parks).
+  3. `move`: `move <piece> to (x1, y1)-(x2, y2)[ open (xo, yo)][ on top of <color WxL> | second layer | third layer | fourth layer | ...]` — free-space transport from hold start until the brick arrives at its target stud neighborhood:
+     - If placed directly without sustained back-and-forth fitting (`< 1.5 s` of settling), `move` ends ~0.5–1 s before the fingers open for `release`.
+     - If the operator spends **`>= 1.5 s` moving/wiggling/sliding the held brick back and forth** at the target studs to align it cleanly, `move` ends when the brick arrives at the target stud neighborhood and `adjust <piece>` begins.
+     - For a `2x2 corner` piece (3 studs), include `open (xo, yo)` naming the empty stud of its `2x2` bounding box.
+     - When stacking above Layer 1, append `on top of <color WxL>` whenever resting cleanly within the footprint of a single brick directly below (at any layer height), or `second layer` / `third layer` / `fourth layer` / `fifth layer` / `sixth layer` when bridging across multiple bricks (or a brick + empty span) at that height.
+  4. `adjust` *(optional, pre-release and/or post-release)*: `adjust <piece>` — in-plane / lateral back-and-forth alignment of a brick **at its target spot on the board** so it fits cleanly onto the studs or flush against neighboring bricks, without lifting and carrying it elsewhere. Covers two cases:
+     - **Pre-release (`move` → `adjust` → `release`):** `>= 1.5 s` of back-and-forth wiggling, sliding, or rubbing against adjacent bricks/studs while still holding the piece at the target coordinates, ending when `grip_command` begins opening for `release`.
+     - **Post-release (`release` or `push in` → `adjust`):** lateral/side/front/back nudging, tapping, or straddling squeezes — whether with **open jaws** straddling the brick *or* with a **closed gripper (`~0°`)** pushing against the brick's front/back/left/right faces to square it up.
+  5. `release`: `release <piece>` (fingers open to leave the piece on the studs — starting ~0.5–1 s before open after a direct `move`, or at open onset after a pre-release `adjust` — until fingers clear or begin post-release `adjust` / closing for `push in`).
+  6. `push in` *(optional)*: `push in <piece>` — **top-down vertical seating**: gripper closes (typically near `0°` as a plunger) and presses **down onto the top surface** of the brick to snap it onto the studs (including multi-spot top presses along a long brick or brief rocking while pressing straight down on top), until the arm lifts away for a side `adjust`, the next `approach`, or `return home`.
+     - *`adjust` vs. `push in` with closed jaws:* Top-surface downward pressing belongs to `push in <piece>`; side/edge lateral nudging to square a crooked brick belongs to `adjust <piece>`. Split them whenever a stretch of `>= 1 s` clearly switches between side-face squaring and top-down vertical pressing; brief `< 1 s` incidental shifts during a top press stay inside `push in`.
+  7. `reposition` *(optional, table only)*: `reposition <piece>` — nudging, flipping, or separating loose piece(s) **on the table** before grasping (never on the board).
+  8. `return home`: `return home` (at episode end when the arm parks).
 - **Sub-episodes (critic units):**
-  - Each piece attempt forms one sub-episode (`meta/sub_episodes.parquet`), spanning from the start of `approach` (or retry `grasp`) through the end of `push in` (or end of `release`/`adjust` if no push follows, or end of a failed attempt when abandoned or dropped before switching pieces / parking).
-  - `outcome` is `"success"` when the piece ends seated on its target studs on the board at the end of the sub-episode, and `"mistake"` when the attempt fails to seat the piece (missed/abandoned grasp, dropped off-target, or knocked off). All non-`return home` frames belong to a sub-episode.
+  - Each piece attempt forms one sub-episode (`meta/sub_episodes.parquet`), spanning from the start of `approach` (or `reposition` / retry `grasp`) through the end of the last `push in` / `adjust` / `release` on that piece (or end of a failed attempt when abandoned or dropped before switching pieces / parking).
+  - `outcome` is `"success"` when the piece ends seated on its target studs on the board at the end of the sub-episode, and `"mistake"` when the attempt fails to seat the piece (missed/abandoned grasp, dropped off-target, placed upside down without interlocking, or knocked off). All non-`return home` frames belong to a sub-episode.
 
 ## 3. Speed
 
@@ -97,6 +110,21 @@ Computed after the subtask pass, never judged by eye.
 Basis (2026-11-26, phases taken from the gripper torque, 194 grasp cycles): within a class the mean speed spreads about
 3x between the 10th and 90th percentile (approach 3.1-8.7 cm/s, grasp 1.2-3.7, move 2.7-10.9), 2.5-3x is left after
 path length is taken out, and a fast stretch is followed by a fast one (rank correlation 0.55 approach, 0.71 move).
+
+### 3.1 Motion direction (`FB`, `LR`, `UD`; 2026-12-19)
+
+Computed per frame from fingertip forward kinematics (`rebot/motion_labels.py`, robot base frame):
+
+- **Axes & vocabulary (robot perspective):**
+  - `FB` (`+X` / `-X`): `forward` (`+1`), `neutral` (`0`), `backward` (`-1`)
+  - `LR` (`+Y` / `-Y`): `left` (`+1`), `neutral` (`0`), `right` (`-1`)
+  - `UD` (`+Z` / `-Z`): `up` (`+1`), `neutral` (`0`), `down` (`-1`)
+  - Combined phrase joins active axes in `(FB, LR, UD)` order (e.g. `forward + right + up`, `down`), or `neutral` when all three are `0`.
+- **Timing & micro-adjustment filtering:**
+  - Smooth fingertip trajectory with a 5-frame (`0.17 s`) box filter, split each axis at monotonic turnarounds of prominence `prom_cm = 0.8 cm`, and integrate future steps up to the next turnaround (capped at `horizon_frames = 60` = `2.0 s`) with exponential decay (`half_life_s = 0.35 s`) to get effective look-ahead displacement `d_eff`.
+  - An axis is active when `|d_eff| >= 0.42 cm`, its directional share `|d_eff| / ||d_eff||_2 >= 0.30`, the monotonic leg excursion between turnarounds is **`leg_span >= 1.8 cm`** (so `< 1.8 cm` back-and-forth stud adjustments naturally stay `neutral` while slow, steady `>= 1.8 cm` descents still register), and immediate motion over the next `10` frames (`0.33 s`) reaches `>= 0.15 cm` in the same sign (`pause_gate`).
+  - Per-axis and joint 3-tuple debouncing (`min_dwell_frames = 8` = `0.27 s`) eliminates sub-`0.27 s` transitional flicker.
+  - Stored in `frames.csv` (`fb`, `lr`, `ud`, `motion`) and on each annotated root in `meta/motion_level.parquet`.
 
 ## 4. Mistake
 
@@ -145,26 +173,28 @@ tube in the peg, screwdriver in its slot of the case), whatever the path looked 
   the place, comes in from the edge of the frame, and what counts is that it then comes straight to the fingers.
   Over a wide container (cup, drawer) anywhere inside the rim is on target;
 - grasp: the first close holds, and the object is not lost in the carry that follows;
-- release: the object lands at its place and stays.
+- release: the object lands at its place and stays;
+- adjust (Lego): the back-and-forth wiggles (while held) or side/straddling nudges (after release) stay deliberately on the brick and leave it squared and aligned on its target studs without fumbling or knocking neighboring pieces;
+- push in (Lego): the closed-gripper downward press(es) land squarely on top of the brick and seat it onto the studs without slipping off onto adjacent bricks or tilting/popping the piece loose.
 
 **Not high:**
 
-- missing a little: the fingers arrive beside the object or place and shift over, before or during the close;
-- sideways motion: the arm drifts off its line and comes back, or slides sideways near the object or place;
+- missing a little: the fingers arrive beside the object or place and shift over, before or during the close (or, on `push in`, press empty board / neighboring bricks before finding the target brick);
+- sideways motion on free-space `approach` / `move`: the arm drifts off its line and comes back, or slides sideways while searching (note: intentional back-and-forth contact fitting at the target studs belongs in `adjust`, where back-and-forth reversals are expected and not a defect);
 - a search over several objects, an aborted descent, a change of slot, a stop to think;
-- a mistake (section 4) overlaps the segment.
+- a mistake (section 4) overlaps the segment, or (for `release`, `adjust`, `push in`) the piece attempt ends in a failed sub-episode (`outcome == "mistake"`).
 
 **Support, not a gate:** the fingertip path measured by `rebot/tip_motion.py` (forward kinematics of the recorded
-joints). Typical values of a high segment are below; the annotator can decide against them either way and says why.
+joints). Typical values of a high **free-space / pre-contact** segment are below; **`adjust` and `push in` are exempt from these free-space directness / reversal thresholds** because back-and-forth fitting and multi-spot presses oscillate by design. For other classes, the annotator can decide against the numbers either way and says why.
 
-| measure | approach, move | grasp | release |
-|---|---|---|---|
-| directness (straight line / path length) | at least 0.6 | - | - |
-| backs off (largest rise of the distance to where the tip ends) | at most 0.5 cm | at most 0.3 cm | - |
-| longest pause (below 1 cm/s) | at most 0.3 s | at most 0.5 s | - |
-| turns of more than 2 mm within 1 s (shaking) | at most 2 | at most 2 | at most 2 |
+| measure | approach, move | grasp | release | adjust, push in |
+|---|---|---|---|---|
+| directness (straight line / path length) | at least 0.6 | - | - | exempt (oscillatory / multi-tap) |
+| backs off (largest rise of the distance to where the tip ends) | at most 0.5 cm | at most 0.3 cm | - | exempt |
+| longest pause (below 1 cm/s) | at most 0.3 s | at most 0.5 s | - | exempt during contact |
+| turns of more than 2 mm within 1 s (shaking) | at most 2 | at most 2 | at most 2 | exempt |
 
-A release is judged with the move it ends: it is high only when that move is high.
+A release is judged with the placement step it finishes: it is high only when the preceding `move` (or pre-release `adjust`) is high.
 
 - A retry can be high: the grasp after a failed close is judged on its own.
 - How the object sits in the fingers (end grip, off centre) does not matter if it is held.

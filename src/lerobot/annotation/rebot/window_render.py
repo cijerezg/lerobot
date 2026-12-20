@@ -15,6 +15,7 @@ from pathlib import Path
 import av
 import pandas as pd
 
+from lerobot.annotation.rebot.motion_labels import AXIS_NAMES
 from lerobot.annotation.review.render_review_videos import CYAN, GREEN, GREY, RED, WHITE, YELLOW, Writer, compose
 
 
@@ -49,6 +50,7 @@ def _render_one(args):
     episode, start, end = int(part.episode.iloc[0]), int(part.start.min()), int(part.end.max())
     n = end - start
     label = per_frame[per_frame.window == name].set_index("frame")
+    has_motion = {"fb", "lr", "ud", "motion"} <= set(label.columns)
     timeline = [((s.start - start) / n, (s.end - start) / n, (110, 110, 110) if i % 2 else (70, 70, 70)) for i, s in enumerate(part.itertuples())]
     timeline += [((f - start) / n, (f + 1 - start) / n, (60, 200, 60)) for f in label.index[label.high]]
     timeline += [((f - start) / n, (f + 1 - start) / n, (230, 50, 50)) for f in label.index[label.mistake != ""]]
@@ -60,8 +62,16 @@ def _render_one(args):
         s = part[(part.start <= f) & (part.end > f)].iloc[0]
         c = s.checks
         lines = [(f"{name}   episode {episode}   frame {f}   gripper {signals.grip_angle[f]:.0f} deg   torque {signals.grip_torque[f]:.2f} N*m   tip {signals.tip_speed_smooth[f]:.1f} cm/s", WHITE),
-                 (f"SUBTASK  {s.subtask}   [{s.start}-{s.end})", YELLOW),
-                 (f"SPEED  {s.level}  ({s.speed:.1f} cm/s mean)", CYAN),
+                 (f"SUBTASK  {s.subtask}   [{s.start}-{s.end})", YELLOW)]
+        if has_motion:
+            fb_v, lr_v, ud_v = int(label.fb[f]), int(label.lr[f]), int(label.ud[f])
+            m_str = str(label.motion[f])
+            m_col = GREY if m_str == "neutral" else GREEN
+            lines.append((
+                f"MOTION   {m_str.upper()}   (FB: {AXIS_NAMES[0][fb_v]} | LR: {AXIS_NAMES[1][lr_v]} | UD: {AXIS_NAMES[2][ud_v]})",
+                m_col,
+            ))
+        lines += [(f"SPEED  {s.level}  ({s.speed:.1f} cm/s mean)", CYAN),
                  (f"QUALITY  {'HIGH' if label.high[f] else 'not high'}   (segment: {'high' if s.quality == 'high' else 'not high'}   direct {s.directness:.2f}   backs off {s.back_cm:.1f} cm   longest pause {s.pause_s:.1f} s   turns {s.reversals}   agent: centred {c['centred_in_wrist_view']}, decisive {c['decisive']})",
                   GREEN if label.high[f] else GREY)]
         lines += [(f"MISTAKE  {m['type']}  motion {m['start']}-{m['event_frame']} (label from 1 s before): {m['note']}"[:230], RED)
@@ -85,7 +95,8 @@ if __name__ == "__main__":
     (WORK / "videos").mkdir(exist_ok=True)
     table = pd.DataFrame(json.loads((WORK / "table.json").read_text()))
     names = sorted(table.window.unique().tolist())
-    workers = min(8, max(1, os.cpu_count() or 1))
+    env_w = os.environ.get("WINDOW_RENDER_WORKERS")
+    workers = int(env_w) if env_w else min(8, max(1, os.cpu_count() or 1))
     with ProcessPoolExecutor(max_workers=workers) as pool:
         for msg in pool.map(_render_one, [(str(WORK), nm) for nm in names]):
             print(msg, flush=True)

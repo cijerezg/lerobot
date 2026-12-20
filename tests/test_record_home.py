@@ -229,3 +229,114 @@ def test_precision_key_is_opt_in(monkeypatch):
     assert enabled["precision"]
     callbacks[-1](SimpleNamespace(char="p"))
     assert not enabled["precision"]
+
+
+def test_contact_haptics_key_is_opt_in_and_honors_initial_default(monkeypatch):
+    callbacks = []
+    keys = SimpleNamespace(right=object(), left=object(), esc=object())
+    keyboard = SimpleNamespace(Key=keys, Listener=lambda on_press: callbacks.append(on_press) or MagicMock())
+    monkeypatch.setitem(sys.modules, "pynput", SimpleNamespace(keyboard=keyboard))
+    monkeypatch.setattr(control_utils, "is_headless", lambda: False)
+    _, disabled = control_utils.init_keyboard_listener()
+    assert not disabled["contact_haptics"]
+    callbacks[-1](SimpleNamespace(char="c"))
+    assert not disabled["contact_haptics"]
+    _, enabled = control_utils.init_keyboard_listener(
+        enable_contact_haptics=True, initial_contact_haptics=True
+    )
+    assert enabled["contact_haptics"]
+    callbacks[-1](SimpleNamespace(char="C"))
+    assert not enabled["contact_haptics"]
+    callbacks[-1](SimpleNamespace(char="c"))
+    assert enabled["contact_haptics"]
+
+
+def test_contact_haptics_runs_by_default_on_102hd_and_unloads_on_toggle_and_exit(setup_recording):
+    s = setup_recording
+    cfg = recording.rebot_102_leader.RebotArm102LeaderConfig(port="/dev/null", variant="102HD")
+    assert cfg.contact_haptics is True
+    s.teleop.config = cfg
+    s.events.update(return_home=False, frozen=False, precision=False, contact_haptics=True)
+
+    # Hover pose where follower is stalled against a table on wrist_flex (+4 deg error, 0 vel).
+    hover = {
+        "shoulder_pan": 0.0,
+        "shoulder_lift": -115.0,
+        "elbow_flex": -82.0,
+        "wrist_flex": 28.0,
+        "wrist_yaw": 0.0,
+        "wrist_roll": 0.0,
+        "gripper": -45.0,
+    }
+    s.robot.action_features = {f"{name}.pos": float for name in cfg.joint_ids}
+    s.robot.config = SimpleNamespace(
+        park_pose=dict.fromkeys(cfg.joint_ids, 0.0),
+        park_deg_per_s=20.0,
+        position_kp={"shoulder_pan": 216.0, "shoulder_lift": 216.0, "elbow_flex": 216.0},
+        pos_vel_velocity=[50.0] * 6 + [180.0],
+    )
+    obs = {}
+    for name, val in hover.items():
+        obs[f"{name}.pos"] = val
+        obs[f"{name}.vel"] = 0.0
+        obs[f"{name}.torque"] = 0.0
+    # Set realistic gravity torque so only wrist_flex stall triggers.
+    obs["shoulder_lift.torque"] = 10.2
+    obs["elbow_flex.torque"] = -6.2
+    obs["wrist_flex.torque"] = -0.8
+    s.robot.get_observation.side_effect = lambda: dict(obs)
+    # Robot stays pinned at `hover` despite leader pushing wrist_flex to +32 deg.
+    s.robot.send_action.side_effect = lambda action: dict(action)
+
+    leader_cmd = {f"{name}.pos": val for name, val in hover.items()}
+    leader_cmd["wrist_flex.pos"] = 32.0
+    tick = [0]
+
+    def get_action():
+        tick[0] += 1
+        if tick[0] == 3:
+            # Operator toggles C off mid-episode -> must clear active haptics immediately.
+            s.events["contact_haptics"] = False
+        if tick[0] == 4:
+            # Operator toggles C back on -> re-engages after 2-tick onset.
+            s.events["contact_haptics"] = True
+        return dict(leader_cmd)
+
+    s.teleop.get_action.side_effect = get_action
+    haptic_events = []
+    s.teleop.apply_haptics.side_effect = lambda damping_mw=None, spring_targets=None: haptic_events.append(
+        ("apply", dict(damping_mw or {}), dict(spring_targets or {}))
+    )
+    s.teleop.clear_haptics.side_effect = lambda: haptic_events.append(("clear",))
+
+    run_loop(s, control_time_s=5.5 / 30)
+
+    # Tick 1: debounce (empty), Tick 2: wrist_flex spring active, Tick 3: C toggled off -> clear,
+    # Tick 4: debounce (empty), Tick 5-6: wrist_flex spring active -> episode end -> finally clear.
+    assert haptic_events[0] == ("apply", {}, {})
+    assert "wrist_flex" in haptic_events[1][2]
+    assert haptic_events[2] == ("clear",)
+    assert haptic_events[-1] == ("clear",)
+    # Recorded actions remain the exact uncorrupted leader commands.
+    assert len(s.dataset.frames) == 6
+    assert all(frame["action"]["wrist_flex.pos"] == 32.0 for frame in s.dataset.frames)
+
+
+def test_contact_haptics_fault_disables_haptics_without_aborting_episode(setup_recording):
+    s = setup_recording
+    cfg = recording.rebot_102_leader.RebotArm102LeaderConfig(port="/dev/null", variant="102HD")
+    s.teleop.config = cfg
+    s.events.update(return_home=False, frozen=False, precision=False, contact_haptics=True)
+    s.robot.action_features = {f"{name}.pos": float for name in cfg.joint_ids}
+    obs = {f"{name}.pos": 0.0 for name in cfg.joint_ids}
+    obs.update({f"{name}.vel": 0.0 for name in cfg.joint_ids})
+    obs.update({f"{name}.torque": 0.0 for name in cfg.joint_ids})
+    s.robot.get_observation.side_effect = lambda: dict(obs)
+    s.teleop.get_action.return_value = {f"{name}.pos": 0.0 for name in cfg.joint_ids}
+    s.teleop.apply_haptics.side_effect = recording.TeleopFeedbackError("transient bus trip")
+
+    run_loop(s, control_time_s=2.5 / 30)
+
+    assert s.teleop.apply_haptics.call_count == 1
+    assert s.events["contact_haptics"] is False
+    assert len(s.dataset.frames) == 3

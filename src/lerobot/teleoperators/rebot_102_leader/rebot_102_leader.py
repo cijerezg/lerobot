@@ -292,6 +292,23 @@ class RebotArm102Leader(Teleoperator):
         if self._hd_controller is not None:
             self._hd_controller.disable_torque()
 
+    def apply_haptics(
+        self,
+        damping_mw: dict[str, int] | None = None,
+        spring_targets: dict[str, tuple[float, int]] | None = None,
+    ) -> None:
+        if self.config.variant != "102HD":
+            raise NotImplementedError("Contact haptics are only supported by the reBot Arm 102HD leader.")
+        if self._hd_controller is None or not self._hd_controller.is_connected:
+            raise RuntimeError("102HD leader is not connected")
+        self._hd_controller.apply_haptics(damping_mw=damping_mw, spring_targets=spring_targets)
+
+    def clear_haptics(self) -> None:
+        if self.config.variant != "102HD":
+            return
+        if self._hd_controller is not None and self._hd_controller.is_connected:
+            self._hd_controller.clear_haptics()
+
     def start_trace(self, path) -> None:
         if self.config.variant != "102HD":
             raise NotImplementedError("Tracing is only supported by the reBot Arm 102HD leader.")

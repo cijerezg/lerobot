@@ -399,10 +399,21 @@ def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
     from lerobot.robots.rebot_b601_sim.lego_task import BOARD_H, BRICK_H, HOLD_S, LegoPlacement, board_stud_xy, lego_board_scorer
 
     assert not set(tasks.LEGO_ALL_LAYOUTS) & set(LAYOUTS)
-    assert set(tasks.LEGO_LAYOUTS) <= set(tasks.LEGO_FULL_LAYOUTS) <= set(tasks.LEGO_ALL_LAYOUTS)
-    assert len(tasks.LEGO_LAYOUTS) == 16
+    assert not set(tasks.LEGO_HOLD_LAYOUTS) & set(LAYOUTS)
+    assert set(tasks.LEGO_FULL_LAYOUTS) <= set(tasks.LEGO_ALL_LAYOUTS)
+    assert set(tasks.LEGO_LAYOUTS) <= (set(tasks.LEGO_FULL_LAYOUTS) | set(tasks.LEGO_HOLD_LAYOUTS))
+    assert len(tasks.LEGO_LAYOUTS) == 20
+    assert len(tasks.LEGO_HOLD_LAYOUTS) == 16
     assert len(tasks.LEGO_FULL_LAYOUTS) == 36
     assert len(tasks.LEGO_ALL_LAYOUTS) == 48
+    assert sum(TASKS[n].time_s for n in tasks.LEGO_LAYOUTS) == pytest.approx(360.0)
+
+    for name in tasks.LEGO_HOLD_LAYOUTS:
+        t = TASKS[name]
+        assert t.tier == "lego_hold" and t.time_s == 12.0
+        assert t.task == "build on the green board"
+        assert len(t.eval_subtasks) == 1
+        assert MOVE_RE.match(t.eval_subtasks[0]) is not None, f"Invalid rubric move subtask in {name}: {t.eval_subtasks[0]!r}"
 
     # Yellow L-corner (0, 0) is at (+X_local, +Y_local); x in 0..15 runs along -X_local, y in 0..7 along -Y_local
     assert board_stud_xy(0, 0) == pytest.approx((0.060, 0.028))

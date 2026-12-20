@@ -12,7 +12,7 @@ Reads every <work>/<name>/labels.json (+ window.json, signals.csv of `window_pre
 | review.md | the same as tables |
 
 Fixed quality rules on top of the agent's call: a segment a mistake overlaps is not high; a release is high only
-when its move is. Speed level = terciles within the class over the segments of this folder (the frozen cuts of the
+when its preceding placement step (`move` or pre-release `adjust`) is. Speed level = terciles within the class over the segments of this folder (the frozen cuts of the
 rubric, section 3, are not made yet), or over the segments of the table given second (a validation pass takes the
 cuts of the training pass).
 """
@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from lerobot.annotation.rebot.motion_labels import AXIS_NAMES, compute_motion_labels, motion_phrase
 from lerobot.annotation.rebot.tip_motion import measure, tip
 
 HORIZON = 30  # frames the policy predicts ahead (1 s)
@@ -101,7 +102,7 @@ quality = []
 for i, r in table.iterrows():
     good = r.quality == "high" and not r.mistake
     if r["class"] == "release":
-        good = good and not r.in_failed_sub and i > 0 and table.root[i - 1] == r.root and table.episode[i - 1] == r.episode and table.end[i - 1] == r.start and table["class"][i - 1] == "move" and quality[i - 1] == "high"
+        good = good and not r.in_failed_sub and i > 0 and table.root[i - 1] == r.root and table.episode[i - 1] == r.episode and table.end[i - 1] == r.start and table["class"][i - 1] in ("move", "adjust") and quality[i - 1] == "high"
     elif r["class"] in ("adjust", "push in"):
         good = good and not r.in_failed_sub
     quality.append("high" if good else None)
@@ -115,14 +116,28 @@ for name, v in reference.groupby("class").speed:
 table["level"] = [["slow", "normal", "fast"][int(np.searchsorted(levels[c], v))] if c in levels else None for c, v in zip(table["class"], table.speed)]
 
 # per frame, a label describes the next 1 s (the action chunk): high = that second lies in high segments,
-# mistake = that second reaches into the mistaken motion (so the label starts 1 s before the motion and ends at the event)
+# mistake = that second reaches into the mistaken motion (so the label starts 1 s before the motion and ends at the event);
+# motion = 3D FK directional look-ahead (FB, LR, UD; rubric section 3.1), computed over the full episode trajectory.
+ep_motion = {key: compute_motion_labels(pts)[3] for key, pts in tips.items()}
 per_frame = []
 for name, part in table.groupby("window"):
+    root_k, ep_k = part.root.iloc[0], int(part.episode.iloc[0])
+    signs_ep = ep_motion[root_k, ep_k]
     start, end = int(part.start.min()), int(part.end.max())
     segment_high = np.concatenate([np.full(r.end - r.start, r.quality == "high") for r in part.itertuples()])
     for f in range(start, end):
         types = [m["type"] for m in mistakes if m["window"] == name and m["start"] - HORIZON <= f <= m["event_frame"]]
-        per_frame.append({"window": name, "frame": f, "high": bool(segment_high[f - start : f - start + HORIZON + 1].all()) and not types, "mistake": ", ".join(types)})
+        s_f = signs_ep[f]
+        per_frame.append({
+            "window": name,
+            "frame": f,
+            "high": bool(segment_high[f - start : f - start + HORIZON + 1].all()) and not types,
+            "mistake": ", ".join(types),
+            "fb": int(s_f[0]),
+            "lr": int(s_f[1]),
+            "ud": int(s_f[2]),
+            "motion": motion_phrase(s_f),
+        })
 per_frame = pd.DataFrame(per_frame)
 per_frame.to_csv(WORK / "frames.csv", index=False)
 

@@ -52,8 +52,8 @@ for name, w in windows.items():
         hold[i] = on
     cuts = np.flatnonzero(np.diff(np.r_[0, hold.astype(int), 0]))
     holds = [(int(s), int(e)) for s, e in zip(cuts[::2], cuts[1::2]) if e - s >= 24 and e > a and s < b]
-    # closed-gripper low contact stretches (e.g. Lego plunger push-in: gripper near 0 deg, tip near board)
-    push_mask = (q[a:b, 6] > -8.0) & (tip[:, 2] < 4.5)
+    # closed-gripper contact stretches over the board/table (Lego plunger push-in & closed-jaw adjust across stacked layers)
+    push_mask = (q[a:b, 6] > -8.0) & (tip[:, 2] < 9.0) & (tip[:, 0] > 28.0)
     pcuts = np.flatnonzero(np.diff(np.r_[0, push_mask.astype(int), 0]))
     pushes = [(int(a + s), int(a + e)) for s, e in zip(pcuts[::2], pcuts[1::2]) if e - s >= 12]
     events = sorted({max(a, min(ev, b - 1)) for s, e in holds for ev in (s, e) if a <= ev < b})

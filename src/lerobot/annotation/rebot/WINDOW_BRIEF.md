@@ -16,6 +16,17 @@ Two points the earlier passes got wrong:
 
 - **Quality** (rubric section 5): be balanced and use your judgement. One pass called more than half of the segments
   high (too generous), the next one a tenth (too strict). High = decisive and on target, judged from the wrist view.
+  On Lego windows, **`adjust` and `push in` are exempt from the free-space `tip_motion` directness / reversal limits**:
+  call `adjust` high when the back-and-forth wiggles or side nudges stay deliberately on the brick and align it cleanly,
+  and `push in` high when the downward presses land squarely on top of the brick and seat it.
+- **`adjust` vs. `move` and `push in` on Lego** (rubric section 2.1):
+  - **Pre-release (`move` → `adjust` → `release`):** `move` is pure transport to the target stud neighborhood. When the
+    operator spends `>= 1.5 s` moving/wiggling/sliding the held brick back and forth at the target studs to align it
+    before opening, split that fitting phase out as `adjust <piece>` (ending when `grip_command` starts opening for `release`).
+  - **Post-release (`adjust` vs. `push in`):** lateral/side/front/back nudging to square a crooked brick on the studs
+    (whether with open straddling jaws *or* closed `0°` jaws pushing the brick's side faces) is `adjust <piece>`;
+    top-down vertical pressing on top of the brick to snap it onto the studs is `push in <piece>`. Split them whenever a
+    `>= 1 s` stretch clearly switches between lateral side-face squaring and top-down pressing.
 - **Mistakes** (rubric section 4) cover the whole mistaken motion: `start` is the frame the motion that goes wrong
   starts (a missed grasp or a slip: the frame the gripper command starts closing for that grasp, the first stage of a
   staged close; read it from `grip_command` in `signals.csv` and check it on the frames), `event_frame` is the event.
@@ -83,4 +94,8 @@ on closed or reopening fingers, check whether the close just before it held anyt
 way at your window end, give its start frame in your summary.
 
 Reply with a short summary: how many high per class, the mistakes with their start and event frames, and the open
-doubts.
+doubts. Before replying, validate your `labels.json` and fix any reported issue:
+
+```
+uv run python -m lerobot.annotation.rebot.validate_window_labels <work>/<window>
+```

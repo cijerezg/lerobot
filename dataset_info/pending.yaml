@@ -1,4 +1,4 @@
 # Roots built but not yet in config_rl.yaml. data_count.py counts each root from its meta/episodes.
-# 2026-11-14: v2 start. Both tube roots are in the config; the -cut-v* roots under outputs/data are their inputs (superseded, not pending).
+# 2026-12-19: All 4 Lego training roots (lego1-v2, lego2-v2, lego3-v1, lego4-v1) and held-out lego_val-v2 are in config_rl.yaml.
 # v1 record (roots, mix, subtasks): archive/v1_corpus_2026-11-14/.
 []

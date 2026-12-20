@@ -15,6 +15,13 @@
 # limitations under the License.
 
 from .config_rebot_102_leader import RebotArm102LeaderConfig, RebotArm102LeaderTeleopConfig
+from .contact_haptics import HapticOutput, RebotContactHaptics
 from .rebot_102_leader import RebotArm102Leader
 
-__all__ = ["RebotArm102Leader", "RebotArm102LeaderConfig", "RebotArm102LeaderTeleopConfig"]
+__all__ = [
+    "HapticOutput",
+    "RebotArm102Leader",
+    "RebotArm102LeaderConfig",
+    "RebotArm102LeaderTeleopConfig",
+    "RebotContactHaptics",
+]

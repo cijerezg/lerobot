@@ -121,6 +121,8 @@ class RebotArm102HDController:
         self._trace_writer = None
         self._raw_error_since: dict[str, float] = {}
         self._current_since: dict[str, float] = {}
+        self._haptic_active_joints: set[str] = set()
+        self._last_haptic_time: float | None = None
 
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
@@ -179,6 +181,21 @@ class RebotArm102HDController:
             raise ValueError(f"unknown feedback_joint_powers joints: {sorted(unknown)}")
         if any(not 0 <= value <= 65535 for value in powers.values()):
             raise ValueError("feedback powers must fit the protocol's unsigned 16-bit field")
+        for label, table in (
+            ("haptic_damping_max_mw", self.config.haptic_damping_max_mw),
+            ("haptic_spring_max_mw", self.config.haptic_spring_max_mw),
+        ):
+            extra = set(table) - set(self.motor_names)
+            if extra:
+                raise ValueError(f"unknown {label} joints: {sorted(extra)}")
+            if any(not 1 <= int(v) <= 65535 for v in table.values()):
+                raise ValueError(f"{label} values must be in [1, 65535] mW")
+        for label, min_mw in (
+            ("haptic_damping_min_mw", self.config.haptic_damping_min_mw),
+            ("haptic_spring_min_mw", self.config.haptic_spring_min_mw),
+        ):
+            if not 1 <= int(min_mw) <= 65535:
+                raise ValueError(f"{label} must be in [1, 65535] mW")
 
     def connect(self) -> None:
         with self.io_lock:
@@ -448,6 +465,8 @@ class RebotArm102HDController:
         self._last_sent_raw = raw
         self._raw_error_since.clear()
         self._current_since.clear()
+        self._haptic_active_joints.clear()
+        self._last_haptic_time = None
         self._feedback_enabled = True
         self._last_feedback_time = time.monotonic()
         if send_hold:
@@ -457,6 +476,107 @@ class RebotArm102HDController:
                 reason = f"leader hold command failed while enabling torque: {error}"
                 self._trip_fault_locked(reason, raise_error=False)
                 raise LeaderFeedbackError(reason) from error
+
+    def apply_haptics(
+        self,
+        damping_mw: dict[str, int] | None = None,
+        spring_targets: dict[str, tuple[float, int]] | None = None,
+    ) -> None:
+        """Apply selective low-power haptic resistance on blocked joints; unload all free joints.
+
+        Never sends ``power=0`` in a FashionStar position or damping packet (where ``0`` means
+        uncapped factory max power). Free joints receive ``STOP_UNLOAD`` on transition and then
+        zero bus traffic while unobstructed.
+        """
+        damping = damping_mw or {}
+        springs = spring_targets or {}
+        with self.io_lock:
+            self._require_connected()
+            if self._feedback_enabled or self.is_intervening or self._feedback_fault is not None:
+                return
+
+            overlap = set(damping) & set(springs)
+            if overlap:
+                raise ValueError(f"Joints cannot receive both damping and spring haptics: {sorted(overlap)}")
+            unknown = (set(damping) | set(springs)) - set(self.motor_names)
+            if unknown:
+                raise ValueError(f"Unknown haptic joints: {sorted(unknown)}")
+
+            active_damping: dict[str, int] = {}
+            for name, power in damping.items():
+                power_int = int(round(power))
+                if power_int > 0:
+                    active_damping[name] = min(65535, max(1, power_int))
+
+            spring_payload: list[bytes] = []
+            active_springs: set[str] = set()
+            for name in self.motor_names:
+                if name not in springs:
+                    continue
+                target_pos_deg, power = springs[name]
+                if not math.isfinite(target_pos_deg):
+                    raise ValueError(f"Non-finite haptic spring target for {name}: {target_pos_deg}")
+                power_int = int(round(power))
+                if power_int <= 0:
+                    continue
+                power_clamped = min(65535, max(1, power_int))
+                clamped_pos = clamp_position(float(target_pos_deg), self.config.joint_ranges[name])
+                raw_deg = position_to_raw(
+                    clamped_pos,
+                    self.config.joint_ranges[name],
+                    self.config.joint_directions[name],
+                )
+                spring_payload.append(
+                    struct.pack(
+                        "<BlLHHH",
+                        self.config.joint_ids[name],
+                        int(round(raw_deg * 10)),
+                        self.config.feedback_interval_ms,
+                        self.config.feedback_acceleration_ms,
+                        self.config.feedback_deceleration_ms,
+                        power_clamped,
+                    )
+                )
+                active_springs.add(name)
+
+            new_active = set(active_damping) | active_springs
+            to_release = self._haptic_active_joints - new_active
+            if not new_active and not to_release:
+                return
+
+            try:
+                for name in self.motor_names:
+                    if name in to_release:
+                        self.ctrl.stop_on_control_mode(self.config.joint_ids[name], STOP_UNLOAD, 0x00)
+                for name in self.motor_names:
+                    if name in active_damping:
+                        self.ctrl.set_damping(self.config.joint_ids[name], active_damping[name])
+                if spring_payload:
+                    self.ctrl.send_sync_multiturnanglebyinterval(
+                        SYNC_MULTITURN_BY_INTERVAL, len(spring_payload), spring_payload
+                    )
+            except Exception as error:
+                reason = f"leader haptic command failed: {error}"
+                self._trip_fault_locked(reason, raise_error=False)
+                raise LeaderFeedbackError(reason) from error
+
+            self._haptic_active_joints = new_active
+            self._last_haptic_time = time.monotonic() if new_active else None
+
+    def clear_haptics(self) -> None:
+        """Unload any active haptic joints without disturbing rigid feedback mode."""
+        with self.io_lock:
+            if not self.is_connected or self._feedback_enabled or not self._haptic_active_joints:
+                self._haptic_active_joints.clear()
+                self._last_haptic_time = None
+                return
+            try:
+                for name in self.motor_names:
+                    if name in self._haptic_active_joints:
+                        self.ctrl.stop_on_control_mode(self.config.joint_ids[name], STOP_UNLOAD, 0x00)
+            finally:
+                self._haptic_active_joints.clear()
+                self._last_haptic_time = None
 
     def disable_torque(self) -> None:
         with self.io_lock:
@@ -472,6 +592,8 @@ class RebotArm102HDController:
             self._feedback_enabled = False
             self._last_feedback_time = None
             self._last_sent_raw = None
+            self._haptic_active_joints.clear()
+            self._last_haptic_time = None
             self._raw_error_since.clear()
             self._current_since.clear()
 
@@ -495,23 +617,27 @@ class RebotArm102HDController:
         )
 
     def _evaluate_feedback_health_locked(self, raw: dict[str, float], now: float) -> None:
-        if not self._feedback_enabled or self._last_sent_raw is None or self.is_intervening:
+        shadowing = self._feedback_enabled and self._last_sent_raw is not None and not self.is_intervening
+        haptics_on = bool(self._haptic_active_joints) and not self.is_intervening
+        if not shadowing:
             self._raw_error_since.clear()
+        if not shadowing and not haptics_on:
             self._current_since.clear()
             return
 
         for name in self.motor_names:
-            error = abs(self._last_sent_raw[name] - raw[name])
-            if error > self.config.feedback_max_raw_error_deg:
-                self._raw_error_since.setdefault(name, now)
-                if now - self._raw_error_since[name] >= self.config.feedback_error_timeout_s:
-                    self._log_recent_locked(name)
-                    self._trip_fault_locked(
-                        f"{name} remained {error:.1f} raw deg from its target for "
-                        f"{now - self._raw_error_since[name]:.2f}s"
-                    )
-            else:
-                self._raw_error_since.pop(name, None)
+            if shadowing:
+                error = abs(self._last_sent_raw[name] - raw[name])
+                if error > self.config.feedback_max_raw_error_deg:
+                    self._raw_error_since.setdefault(name, now)
+                    if now - self._raw_error_since[name] >= self.config.feedback_error_timeout_s:
+                        self._log_recent_locked(name)
+                        self._trip_fault_locked(
+                            f"{name} remained {error:.1f} raw deg from its target for "
+                            f"{now - self._raw_error_since[name]:.2f}s"
+                        )
+                else:
+                    self._raw_error_since.pop(name, None)
 
             current = self._currents_ma.get(name, 0)
             current_magnitude = abs(current)
@@ -544,17 +670,28 @@ class RebotArm102HDController:
             period = min(0.05, self.config.feedback_watchdog_timeout_s / 4)
             while not self._watchdog_stop.wait(period):
                 with self.io_lock:
-                    if not self.is_connected or not self._feedback_enabled:
+                    if not self.is_connected:
                         continue
                     now = time.monotonic()
-                    if (
-                        self._last_feedback_time is not None
-                        and now - self._last_feedback_time > self.config.feedback_watchdog_timeout_s
+                    if self._feedback_enabled:
+                        if (
+                            self._last_feedback_time is not None
+                            and now - self._last_feedback_time > self.config.feedback_watchdog_timeout_s
+                        ):
+                            self._trip_fault_locked(
+                                f"no feedback command for {now - self._last_feedback_time:.3f}s",
+                                raise_error=False,
+                            )
+                    elif (
+                        self._haptic_active_joints
+                        and self._last_haptic_time is not None
+                        and now - self._last_haptic_time > self.config.feedback_watchdog_timeout_s
                     ):
-                        self._trip_fault_locked(
-                            f"no feedback command for {now - self._last_feedback_time:.3f}s",
-                            raise_error=False,
+                        logger.warning(
+                            "No haptic refresh for %.3fs; unloading active haptic joints.",
+                            now - self._last_haptic_time,
                         )
+                        self._unload_locked()
 
         self._watchdog_thread = threading.Thread(
             target=loop, daemon=True, name="rebot_102hd_feedback_watchdog"

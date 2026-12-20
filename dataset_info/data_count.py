@@ -46,7 +46,7 @@ FAMILIES = {
     "pill bottle": r"pill bottle|\bpills\b",
     "sock": r"\bsock\b",
     "shirt": r"\bshirt\b",
-    "towel": r"\btowel\b|\bcorner\b",
+    "towel": r"\btowel\b|(?<!\dx\d\s)\bcorner\b",
     "tape roll": r"tape roll",
     "eraser": r"\beraser\b",
     "disk": r"\bdisk\b",
@@ -69,7 +69,7 @@ def subtask_object(subtask):
     rest = subtask.split(" ", 1)[1] if " " in subtask else ""
     if subtask in HOME or not rest:
         return None
-    rest = re.sub(r"^(?:out|up)\s", "", rest)  # "shake out the towel", "line up the ends"
+    rest = re.sub(r"^(?:out|up|in)\s", "", rest)  # "shake out the towel", "line up the ends", "push in white 2x6"
     head_part = re.split(DEST, rest)[0]  # the object phrase, before any destination
     hits = [(m.start(), -len(m.group()), fam, m) for fam, rx in FAMILIES.items() for m in [re.search(rx, head_part)] if m]
     if hits:

@@ -122,7 +122,12 @@ def predict_action(
 
 
 def init_keyboard_listener(
-    *, enable_return_home: bool = False, enable_freeze: bool = False, enable_precision: bool = False
+    *,
+    enable_return_home: bool = False,
+    enable_freeze: bool = False,
+    enable_precision: bool = False,
+    enable_contact_haptics: bool = False,
+    initial_contact_haptics: bool = False,
 ):
     """
     Initializes a non-blocking keyboard listener for real-time user interaction.
@@ -149,6 +154,7 @@ def init_keyboard_listener(
     events["return_home"] = False
     events["frozen"] = False
     events["precision"] = False
+    events["contact_haptics"] = bool(initial_contact_haptics)
 
     if is_headless():
         logging.warning(
@@ -177,6 +183,9 @@ def init_keyboard_listener(
             elif enable_precision and (getattr(key, "char", None) or "").lower() == "p":
                 events["precision"] = not events["precision"]
                 print("Precision mode requested." if events["precision"] else "Normal mode requested.")
+            elif enable_contact_haptics and (getattr(key, "char", None) or "").lower() == "c":
+                events["contact_haptics"] = not events["contact_haptics"]
+                print("Contact haptics on." if events["contact_haptics"] else "Contact haptics off.")
             elif key == keyboard.Key.esc:
                 print("Escape key pressed. Stopping data recording...")
                 events["stop_recording"] = True

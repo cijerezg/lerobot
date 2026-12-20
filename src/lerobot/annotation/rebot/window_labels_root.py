@@ -27,6 +27,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("work")
     parser.add_argument("--suffix", required=True)
+    parser.add_argument("--motion-only", action="store_true", help="Only write meta/motion_level.parquet into an existing built root")
     args = parser.parse_args()
     work = WORKSPACE / args.work
     table = pd.DataFrame(json.loads((work / "table.json").read_text()))
@@ -35,9 +36,10 @@ if __name__ == "__main__":
     sub_episodes_all = json.loads((work / "sub_episodes.json").read_text()) if (work / "sub_episodes.json").exists() else []
     frames["root"] = frames.window.map(lambda w: windows[w]["root"])
     frames["episode"] = frames.window.map(lambda w: windows[w]["episode"])
+    has_motion = {"fb", "lr", "ud", "motion"} <= set(frames.columns)
     for root, root_table in table.groupby("root"):
         episodes = pd.read_parquet(WORKSPACE / root / "meta/episodes/chunk-000/file-000.parquet").set_index("episode_index")
-        rows, speed, seg_qualities, high_runs, sub_rows = [], [], [], [], []
+        rows, speed, seg_qualities, high_runs, sub_rows, motion_runs = [], [], [], [], [], []
         root_subs = [u for u in sub_episodes_all if u["root"] == root]
         for episode, t in root_table.groupby("episode"):
             t = t.sort_values("start")
@@ -59,6 +61,19 @@ if __name__ == "__main__":
             seg_qualities.extend(ep_quals)
             f = frames[(frames.root == root) & (frames.episode == episode)].sort_values("frame")
             assert (f.frame.values == range(n)).all(), (root, episode)
+            if has_motion:
+                mkey = f["fb"].astype(str) + "_" + f["lr"].astype(str) + "_" + f["ud"].astype(str)
+                mrun = (mkey != mkey.shift()).cumsum()
+                for _, g in f.groupby(mrun):
+                    motion_runs.append(dict(
+                        episode=episode,
+                        from_index=int(g.frame.iloc[0]),
+                        to_index=int(g.frame.iloc[-1]) + 1,
+                        fb=int(g.fb.iloc[0]),
+                        lr=int(g.lr.iloc[0]),
+                        ud=int(g.ud.iloc[0]),
+                        motion=str(g.motion.iloc[0]),
+                    ))
             run = (f.mistake != f.mistake.shift()).cumsum()
             mistakes = [
                 dict(from_index=int(g.frame.iloc[0]), to_index=int(g.frame.iloc[-1]) + 1, type=g.mistake.iloc[0], what_happens="")
@@ -99,14 +114,32 @@ if __name__ == "__main__":
                 )
             )
         out = WORKSPACE / (root + args.suffix)
-        build(rows, out, annotator=f"{work}/table.json")
-        path = out / "meta/episode_metadata.parquet"
-        em = pd.read_parquet(path)
-        assert len(em) == len(seg_qualities), (len(em), len(seg_qualities))
-        em.assign(quality=seg_qualities).to_parquet(path, index=False)
+        if not args.motion_only:
+            build(rows, out, annotator=f"{work}/table.json")
+            path = out / "meta/episode_metadata.parquet"
+            em = pd.read_parquet(path)
+            assert len(em) == len(seg_qualities), (len(em), len(seg_qualities))
+            em.assign(quality=seg_qualities).to_parquet(path, index=False)
         # rows are in episode order, so the new episode index is the position in ``rows``
         new = pd.read_parquet(out / "meta/episodes/chunk-000/file-000.parquet").set_index("episode_index")
         index = {r["episode"]: i for i, r in enumerate(rows)}
+        if has_motion and motion_runs:
+            mdf = pd.DataFrame(motion_runs)
+            moff = mdf.episode.map(lambda e: int(new.loc[index[e], "dataset_from_index"]))
+            pd.DataFrame(
+                dict(
+                    episode_index=mdf.episode.map(index),
+                    from_index=mdf.from_index + moff,
+                    to_index=mdf.to_index + moff,
+                    fb=mdf.fb,
+                    lr=mdf.lr,
+                    ud=mdf.ud,
+                    motion=mdf.motion,
+                )
+            ).to_parquet(out / "meta/motion_level.parquet", index=False)
+        if args.motion_only:
+            print("DONE motion_level.parquet", out, len(motion_runs), "runs")
+            continue
         speed = pd.DataFrame(speed)
         offset = speed.episode.map(lambda e: int(new.loc[index[e], "dataset_from_index"]))
         pd.DataFrame(

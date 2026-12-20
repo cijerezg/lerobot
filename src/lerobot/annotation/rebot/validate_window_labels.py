@@ -16,11 +16,12 @@ from pathlib import Path
 VALID_CLASSES = {"approach", "grasp", "move", "release", "adjust", "push in", "reposition", "return home"}
 VALID_MISTAKES = {"failed_close", "ejected", "slip", "drop", "knock", "other"}
 MOVE_RE = re.compile(
-    r"^move (?P<piece>.+?) to \((?P<x1>\d+),\s*(?P<y1>\d+)\)-\((?P<x2>\d+),\s*(?P<y2>\d+)\)"
-    r"(?: open \((?P<xo>\d+),\s*(?P<yo>\d+)\))?"
-    r"(?: (?P<layer>on top of [a-z0-9 x-]+|second layer|third layer))?$"
+    r"^move (?P<piece>.+?) to \((?P<x1>-?\d+),\s*(?P<y1>-?\d+)\)-\((?P<x2>-?\d+),\s*(?P<y2>-?\d+)\)"
+    r"(?: open \((?P<xo>-?\d+),\s*(?P<yo>-?\d+)\))?"
+    r"(?: (?P<layer>on top of [a-z0-9 x-]+|(?:second|third|fourth|fifth|sixth) layer))?$"
 )
 DIM_RE = re.compile(r"\b(\d+)x(\d+)\b")
+HYPHEN_COMPASS_RE = re.compile(r"\b(?:north|south)-(?:east|west)\b")
 
 
 def validate_window(win_dir: Path, lego: bool = True) -> list[str]:
@@ -71,6 +72,10 @@ def validate_window(win_dir: Path, lego: bool = True) -> list[str]:
             if cls in ("approach", "grasp"):
                 if not sub.startswith(f"{cls} "):
                     errors.append(f"Segment {i} subtask {sub!r} must start with '{cls} '")
+                if HYPHEN_COMPASS_RE.search(sub):
+                    errors.append(
+                        f"Segment {i} ({sub!r}): use single-word compass directions (northwest, northeast, southwest, southeast)"
+                    )
                 dm = DIM_RE.search(sub)
                 if dm:
                     w_dim, l_dim = int(dm.group(1)), int(dm.group(2))
@@ -88,13 +93,15 @@ def validate_window(win_dir: Path, lego: bool = True) -> list[str]:
                 m = MOVE_RE.match(sub)
                 if not m:
                     errors.append(
-                        f"Segment {i} move subtask {sub!r} must match 'move <piece> to (x1, y1)-(x2, y2)[ open (xo, yo)][ on top of <piece> | second layer | third layer]'"
+                        f"Segment {i} move subtask {sub!r} must match 'move <piece> to (x1, y1)-(x2, y2)[ open (xo, yo)][ on top of <piece> | second..sixth layer]'"
                     )
                 else:
                     x1, y1, x2, y2 = (int(m.group(k)) for k in ("x1", "y1", "x2", "y2"))
-                    if not (0 <= x1 <= x2 <= 15 and 0 <= y1 <= y2 <= 7):
+                    overlaps_board = x1 <= x2 and y1 <= y2 and x2 >= 0 and x1 <= 15 and y2 >= 0 and y1 <= 7
+                    within_overhang = -2 <= x1 <= x2 <= 17 and -2 <= y1 <= y2 <= 9
+                    if not (overlaps_board and within_overhang):
                         errors.append(
-                            f"Segment {i} ({sub!r}): coordinates ({x1}, {y1})-({x2}, {y2}) out of bounds (require 0<=x1<=x2<=15, 0<=y1<=y2<=7)"
+                            f"Segment {i} ({sub!r}): coordinates ({x1}, {y1})-({x2}, {y2}) out of bounds (must overlap 0..15 x 0..7 with at most 2-stud overhang)"
                         )
                     piece = m.group("piece")
                     dm = DIM_RE.search(piece)
@@ -112,7 +119,7 @@ def validate_window(win_dir: Path, lego: bool = True) -> list[str]:
                             xo, yo = int(m.group("xo")), int(m.group("yo"))
                             if (xo, yo) not in {(x1, y1), (x1, y2), (x2, y1), (x2, y2)}:
                                 errors.append(f"Segment {i} ({sub!r}): open ({xo}, {yo}) must be one of the 4 corners of ({x1}, {y1})-({x2}, {y2})")
-            elif cls in ("release", "adjust", "push in"):
+            elif cls in ("release", "adjust", "push in", "reposition"):
                 if not sub.startswith(f"{cls} "):
                     errors.append(f"Segment {i} subtask {sub!r} must start with '{cls} '")
             elif cls == "return home":

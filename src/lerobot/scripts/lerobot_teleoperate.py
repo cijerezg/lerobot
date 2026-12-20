@@ -104,6 +104,7 @@ from lerobot.teleoperators import (  # noqa: F401
     so_leader,
     unitree_g1,
 )
+from lerobot.teleoperators.utils import TeleopFeedbackError
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.utils import init_logging, move_cursor_up
@@ -157,56 +158,91 @@ def teleop_loop(
     """
 
     display_len = max(len(key) for key in robot.action_features)
+    contact_haptics: rebot_102_leader.RebotContactHaptics | None = None
+    if (
+        isinstance(robot, rebot_b601_follower.RebotB601Follower)
+        and isinstance(teleop, rebot_102_leader.RebotArm102Leader)
+        and isinstance(teleop.config, rebot_102_leader.RebotArm102LeaderConfig)
+        and teleop.config.variant == "102HD"
+        and teleop.config.contact_haptics
+    ):
+        contact_haptics = rebot_102_leader.RebotContactHaptics(
+            teleop.config,
+            follower_position_kp=getattr(robot.config, "position_kp", None),
+            follower_pos_vel_velocity=getattr(robot.config, "pos_vel_velocity", None),
+        )
+        logging.info(
+            f"Contact haptics enabled (mode={teleop.config.haptic_mode}, gain={teleop.config.haptic_gain:g})."
+        )
     start = time.perf_counter()
-    while True:
-        loop_start = time.perf_counter()
+    try:
+        while True:
+            loop_start = time.perf_counter()
 
-        # Get robot observation
-        # Not really needed for now other than for visualization
-        # teleop_action_processor can take None as an observation
-        # given that it is the identity processor as default
-        obs = robot.get_observation()
+            # Get robot observation
+            # Not really needed for now other than for visualization
+            # teleop_action_processor can take None as an observation
+            # given that it is the identity processor as default
+            obs = robot.get_observation()
 
-        if robot.name == "unitree_g1":
-            teleop.send_feedback(obs)
+            if robot.name == "unitree_g1":
+                teleop.send_feedback(obs)
 
-        # Get teleop action
-        raw_action = teleop.get_action()
+            # Get teleop action
+            raw_action = teleop.get_action()
 
-        # Process teleop action through pipeline
-        teleop_action = teleop_action_processor((raw_action, obs))
+            # Process teleop action through pipeline
+            teleop_action = teleop_action_processor((raw_action, obs))
 
-        # Process action for robot through pipeline
-        robot_action_to_send = robot_action_processor((teleop_action, obs))
+            # Process action for robot through pipeline
+            robot_action_to_send = robot_action_processor((teleop_action, obs))
 
-        # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
-        _ = robot.send_action(robot_action_to_send)
+            # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
+            sent_action = robot.send_action(robot_action_to_send)
 
-        if display_data:
-            # Process robot observation through pipeline
-            obs_transition = robot_observation_processor(obs)
+            if contact_haptics is not None:
+                haptic_out = contact_haptics.step(
+                    leader_action=raw_action,
+                    follower_action=sent_action,
+                    observation=obs,
+                )
+                try:
+                    teleop.apply_haptics(
+                        damping_mw=haptic_out.damping_mw,
+                        spring_targets=haptic_out.spring_targets,
+                    )
+                except TeleopFeedbackError:
+                    contact_haptics = None
+                    logging.exception("Leader contact haptics faulted; disabling haptics and continuing.")
 
-            log_rerun_data(
-                observation=obs_transition,
-                action=teleop_action,
-                compress_images=display_compressed_images,
-            )
+            if display_data:
+                # Process robot observation through pipeline
+                obs_transition = robot_observation_processor(obs)
 
-            print("\n" + "-" * (display_len + 10))
-            print(f"{'NAME':<{display_len}} | {'NORM':>7}")
-            # Display the final robot action that was sent
-            for motor, value in robot_action_to_send.items():
-                print(f"{motor:<{display_len}} | {value:>7.2f}")
-            move_cursor_up(len(robot_action_to_send) + 3)
+                log_rerun_data(
+                    observation=obs_transition,
+                    action=teleop_action,
+                    compress_images=display_compressed_images,
+                )
 
-        dt_s = time.perf_counter() - loop_start
-        precise_sleep(max(1 / fps - dt_s, 0.0))
-        loop_s = time.perf_counter() - loop_start
-        print(f"Teleop loop time: {loop_s * 1e3:.2f}ms ({1 / loop_s:.0f} Hz)")
-        move_cursor_up(1)
+                print("\n" + "-" * (display_len + 10))
+                print(f"{'NAME':<{display_len}} | {'NORM':>7}")
+                # Display the final robot action that was sent
+                for motor, value in robot_action_to_send.items():
+                    print(f"{motor:<{display_len}} | {value:>7.2f}")
+                move_cursor_up(len(robot_action_to_send) + 3)
 
-        if duration is not None and time.perf_counter() - start >= duration:
-            return
+            dt_s = time.perf_counter() - loop_start
+            precise_sleep(max(1 / fps - dt_s, 0.0))
+            loop_s = time.perf_counter() - loop_start
+            print(f"Teleop loop time: {loop_s * 1e3:.2f}ms ({1 / loop_s:.0f} Hz)")
+            move_cursor_up(1)
+
+            if duration is not None and time.perf_counter() - start >= duration:
+                return
+    finally:
+        if isinstance(teleop, rebot_102_leader.RebotArm102Leader) and teleop.config.variant == "102HD":
+            teleop.clear_haptics()
 
 
 @parser.wrap()

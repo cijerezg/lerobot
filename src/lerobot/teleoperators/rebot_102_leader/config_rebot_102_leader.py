@@ -47,6 +47,47 @@ class RebotArm102LeaderConfig:
     # fraction of the leader's motion about the leader pose at entry; the gripper stays 1:1.
     precision_scale: float = 0.25
 
+    # Contact haptics (102HD + RebotB601Follower): keep the leader completely unloaded in free
+    # space and apply gentle per-joint resistance only while the follower is physically stalled
+    # or pressing against an obstacle. Enabled by default on 102HD (ignored on encoder-only 102LD);
+    # toggle live with C in lerobot_record or pass --teleop.contact_haptics=false to disable.
+    contact_haptics: bool = True
+    # "hybrid": passive damping on gravity-bearing shoulder/elbow joints + soft spring pullback
+    #           on wrist/gripper joints (avoids fighting the leader's own arm weight).
+    # "damping": passive viscous resistance (CODE_SET_DAMPING) on all blocked joints.
+    # "spring": low-power pullback toward the contact boundary on all blocked joints.
+    haptic_mode: str = "hybrid"
+    # Overall scalar multiplier on haptic power caps (e.g. 0.5 softer, 1.5 firmer).
+    haptic_gain: float = 1.0
+    haptic_damping_min_mw: int = 350
+    haptic_damping_max_mw: dict[str, int] = field(
+        default_factory=lambda: {
+            "shoulder_pan": 1200,
+            "shoulder_lift": 1800,
+            "elbow_flex": 1600,
+            "wrist_flex": 900,
+            "wrist_yaw": 800,
+            "wrist_roll": 600,
+            "gripper": 700,
+        }
+    )
+    haptic_spring_min_mw: int = 250
+    haptic_spring_max_mw: dict[str, int] = field(
+        default_factory=lambda: {
+            "shoulder_pan": 1000,
+            "shoulder_lift": 1800,
+            "elbow_flex": 1600,
+            "wrist_flex": 800,
+            "wrist_yaw": 700,
+            "wrist_roll": 550,
+            "gripper": 650,
+        }
+    )
+    # Local pullback offset in raw leader servo degrees (4 deg raw = 4 deg on 1:1 joints, 24 deg
+    # in follower units on the -6x gripper) so spring resistance works identically in 1:1 and
+    # precision mode without commanding large jumps.
+    haptic_spring_pullback_raw_deg: float = 4.0
+
     # Hardware-verified 102HD sync-control settings. Commands are refreshed by
     # the rollout loop; the 100 ms interval is the vendor's smooth-control path.
     feedback_interval_ms: int = 100
@@ -135,6 +176,16 @@ class RebotArm102LeaderConfig:
     def __post_init__(self) -> None:
         if self.variant not in {"102LD", "102HD"}:
             raise ValueError(f"variant must be '102LD' or '102HD', got {self.variant!r}")
+        if self.haptic_mode not in {"hybrid", "damping", "spring"}:
+            raise ValueError(
+                f"haptic_mode must be 'hybrid', 'damping', or 'spring', got {self.haptic_mode!r}"
+            )
+        if self.haptic_gain <= 0:
+            raise ValueError(f"haptic_gain must be positive, got {self.haptic_gain!r}")
+        if self.haptic_spring_pullback_raw_deg <= 0:
+            raise ValueError(
+                f"haptic_spring_pullback_raw_deg must be positive, got {self.haptic_spring_pullback_raw_deg!r}"
+            )
 
 
 @TeleoperatorConfig.register_subclass("rebot_102_leader")
