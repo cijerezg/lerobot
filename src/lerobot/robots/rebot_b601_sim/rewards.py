@@ -49,6 +49,12 @@ LIFT_CLEAR_M = 0.01  # minimum height above rest z0 when MuJoCo confirms zero ta
 LIFT_M = 0.03  # fallback height above rest z0 when rescoring legacy JSON rows without off_table
 PLACED_HOLD_S = 0.3
 
+# Pre-held starts (e.g. ``lego_hold``): object starts pinched off-table, so contact/lift are unearned (0.0);
+# reward tracks goal distance (-d_goal), monotone closest-approach carry progress (+HOLD_MOVE_BONUS), and target dwell (+PLACED).
+HOLD_MOVE_BONUS = 1.0
+HOLD_GOAL_TOL_M = 0.0068  # <= 10 mm from slot center (target box half-extent is 3.2 mm -> 6.8 mm box distance)
+HOLD_DWELL_S = 0.25
+
 # Cost weights removed (0.0); thresholds retained only for unpenalized diagnostic readouts
 TORQUE_PER_S, TORQUE_CLIP = 0.0, 2.0
 TORQUE_THRESHOLD = (1.5, 3.5, 2.5, 0.5, 0.5, 0.5)
@@ -81,7 +87,9 @@ def place_of(body: str) -> str | None:
 
 
 def is_properly_lifted(obj: dict) -> bool:
-    """True when an object is held by gripper fingers and completely off the table."""
+    """True when an object is held by gripper fingers and completely off the table (excluding pre-held starts)."""
+    if bool(obj.get("pre_held", False)):
+        return False
     fingers = int(obj.get("fingers", 0))
     lift_m = float(obj.get("lift_m", 0.0))
     if fingers <= 0:
@@ -89,6 +97,39 @@ def is_properly_lifted(obj: dict) -> bool:
     if "off_table" in obj and obj["off_table"] is not None:
         return bool(obj["off_table"]) and lift_m >= LIFT_CLEAR_M
     return lift_m >= LIFT_M
+
+
+def is_held_off_table(obj: dict) -> bool:
+    """True when an object is currently held by at least one gripper finger with zero table contact."""
+    if int(obj.get("fingers", 0)) <= 0:
+        return False
+    if "off_table" in obj and obj["off_table"] is not None:
+        return bool(obj["off_table"])
+    return float(obj.get("lift_m", 0.0)) >= 0.0
+
+
+def _detect_pre_held(objects0: dict[str, dict]) -> set[str]:
+    """Objects that begin an episode already grasped off the table (``lego_hold`` coordinate-following scenes)."""
+    return {
+        name
+        for name, o in (objects0 or {}).items()
+        if bool(o.get("pre_held", False)) or is_held_off_table(o)
+    }
+
+
+def needs_rescore(rows: list[dict]) -> bool:
+    """True when saved ``rl_rewards_ep*.json`` rows predate the current stage/pre-held scoring contract."""
+    if not rows:
+        return False
+    r0 = rows[0]
+    if "reach" not in r0 or "place" not in r0:
+        return True
+    if TIME_PER_S == 0.0 and any(float(r.get("time", 0.0)) != 0.0 for r in rows):
+        return True
+    objs0 = r0.get("objects") or {}
+    if any(is_held_off_table(o) and not bool(o.get("pre_held", False)) for o in objs0.values()):
+        return True
+    return False
 
 
 def real_terms(placed, dropped, contact_torque, table_n):
@@ -158,11 +199,16 @@ def fingertip(model: mujoco.MjModel) -> tuple[np.ndarray, float]:
     return approach, float(np.percentile(pts[:, axis] * sign, 98))
 
 
-def _state_potential_and_rates(objects: dict[str, dict], d_goal0: dict[str, float]) -> tuple[float, float | None, dict[str, float]]:
-    """Compute diagnostic state stage score ``potential``, nearest unplaced ``d_tip_m``, and per-second shaping rates."""
+def _state_potential_and_rates(
+    objects: dict[str, dict],
+    d_goal0: dict[str, float],
+    pre_held: set[str] | None = None,
+) -> tuple[float, float | None, dict[str, float]]:
+    """Compute diagnostic state stage score ``potential``, nearest tracking distance ``d_tip_m``, and per-second shaping rates."""
     potential = 0.0
-    unplaced_candidates: list[tuple[float, float, float, float, float, float]] = []
+    unplaced_candidates: list[tuple[float, float, float, float, float, float, bool]] = []
     d_tip_nearest: float | None = None
+    pre_held_set = pre_held or set()
 
     for name, o in objects.items():
         d_tip = float(o["d_tip_m"])
@@ -170,6 +216,26 @@ def _state_potential_and_rates(objects: dict[str, dict], d_goal0: dict[str, floa
         d_goal = float(o["d_goal_m"])
         d0 = max(float(d_goal0.get(name, o.get("d_goal0_m", max(d_goal, 1e-3)))), 1e-3)
         move_frac = 1.0 - min(d_goal / d0, 1.0)
+        is_pre = name in pre_held_set or bool(o.get("pre_held", False))
+
+        if is_pre:
+            o["pre_held"] = True
+            o["lifted"] = False
+            held_now = is_held_off_table(o)
+            if o["placed"]:
+                potential += PLACED
+                continue
+            d_track = d_goal if held_now else (d_goal + d_tip)
+            d_tip_nearest = d_track if d_tip_nearest is None else min(d_tip_nearest, d_track)
+            c_rate = 0.0
+            l_rate = 0.0
+            m_rate = 0.0
+            r_rate = 0.0 if (held_now and o["inside"]) else -REACH_PER_S * (d_track / REACH_FAR_M)
+            hold_prog = HOLD_MOVE_BONUS * (move_frac if held_now else 0.0)
+            potential += hold_prog
+            unplaced_candidates.append((hold_prog, r_rate, c_rate, l_rate, m_rate, d_track, True))
+            continue
+
         lifted = is_properly_lifted(o)
         o["lifted"] = lifted
 
@@ -191,14 +257,17 @@ def _state_potential_and_rates(objects: dict[str, dict], d_goal0: dict[str, floa
             r_rate = 0.0 if lifted else -REACH_PER_S * (d_tip / REACH_FAR_M)
             potential += c_rate + l_rate + m_rate
 
-        unplaced_candidates.append((c_rate + l_rate + m_rate, r_rate, c_rate, l_rate, m_rate, d_tip))
+        unplaced_candidates.append((c_rate + l_rate + m_rate, r_rate, c_rate, l_rate, m_rate, d_tip, False))
 
     if d_tip_nearest is None:
         potential += REACH
         rates = dict(time=0.0, reach=0.0, contact=0.0, lift=0.0, move=0.0)
     else:
-        best_bonus, r_rate, c_rate, l_rate, m_rate, _ = max(unplaced_candidates, key=lambda item: (item[0], item[1]))
-        reach_closeness = 1.0 if (best_bonus >= CONTACT_PER_S + LIFT_PER_S) else max(0.0, 1.0 - d_tip_nearest / REACH_FAR_M)
+        best_bonus, r_rate, c_rate, l_rate, m_rate, _, best_is_pre = max(unplaced_candidates, key=lambda item: (item[0], item[1]))
+        if best_is_pre:
+            reach_closeness = max(0.0, 1.0 - d_tip_nearest / REACH_FAR_M)
+        else:
+            reach_closeness = 1.0 if (best_bonus >= CONTACT_PER_S + LIFT_PER_S) else max(0.0, 1.0 - d_tip_nearest / REACH_FAR_M)
         potential += REACH * reach_closeness
         rates = dict(time=-TIME_PER_S if TIME_PER_S else 0.0, reach=r_rate, contact=c_rate, lift=l_rate, move=m_rate)
 
@@ -212,14 +281,59 @@ def _score_tick(
     seen_placed: set[str],
     armed: dict[str, bool],
     done: bool,
+    *,
+    pre_held: set[str] | None = None,
+    best_hold_frac: dict[str, float] | None = None,
+    hold_dwell_s: dict[str, float] | None = None,
 ) -> tuple[dict, float, float | None, bool, bool]:
     """Single source-of-truth step scorer shared by ``StepReward.step`` and ``rescore_rows``."""
-    potential, d_tip_nearest, rates = _state_potential_and_rates(objects, d_goal0)
+    pre_held_set = pre_held or set()
+    if pre_held_set:
+        for name in pre_held_set:
+            o = objects.get(name)
+            if o is None:
+                continue
+            if name in seen_placed:
+                o["placed"] = True
+                continue
+            if done:
+                continue
+            held_now = is_held_off_table(o)
+            if o["placed"]:
+                if hold_dwell_s is not None:
+                    hold_dwell_s[name] = HOLD_DWELL_S
+            elif held_now and float(o["d_goal_m"]) <= HOLD_GOAL_TOL_M:
+                if hold_dwell_s is not None:
+                    hold_dwell_s[name] = hold_dwell_s.get(name, 0.0) + dt
+                    if hold_dwell_s[name] >= HOLD_DWELL_S:
+                        o["placed"] = True
+            elif hold_dwell_s is not None:
+                hold_dwell_s[name] = 0.0
+
+    potential, d_tip_nearest, rates = _state_potential_and_rates(objects, d_goal0, pre_held=pre_held_set)
     stage_vals = dict.fromkeys(STAGE_TERMS, 0.0)
     dropped_now = 0
 
     success = False
     if not done:
+        hold_move_step = 0.0
+        if pre_held_set and best_hold_frac is not None:
+            for name in pre_held_set:
+                o = objects.get(name)
+                if o is None:
+                    continue
+                prev_best = best_hold_frac.get(name, 0.0)
+                if o["placed"] and name not in seen_placed:
+                    if 1.0 > prev_best:
+                        hold_move_step += HOLD_MOVE_BONUS * (1.0 - prev_best)
+                        best_hold_frac[name] = 1.0
+                elif is_held_off_table(o):
+                    d0 = max(float(d_goal0.get(name, o.get("d_goal0_m", max(float(o["d_goal_m"]), 1e-3)))), 1e-3)
+                    frac = 1.0 - min(float(o["d_goal_m"]) / d0, 1.0)
+                    if frac > prev_best:
+                        hold_move_step += HOLD_MOVE_BONUS * (frac - prev_best)
+                        best_hold_frac[name] = frac
+
         newly_placed = [name for name, o in objects.items() if o["placed"] and name not in seen_placed]
         seen_placed.update(newly_placed)
         stage_vals["place"] = PLACED * len(newly_placed)
@@ -227,10 +341,16 @@ def _score_tick(
         stage_vals["reach"] = rates["reach"] * dt
         stage_vals["contact"] = rates["contact"] * dt
         stage_vals["lift"] = rates["lift"] * dt
-        stage_vals["move"] = rates["move"] * dt
+        stage_vals["move"] = rates["move"] * dt + hold_move_step
 
         for name, o in objects.items():
-            if o["lifted"]:
+            if name in pre_held_set or bool(o.get("pre_held", False)):
+                if is_held_off_table(o):
+                    armed[name] = True
+                elif armed.get(name, False) and not o["fingers"] and not o["placed"] and (o["off_desk"] or not o["over"]):
+                    armed[name] = False
+                    dropped_now += 1
+            elif o["lifted"]:
                 armed[name] = True
             elif armed.get(name, False) and not o["fingers"] and not o["placed"] and (
                 o["off_desk"] or (float(o["lift_m"]) < DROP_LIFT_M and not o["over"])
@@ -273,12 +393,15 @@ def rescore_rows(rows: list[dict], dt: float | None = None) -> list[dict]:
             dt = 1.0 / REAL_FPS
 
     first_objs = rows[0].get("objects") or {}
+    pre_held = _detect_pre_held(first_objs)
     d_goal0 = {
         name: max(float(o.get("d_goal0_m", o["d_goal_m"])), 1e-3)
         for name, o in first_objs.items()
     }
     seen_placed: set[str] = set()
-    armed: dict[str, bool] = dict.fromkeys(first_objs, False)
+    armed: dict[str, bool] = {name: (name in pre_held) for name in first_objs}
+    best_hold_frac: dict[str, float] = dict.fromkeys(pre_held, 0.0)
+    hold_dwell_s: dict[str, float] = dict.fromkeys(pre_held, 0.0)
     done = False
     out: list[dict] = []
 
@@ -288,7 +411,21 @@ def rescore_rows(rows: list[dict], dt: float | None = None) -> list[dict]:
             if name not in d_goal0:
                 d_goal0[name] = max(float(o.get("d_goal0_m", o["d_goal_m"])), 1e-3)
             o.setdefault("d_goal0_m", d_goal0[name])
-        scored, potential, d_tip_nearest, done, _ = _score_tick(objs_copy, d_goal0, dt, seen_placed, armed, done)
+            if name in pre_held:
+                o["pre_held"] = True
+            else:
+                o.pop("pre_held", None)
+        scored, potential, d_tip_nearest, done, _ = _score_tick(
+            objs_copy,
+            d_goal0,
+            dt,
+            seen_placed,
+            armed,
+            done,
+            pre_held=pre_held,
+            best_hold_frac=best_hold_frac,
+            hold_dwell_s=hold_dwell_s,
+        )
         updated = dict(r)
         updated.update(
             **scored,
@@ -317,14 +454,18 @@ class StepReward:
         self.done = False
         self.success = False
         self.seen_placed: set[str] = set()
-        self.armed = dict.fromkeys(self.objects, False)
         self.still_since: dict[str, float | None] = dict.fromkeys(self.objects)
         self.last_xyz = {name: self.data.xpos[b].copy() for name, b in self.objects.items()}
         self.z0 = {name: float(self.data.xpos[b][2]) for name, b in self.objects.items()}
         self.d_goal0 = {name: max(self._goal(name)[0], 1e-3) for name in self.objects}
         self.t0 = float(self.data.time)
+        self.pre_held: set[str] = set()
         raw0 = self._raw_state()
-        pot0, _, _ = _state_potential_and_rates(raw0["objects"], self.d_goal0)
+        self.pre_held = _detect_pre_held(raw0["objects"])
+        self.armed = {name: (name in self.pre_held) for name in self.objects}
+        self.best_hold_frac: dict[str, float] = dict.fromkeys(self.pre_held, 0.0)
+        self.hold_dwell_s: dict[str, float] = dict.fromkeys(self.pre_held, 0.0)
+        pot0, _, _ = _state_potential_and_rates(raw0["objects"], self.d_goal0, pre_held=self.pre_held)
         self.potential = pot0
         self.potential0 = float(pot0)
 
@@ -393,6 +534,8 @@ class StepReward:
                 placed=placed,
                 off_desk=off_desk,
             )
+            if name in self.pre_held:
+                obj_dict["pre_held"] = True
             obj_dict["lifted"] = is_properly_lifted(obj_dict)
             objects[name] = obj_dict
         return dict(
@@ -407,7 +550,15 @@ class StepReward:
         """One control tick after physics: staged terms, ``reward``, ``done``, and raw quantities (appended to ``rows``)."""
         raw = self._raw_state()
         scored, potential, d_tip_nearest, self.done, self.success = _score_tick(
-            raw["objects"], self.d_goal0, self.dt, self.seen_placed, self.armed, self.done
+            raw["objects"],
+            self.d_goal0,
+            self.dt,
+            self.seen_placed,
+            self.armed,
+            self.done,
+            pre_held=self.pre_held,
+            best_hold_frac=self.best_hold_frac,
+            hold_dwell_s=self.hold_dwell_s,
         )
         self.potential = potential
         row = {
@@ -431,12 +582,9 @@ def summarize_rows(rows: list[dict], potential0: float | None = None, dt: float 
     """Episode-level RL reward breakdown and physical diagnostics from ``StepReward.rows`` (rescores legacy rows automatically)."""
     if not rows:
         return {}
-    if (
-        "reach" not in rows[0]
-        or "place" not in rows[0]
-        or (TIME_PER_S == 0.0 and any(float(r.get("time", 0.0)) != 0.0 for r in rows))
-    ):
+    if needs_rescore(rows):
         rows = rescore_rows(rows, dt=dt)
+        potential0 = None
     if len(rows) >= 2 and rows[1].get("t") is not None and rows[0].get("t") is not None:
         inferred = float(rows[1]["t"]) - float(rows[0]["t"])
         if inferred > 1e-6:
@@ -462,9 +610,13 @@ def summarize_rows(rows: list[dict], potential0: float | None = None, dt: float 
     end_d_tip_m = d_tips[-1] if d_tips else 0.0
 
     contact_s = sum(dt for r in rows if any(int(o.get("fingers", 0)) > 0 for o in r["objects"].values()))
-    lifted_s = sum(dt for r in rows if any(bool(o.get("lifted") or is_properly_lifted(o)) for o in r["objects"].values()))
+    lifted_s = sum(
+        dt
+        for r in rows
+        if any(not bool(o.get("pre_held", False)) and bool(o.get("lifted") or is_properly_lifted(o)) for o in r["objects"].values())
+    )
 
-    lifts = [float(o["lift_m"]) for r in rows for o in r["objects"].values()]
+    lifts = [0.0 if bool(o.get("pre_held", False)) else float(o["lift_m"]) for r in rows for o in r["objects"].values()]
     max_lift_m = max(lifts) if lifts else 0.0
     d_goals = [float(o["d_goal_m"]) for r in rows for o in r["objects"].values()]
     min_d_goal_m = min(d_goals) if d_goals else 0.0

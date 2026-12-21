@@ -32,7 +32,7 @@ import numpy as np  # noqa: E402
 from lerobot.probes.manifest import Metric, Panel, write_index  # noqa: E402
 from lerobot.probes.sim_stats import _episode_stage_flags, pooled_mean_se, scene_sample_stats  # noqa: E402
 from lerobot.rl.inference_video import write_reward_video  # noqa: E402
-from lerobot.robots.rebot_b601_sim.rewards import rescore_rows, summarize_rows  # noqa: E402
+from lerobot.robots.rebot_b601_sim.rewards import needs_rescore, rescore_rows, summarize_rows  # noqa: E402
 from lerobot.robots.rebot_b601_sim.tasks import TASKS, TIER_TIME_S, TIERS, layout_name  # noqa: E402
 
 RL_KEYS = (
@@ -770,15 +770,11 @@ for layout in layouts:
         if rl_rows_path.is_file():
             try:
                 rl_rows = json.loads(rl_rows_path.read_text())
-                needs_upgrade = bool(rl_rows) and (
-                    "reach" not in rl_rows[0]
-                    or "place" not in rl_rows[0]
-                    or any(float(r.get("time", 0.0)) != 0.0 for r in rl_rows)
-                )
+                needs_upgrade = needs_rescore(rl_rows)
                 if args.rescore or needs_upgrade:
                     rl_rows = rescore_rows(rl_rows)
                     rl = summarize_rows(rl_rows)
-                    if args.rescore:
+                    if args.rescore or needs_upgrade:
                         rl_rows_path.write_text(json.dumps(rl_rows))
                         ep["rl"] = rl
                         events_modified = True
@@ -790,7 +786,7 @@ for layout in layouts:
             top_mp4 = layout / "videos" / f"ep{ep_idx}_top.mp4"
             wrist_mp4 = layout / "videos" / f"ep{ep_idx}_wrist.mp4"
             reward_mp4 = layout / "videos" / f"ep{ep_idx}_reward.mp4"
-            if top_mp4.is_file() and wrist_mp4.is_file() and (args.rescore or not reward_mp4.is_file()):
+            if top_mp4.is_file() and wrist_mp4.is_file() and (args.rescore or needs_upgrade or not reward_mp4.is_file()):
                 title = (
                     f"{layout.name} ep{ep_idx}: return {rl['ret']:+.3f} "
                     f"(reach {rl['reach']:+.3f}, bonus {rl['bonus']:+.3f}, tip {rl['min_d_tip_cm']:.1f}cm)"

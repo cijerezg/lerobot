@@ -377,3 +377,99 @@ def test_multi_seed_variance_card_and_posthoc_sim_stats(tmp_path: Path) -> None:
         assert next(s for s in api_rep["scenes"] if s["scene"] == "plug_box_yellow_near")["p_perm"] == near_row["p_perm"]
     finally:
         server.shutdown()
+
+
+def test_pre_held_lego_hold_scoring_and_rescore() -> None:
+    from lerobot.robots.rebot_b601_sim.rewards import PLACED, needs_rescore, rescore_rows, summarize_rows
+
+    dt = 1.0 / 30.0
+    n_ticks = 360  # 12 s budget
+
+    def _make_hold_episode(d_goals_m, *, drop_after: int | None = None, d_tip_after_drop: float = 0.16):
+        rows = []
+        for k, dg in enumerate(d_goals_m):
+            dropped = drop_after is not None and k >= drop_after
+            rows.append(
+                dict(
+                    t=(k + 1) * dt,
+                    table_n=0.0,
+                    contact_torque=[0.0] * 6,
+                    arm_touch=[] if dropped else ["lego_tan_2x4"],
+                    contact=0.005,  # legacy unearned contact value to test needs_rescore
+                    lift=0.0,
+                    move=0.0,
+                    place=0.0,
+                    reach=-0.0001,
+                    reward=0.0049,
+                    potential=0.25,
+                    objects={
+                        "lego_tan_2x4": dict(
+                            d_tip_m=d_tip_after_drop if dropped else 0.002,
+                            fingers=0 if dropped else 2,
+                            off_table=not dropped,
+                            lift_m=-0.03 if k > 10 else 0.0,
+                            d_goal_m=float(dg),
+                            d_goal0_m=0.12,
+                            over=float(dg) == 0.0,
+                            inside=False,
+                            placed=False,
+                            off_desk=False,
+                        )
+                    },
+                )
+            )
+        return rows
+
+    # 1. Dropped near start and gripper wandered away
+    ep_dropped = _make_hold_episode([0.12] * n_ticks, drop_after=15)
+    assert needs_rescore(ep_dropped)
+    s_dropped = summarize_rows(rescore_rows(ep_dropped, dt=dt), dt=dt)
+    assert not needs_rescore(rescore_rows(ep_dropped, dt=dt))
+
+    # 2. Held tightly, drove 13 cm in the wrong direction (12 cm -> 25 cm)
+    ep_wrong = _make_hold_episode([0.12 + 0.13 * (k / (n_ticks - 1)) for k in range(n_ticks)])
+    s_wrong = summarize_rows(rescore_rows(ep_wrong, dt=dt), dt=dt)
+
+    # 3. Motionless statue holding brick at d0 = 12 cm for 12 s
+    ep_statue = _make_hold_episode([0.12] * n_ticks)
+    s_statue = summarize_rows(rescore_rows(ep_statue, dt=dt), dt=dt)
+
+    # 4. Carried halfway to goal (12 cm -> 6 cm in 2 s, held there)
+    ep_half = _make_hold_episode([max(0.06, 0.12 - 0.06 * (k / 60.0)) for k in range(n_ticks)])
+    s_half = summarize_rows(rescore_rows(ep_half, dt=dt), dt=dt)
+
+    # 5. Carried to 1.2 cm (just outside 6.8 mm box tol) in 2 s and hovered for 10 s without reaching target
+    ep_hover = _make_hold_episode([max(0.012, 0.12 - 0.108 * (k / 60.0)) for k in range(n_ticks)])
+    s_hover = summarize_rows(rescore_rows(ep_hover, dt=dt), dt=dt)
+
+    # 6. Slow success: dawdled for 9 s, then reached target (<= 6.8 mm for >= 0.25 s) around 10 s
+    slow_dgs = [0.12] * 240 + [max(0.004, 0.12 - 0.116 * ((k - 240) / 50.0)) for k in range(240, 310)]
+    ep_slow_ok = _make_hold_episode(slow_dgs)
+    s_slow_ok = summarize_rows(rescore_rows(ep_slow_ok, dt=dt), dt=dt)
+
+    # 7. Fast success: carried straight to target in 2.0 s + 0.25 s dwell (terminating at ~2.3 s)
+    fast_dgs = [max(0.004, 0.12 - 0.116 * (k / 60.0)) for k in range(75)]
+    ep_fast_ok = _make_hold_episode(fast_dgs)
+    s_fast_ok = summarize_rows(rescore_rows(ep_fast_ok, dt=dt), dt=dt)
+
+    # Zero unearned contact or lift bonus on pre-held starts; lifted_s == 0
+    for s in (s_dropped, s_wrong, s_statue, s_half, s_hover, s_slow_ok, s_fast_ok):
+        assert s["contact"] == 0.0 and s["lift"] == 0.0 and s["lifted_s"] == 0.0 and s["max_lift_cm"] == 0.0
+
+    assert s_dropped["drops"] == 1
+    assert not s_hover["success"] and s_hover["place"] == 0.0
+    assert s_slow_ok["success"] and s_slow_ok["place"] == PLACED
+    assert s_fast_ok["success"] and s_fast_ok["place"] == PLACED
+
+    # Strict physical ordering across all 7 behaviors:
+    assert (
+        s_dropped["ret"]
+        < s_wrong["ret"]
+        < s_statue["ret"]
+        < s_half["ret"]
+        < s_hover["ret"]
+        < s_slow_ok["ret"]
+        < s_fast_ok["ret"]
+    )
+    # Tracking distance reports brick-to-goal cm instead of fixed 0.2 cm fingertip-to-brick
+    assert s_wrong["mean_d_tip_cm"] > 15.0 and s_half["min_d_tip_cm"] == 6.0

@@ -1,0 +1,351 @@
+"""CPU unit tests for FlowDPG Step 1: Chained Episodes, Negative Stage Rewards, FLUX 3 Twin-Critic IQL,
+Dual-Format Pretrained Checkpoint Loading, Mid-Chunk Autograd Masking, and Sobolev Action Proposals."""
+
+from __future__ import annotations
+
+import inspect
+from pathlib import Path
+
+import numpy as np
+import pytest
+from safetensors.torch import save_file
+import torch
+
+from lerobot.policies.flux3.f3.transformer import Attention, JointSingleSeq, JointSingleSeqParams, ModeBlock, SingleStreamBlock
+from lerobot.rl.flowdpg.config import Flux3CriticConfig, ProposalConfig
+from lerobot.rl.flowdpg.episodes import (
+    compute_root_transitions,
+    render_critic_caption,
+    strip_approach_grasp_suffix,
+)
+from lerobot.rl.flowdpg.modeling_critic import (
+    Flux3TwinCritic,
+    expected_value,
+    hl_gauss_target,
+    pack_cached_video_snapshots,
+    pack_state_conditioning,
+    pack_text_context,
+    smooth_expectile_weights,
+    value_bin_centers,
+)
+from lerobot.rl.flowdpg.proposal import (
+    commands_to_normalized_anchor_chunk,
+    propose_improved_actions,
+)
+from lerobot.rl.flowdpg.trainer import (
+    CaptionContextCache,
+    build_critic_optimizer,
+    compute_critic_microbatch_loss,
+    load_critic_checkpoint,
+    save_critic_checkpoint,
+)
+from lerobot.rl.flux3 import windows
+
+
+def _tiny_critic_config(**overrides) -> Flux3CriticConfig:
+    base = dict(
+        init_checkpoint_path=None,
+        fallback_trunk_weights=None,
+        dtype="float32",
+        gradient_checkpointing=False,
+        dit_config=dict(
+            hidden_size=64,
+            num_heads=4,
+            depth=2,
+            depth_single_blocks=4,
+            axes_dim=[4, 4, 4, 4],
+            context_in_dim=32,
+            vec_in_dim=16,
+            mlp_ratio=2.0,
+        ),
+        canvas_hw=(64, 128),  # latent_hw = (2, 4) -> 8 tokens per snapshot x 3 = 24 video_cond tokens
+        use_wrist_depth=True,
+        wrist_depth_mode="rope_stem",
+        action_mlp_dim=32,
+        action_mode_blocks=2,
+        v_read_block_indices=[2, 3],
+        q1_read_block_indices=[0, 2],
+        q2_read_block_indices=[1, 3],
+        chunk_size=12,
+        text_fixed_length=8,
+        optimizer_stochastic_rounding=False,
+        micro_batch_size=4,
+        gradient_accumulation_steps=1,
+    )
+    base.update(overrides)
+    return Flux3CriticConfig(**base)
+
+
+def _dummy_obs_inputs(cfg: Flux3CriticConfig, batch_size: int = 3) -> dict[str, torch.Tensor]:
+    lat_h, lat_w = cfg.latent_hw
+    t_snap = len(cfg.image_offsets_frames)
+    vae_snaps = torch.randn((batch_size, t_snap, 96, lat_h, lat_w), dtype=torch.float32)
+    vid = pack_cached_video_snapshots(vae_snaps, fps=cfg.fps, image_offsets_frames=cfg.image_offsets_frames)
+
+    st_win = torch.randn((batch_size, len(cfg.obs_offsets_frames), cfg.state_dim), dtype=torch.float32)
+    st = pack_state_conditioning(
+        st_win,
+        fps=cfg.fps,
+        obs_offsets_frames=cfg.obs_offsets_frames,
+        split_state_tokens=cfg.split_state_tokens,
+        split_state_groups=cfg.split_state_groups,
+        action_scale=cfg.action_scale,
+    )
+
+    ctx_dim = int(cfg.dit_config["context_in_dim"])  # type: ignore[index]
+    ctx_raw = torch.randn((batch_size, int(cfg.text_fixed_length), ctx_dim), dtype=torch.float32)
+    ctx_raw[0, -2:] = 0.0  # Exercise variable-length padding mask path
+    txt = pack_text_context(ctx_raw)
+
+    out = {**txt, **vid, **st}
+    if cfg.use_wrist_depth:
+        from lerobot.policies.flux3.wrist_depth import wrist_depth_ids, wrist_depth_pointmap_tokens
+        from lerobot.rl.flowdpg.dataset import _DepthIdsCfgShim
+
+        ch, cw, _ = cfg.wrist_coarse_hw
+        t_d = len(cfg.wrist_depth_offsets_frames)
+        raw_d = torch.randint(500, 1800, (batch_size, t_d, ch * 32, cw * 32), dtype=torch.int32)
+        d_tok = wrist_depth_pointmap_tokens(raw_d, coarse_hw=(ch, cw), n_depth_steps=t_d)
+        d_ids = wrist_depth_ids(_DepthIdsCfgShim(cfg), batch_size, torch.device("cpu"))  # type: ignore[arg-type]
+        out["x_depth_cond"] = d_tok
+        out["x_depth_cond_ids"] = d_ids
+    return out
+
+
+def test_causal_caption_omits_quality_mistake_speed_motion() -> None:
+    cap = render_critic_caption("build on the green board", "move white 2x2 to (14, 0)-(15, 1)")
+    assert cap == "The task is to build on the green board. The current step is move white 2x2 to (14, 0)-(15, 1)."
+    for forbidden in ("mistake", "Mistake", "quality", "speed", "motion"):
+        assert forbidden not in cap
+
+    assert (
+        strip_approach_grasp_suffix("approach brown 2x2 west of the green board along short side")
+        == "approach brown 2x2"
+    )
+    assert strip_approach_grasp_suffix("grasp white 2x4 along long side") == "grasp white 2x4"
+    assert (
+        strip_approach_grasp_suffix("move brown 2x2 to (14, 0)-(15, 1) on top of white 2x2")
+        == "move brown 2x2 to (14, 0)-(15, 1) on top of white 2x2"
+    )
+
+
+def test_hl_gauss_interior_padded_has_zero_boundary_bias() -> None:
+    cfg = _tiny_critic_config()
+    centers = value_bin_centers(cfg, "cpu")
+    targets = torch.tensor([-1.00, -0.50, 0.00], dtype=torch.float32)
+    probs = hl_gauss_target(targets, centers, cfg.hl_gauss_sigma_ratio)
+    assert torch.allclose(probs.sum(dim=-1), torch.ones(3), atol=1e-6)
+    recovered = (probs * centers[None, :]).sum(dim=-1)
+    # Unlike [-1.25, 0.00] (which had -0.00276 truncation bias at 0.00), [-1.05, +0.05] is exact to <1e-6!
+    assert torch.allclose(recovered, targets, atol=1e-6)
+
+    # Smooth expectile weight check: approaches tau when q >> v and (1 - tau) when q << v
+    w_hi = smooth_expectile_weights(torch.tensor([0.0]), torch.tensor([-0.5]), tau=0.7, delta=0.0075)
+    w_lo = smooth_expectile_weights(torch.tensor([-0.9]), torch.tensor([-0.5]), tau=0.7, delta=0.0075)
+    assert float(w_hi.item()) == pytest.approx(0.7, abs=1e-4)
+    assert float(w_lo.item()) == pytest.approx(0.3, abs=1e-4)
+
+
+def test_mid_chunk_terminal_autograd_has_exact_zero_post_terminal_gradient() -> None:
+    cfg = _tiny_critic_config()
+    critic = Flux3TwinCritic(cfg)
+    obs = critic.observe(_dummy_obs_inputs(cfg, batch_size=2))
+
+    # Step 1: verify step-0 ResidualActionStem preserves linear_pre(2*a) and still passes gradients to mlp_out & dw_conv
+    a_raw = torch.randn((2, cfg.chunk_size, cfg.action_dim), requires_grad=True)
+    with torch.no_grad():
+        expected_base = critic.q1_head.stem.linear_pre(a_raw * cfg.action_scale)
+    actual_stem = critic.q1_head.stem(a_raw)
+    assert torch.allclose(actual_stem, expected_base, atol=1e-6)
+
+    valid_steps = torch.tensor([5, cfg.chunk_size], dtype=torch.int64)
+    ev = critic.evaluate_actions(obs, a_raw, valid_steps=valid_steps)
+    loss = ev["q_lcb"].sum()
+    loss.backward()
+
+    assert a_raw.grad is not None
+    # Sample 0 ended at step 5: steps 5..11 MUST have identically 0.0 gradient!
+    assert float(a_raw.grad[0, 5:, :].abs().max().item()) == 0.0
+    assert float(a_raw.grad[0, :5, :].abs().max().item()) > 0.0
+    assert float(a_raw.grad[1, :, :].abs().max().item()) > 0.0
+
+    # Zero-initialized residual projections MUST receive non-zero gradients on step 1!
+    assert critic.q1_head.stem.mlp_out.weight.grad is not None
+    assert float(critic.q1_head.stem.mlp_out.weight.grad.abs().max().item()) > 0.0
+    assert critic.q1_head.stem.dw_conv.weight.grad is not None
+    assert float(critic.q1_head.stem.dw_conv.weight.grad.abs().max().item()) > 0.0
+
+
+def test_dual_format_flux3_checkpoint_loading(tmp_path: Path) -> None:
+    cfg = _tiny_critic_config(use_wrist_depth=False)
+    params = JointSingleSeqParams(
+        in_channels={"video": 96, "video_cond": 96, "action_prediction": 7, "action_prediction_cond": 7},
+        sequence={
+            "x_video": "video",
+            "x_video_cond": "video_cond",
+            "x_action_prediction": "action_prediction",
+            "x_action_prediction_cond": "action_prediction_cond",
+        },
+        hidden_size=64,
+        num_heads=4,
+        depth=2,
+        depth_single_blocks=4,
+        axes_dim=[4, 4, 4, 4],
+        context_in_dim=32,
+        vec_in_dim=16,
+        mlp_ratio=2.0,
+        split_cond_groups={"action_prediction_cond": 2},
+    )
+    ref_dit = JointSingleSeq(params)
+
+    # 1. Raw base format (unprefixed, action_prediction*)
+    base_file = tmp_path / "base.safetensors"
+    save_file({k: v.contiguous() for k, v in ref_dit.state_dict().items()}, str(base_file))
+    critic_a = Flux3TwinCritic(cfg)
+    info_a = critic_a.load_pretrained_flux3(base_file)
+    assert info_a["loaded_tensors"] > 40
+
+    # 2. Finetuned Lego format ("dit." prefix, "action" / "action_cond")
+    lego_sd = {}
+    for k, v in ref_dit.state_dict().items():
+        k2 = k.replace("action_prediction", "action")
+        lego_sd[f"dit.{k2}"] = v.contiguous()
+    lego_dir = tmp_path / "pretrained_model"
+    lego_dir.mkdir()
+    save_file(lego_sd, str(lego_dir / "model.safetensors"))
+
+    critic_b = Flux3TwinCritic(cfg)
+    info_b = critic_b.load_pretrained_flux3(lego_dir)
+    assert info_b["loaded_tensors"] > 40
+    assert torch.allclose(critic_b.q1_head.stem.linear_pre.weight, ref_dit.emb_in["action_prediction"].weight)
+
+
+def test_training_step_ema_and_checkpoint_roundtrip(tmp_path: Path) -> None:
+    cfg = _tiny_critic_config(use_wrist_depth=False)
+    critic = Flux3TwinCritic(cfg)
+    critic.apply_permanent_freeze()
+
+    class _FakeCaptionCache(CaptionContextCache):
+        def encode_batch(self, captions: list[str], device: torch.device | str) -> dict[str, torch.Tensor]:
+            ctx_dim = int(self.cfg.dit_config["context_in_dim"])  # type: ignore[index]
+            t = torch.ones((len(captions), int(self.cfg.text_fixed_length), ctx_dim), dtype=torch.float32, device=device)
+            return pack_text_context(t)
+
+    cap_cache = _FakeCaptionCache(cfg, dtype=torch.float32)
+    b = 4
+    obs_cur = {k: v for k, v in _dummy_obs_inputs(cfg, b).items() if not k.startswith("ctx")}
+    obs_nxt = {k: v for k, v in _dummy_obs_inputs(cfg, 2).items() if not k.startswith("ctx")}
+    obs_dil = {k: v for k, v in _dummy_obs_inputs(cfg, 1).items() if not k.startswith("ctx")}
+
+    batch = {
+        "captions": ["The task is to t. The current step is move a to (0, 0)-(1, 1)."] * b,
+        "obs": obs_cur,
+        "norm_actions": torch.randn((b, cfg.chunk_size, cfg.action_dim)),
+        "valid_steps": torch.tensor([cfg.chunk_size, cfg.chunk_size, 6, 4], dtype=torch.int64),
+        "chunk_return": torch.tensor([-0.05, -0.04, -0.02, -0.03], dtype=torch.float32),
+        "bootstrap": torch.tensor([0.92, 0.92, 0.0, 0.0], dtype=torch.float32),
+        "terminal_value": torch.tensor([0.0, 0.0, 0.0, -0.98], dtype=torch.float32),
+        "return_to_go": torch.tensor([-0.40, -0.35, -0.02, -0.99], dtype=torch.float32),
+        "annot_mistake": torch.tensor([False, False, False, True]),
+        "annot_quality_high": torch.tensor([True, False, True, False]),
+        "interior_slots": torch.tensor([0, 1], dtype=torch.int64),
+        "next_captions": ["The task is to t. The current step is release a."] * 2,
+        "next_obs": obs_nxt,
+        "dilated": {
+            "batch_slots": torch.tensor([0], dtype=torch.int64),
+            "norm_actions": torch.randn((1, cfg.chunk_size, cfg.action_dim)),
+            "chunk_return": torch.tensor([-0.06], dtype=torch.float32),
+            "bootstrap": 0.92,
+            "next_captions": ["The task is to t. The current step is move a to (0, 0)-(1, 1)."],
+            "next_obs": obs_dil,
+        },
+    }
+
+    opt = build_critic_optimizer(critic, cfg)
+    loss, metrics = compute_critic_microbatch_loss(critic, batch, cap_cache, cfg)
+    assert torch.isfinite(loss)
+    assert "heldout/q_clean_minus_mistake" in metrics
+    assert "critic/q_true_minus_dilated" in metrics
+    loss.backward()
+    opt.step()
+    critic.update_ema(tau=0.5)
+
+    ckpt_dir = save_critic_checkpoint(tmp_path, 10, critic, cfg)
+    reloaded, _ = load_critic_checkpoint(ckpt_dir, device="cpu")
+    for (k1, p1), (k2, p2) in zip(critic.state_dict().items(), reloaded.state_dict().items(), strict=True):
+        assert k1 == k2
+        assert torch.allclose(p1, p2)
+
+
+def test_sobolev_proposal_stall_noncollapse_and_gripper_clamp() -> None:
+    cfg = _tiny_critic_config(use_wrist_depth=False)
+    critic = Flux3TwinCritic(cfg)
+    obs = critic.observe(_dummy_obs_inputs(cfg, batch_size=1))
+
+    # Give q1/q2 readout non-trivial linear weights so dQ/da != 0 on a stalled chunk.
+    with torch.no_grad():
+        critic.q1_head.logits_out.weight.normal_(0.0, 0.25)
+        critic.q2_head.logits_out.weight.copy_(critic.q1_head.logits_out.weight)
+
+    t = cfg.chunk_size
+    # Growing anchor quantile spans (simulating 10x span growth from k=0 to k=T-1) + absolute gripper [-193.2, 0.0].
+    grow = torch.linspace(2.0, 20.0, t)[:, None].expand(t, 6)
+    q01 = torch.cat([-grow, torch.full((t, 1), -193.2)], dim=-1)
+    q99 = torch.cat([grow, torch.full((t, 1), 0.0)], dim=-1)
+
+    # Stalled arm (commands == cur_pos) + gripper already closed at 0.0 deg (mechanical upper stop!).
+    cur_pos = torch.tensor([[10.0, -45.0, -90.0, 20.0, 0.0, -15.0, -96.6]], dtype=torch.float32)
+    stalled_cmds = cur_pos[:, None, :].expand(1, t, 7).clone()
+    stalled_cmds[:, :, 6] = 0.0  # Right against mechanical upper stop 0.0 deg
+    stalled_norm = commands_to_normalized_anchor_chunk(
+        stalled_cmds, cur_pos, q01, q99, absolute_dims=[-1], clip=6.0
+    )
+
+    res = propose_improved_actions(
+        critic, obs, stalled_norm, cur_pos, q01, q99, cfg=cfg, use_sobolev_smoothing=True
+    )
+    # 1. Stalled chunk did NOT collapse to zero arm movement!
+    assert float(res.delta_commands_deg[0, :, :6].abs().max().item()) > 0.05
+    # 2. Gripper strictly obeys [-270.0, 0.0] mechanical stop!
+    assert float(res.proposed_commands_deg[0, :, 6].max().item()) <= 0.0 + 1e-6
+    assert float(res.proposed_commands_deg[0, :, 6].min().item()) >= -270.0 - 1e-6
+    # 3. Step-0 slew from initial command c_0 strictly obeys action_step_limits_deg (preserving grip preload)!
+    step0_diff = (res.proposed_commands_deg[0, 0] - stalled_cmds[0, 0]).abs()
+    limits = torch.tensor(cfg.proposal.action_step_limits_deg)
+    assert bool((step0_diff <= limits + 1e-5).all())
+
+    # 4. Zero-gradient stationary test: if dQ/da == 0, gate == 0 and proposed == init!
+    with torch.no_grad():
+        critic.q1_head.logits_out.weight.zero_()
+        critic.q2_head.logits_out.weight.zero_()
+    res_zero = propose_improved_actions(critic, obs, stalled_norm, cur_pos, q01, q99, cfg=cfg)
+    assert float(res_zero.delta_commands_deg.abs().max().item()) < 1e-6
+
+
+@pytest.mark.skipif(
+    not Path("outputs/data/rebot_val_2026-12-13-lego-v1-annotated-v2/meta/sub_episodes.parquet").is_file(),
+    reason="Real Lego val root not on disk",
+)
+def test_real_lego_val_and_train_bellman_invariants() -> None:
+    val_tr = compute_root_transitions("outputs/data/rebot_val_2026-12-13-lego-v1-annotated-v2")
+    # Val has 4 placed successes + 1 recording-end mid-carry truncation [2748:2937]
+    cats = [e.category for e in val_tr.episodes]
+    assert cats.count("truncated") == 1
+    assert cats.count("clean_success") + cats.count("recovery_success") == 4
+
+    fin = val_tr.valid_anchor & np.isfinite(val_tr.return_to_go)
+    g = val_tr.return_to_go[fin]
+    assert float(g.min()) >= -1.0 - 1e-6
+    assert float(g.max()) <= 0.0 + 1e-6
+    next_g = np.where(val_tr.bootstrap[fin] > 0.0, val_tr.return_to_go[val_tr.next_index[fin]], 0.0)
+    rhs = val_tr.chunk_return[fin] + val_tr.bootstrap[fin] * next_g + val_tr.terminal_value[fin]
+    assert float(np.max(np.abs(g - rhs))) < 1e-5
+
+
+def test_shared_flux3_tinyflux_guardrails_intact() -> None:
+    # AGENTS.md guardrail: attn_mask in transformer.py and symmetric_deltas / first_step_from_state in windows.py
+    for cls in (Attention, ModeBlock, SingleStreamBlock):
+        assert "attn_mask" in inspect.signature(cls.forward).parameters
+    win_sig = inspect.signature(windows.normalization_stats).parameters
+    assert "symmetric_deltas" in win_sig
+    assert "first_step_from_state" in win_sig

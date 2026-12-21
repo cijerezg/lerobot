@@ -111,8 +111,9 @@ fi
 
 failed=0
 finish_layout() {  # layout, rc
-  # rc 139 = the EGL cleanup segfault at interpreter exit (scenes/README.md); harmless when the results file is complete
-  if [[ $2 -eq 139 && -f "$sim_out/$1/subtask_events.json" ]]; then echo "$1 ok (shutdown segfault after writing results)" >&2
+  # rc 139 (SIGSEGV) / rc 134 (SIGABRT: C++/EGL destructor at interpreter exit after inference_remote finished)
+  # are harmless when subtask_events.json is already written and complete.
+  if [[ ( $2 -eq 139 || $2 -eq 134 ) && -f "$sim_out/$1/subtask_events.json" ]]; then echo "$1 ok (shutdown signal rc=$2 after writing results)" >&2
   else [[ $2 -eq 0 && -f "$sim_out/$1/subtask_events.json" ]] || { echo "$1 failed (rc=$2)" >&2; failed=1; }; fi
 }
 

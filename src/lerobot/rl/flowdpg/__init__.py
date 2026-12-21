@@ -1,0 +1,67 @@
+"""FlowDPG Step 1: Standalone FLUX 3 Twin-Critic IQL & Action-Proposal Scrutiny Lab."""
+
+from lerobot.rl.flowdpg.config import DatasetSourceSpec, Flux3CriticConfig, ProposalConfig
+from lerobot.rl.flowdpg.episodes import (
+    STAGE_RATES_DEFAULT,
+    ChainedEpisode,
+    RootTransitions,
+    build_chained_episodes,
+    compute_root_transitions,
+    render_critic_caption,
+    strip_approach_grasp_suffix,
+    subtask_verb,
+)
+from lerobot.rl.flowdpg.modeling_critic import (
+    ActionCriticHead,
+    Flux3CriticTrunk,
+    Flux3TwinCritic,
+    ObsMemory,
+    ResidualActionStem,
+    StreamMod,
+    ValueHead,
+    expected_value,
+    hl_gauss_target,
+    q_lcb,
+    smooth_expectile_weights,
+    value_bin_centers,
+)
+from lerobot.rl.flowdpg.proposal import (
+    ActionProposalResult,
+    build_zero_pinned_sobolev_kernel,
+    clamp_physical_trajectory,
+    commands_to_normalized_anchor_chunk,
+    normalized_anchor_chunk_to_commands,
+    propose_improved_actions,
+)
+
+__all__ = [
+    "STAGE_RATES_DEFAULT",
+    "ActionCriticHead",
+    "ActionProposalResult",
+    "ChainedEpisode",
+    "DatasetSourceSpec",
+    "Flux3CriticConfig",
+    "Flux3CriticTrunk",
+    "Flux3TwinCritic",
+    "ObsMemory",
+    "ProposalConfig",
+    "ResidualActionStem",
+    "RootTransitions",
+    "StreamMod",
+    "ValueHead",
+    "build_chained_episodes",
+    "build_zero_pinned_sobolev_kernel",
+    "clamp_physical_trajectory",
+    "commands_to_normalized_anchor_chunk",
+    "compute_root_transitions",
+    "expected_value",
+    "hl_gauss_target",
+    "normalized_anchor_chunk_to_commands",
+    "propose_improved_actions",
+    "q_lcb",
+    "render_critic_caption",
+    "smooth_expectile_weights",
+    "strip_approach_grasp_suffix",
+    "subtask_verb",
+    "value_bin_centers",
+]

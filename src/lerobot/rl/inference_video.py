@@ -65,13 +65,9 @@ def write_reward_video(
     top_path, wrist_path, out_path = Path(top_path), Path(wrist_path), Path(out_path)
     if not rows or not top_path.is_file() or not wrist_path.is_file():
         return False
-    from lerobot.robots.rebot_b601_sim.rewards import TIME_PER_S, rescore_rows
+    from lerobot.robots.rebot_b601_sim.rewards import needs_rescore, rescore_rows
 
-    if (
-        "reach" not in rows[0]
-        or "place" not in rows[0]
-        or (TIME_PER_S == 0.0 and any(float(r.get("time", 0.0)) != 0.0 for r in rows))
-    ):
+    if needs_rescore(rows):
         rows = rescore_rows(rows, dt=1.0 / max(fps, 1))
     n_rows = len(rows)
     sums = {k: np.cumsum([float(r.get(k, 0.0)) for r in rows]) for k in (*_STAGE_TERMS, "reward")}
@@ -101,7 +97,7 @@ def write_reward_video(
                         (255, 215, 60)
                         if r.get("place", 0.0) > 0
                         else (60, 220, 90)
-                        if r.get("lift", 0.0) > 0
+                        if (r.get("lift", 0.0) > 0 or r.get("move", 0.0) > 0)
                         else (230, 200, 50)
                         if r.get("contact", 0.0) > 0
                         else (60, 175, 220)

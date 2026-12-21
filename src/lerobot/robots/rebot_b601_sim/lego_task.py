@@ -527,11 +527,15 @@ def lego_hold_scorer(placement: LegoPlacement) -> type[DenseScorer]:
                 self.yaw_err_at_min_deg = yaw_err_deg
                 self.brick_xy_at_min = list(self.brick_xy_end)
 
-            closeness = float(np.clip(1.0 - max(0.0, xy_err - HOLD_TARGET_TOL_M) / max(self.d0 - HOLD_TARGET_TOL_M, 0.01), 0.0, 1.0))
+            closeness = (
+                float(np.clip(1.0 - max(0.0, xy_err - HOLD_TARGET_TOL_M) / max(self.d0 - HOLD_TARGET_TOL_M, 0.01), 0.0, 1.0))
+                if (contact or xy_err <= AT_TARGET_XY_M)
+                else 0.0
+            )
             self.progress = {"at_target": closeness}
             self.frozen = False
 
-            if xy_err <= HOLD_TARGET_TOL_M:
+            if contact and xy_err <= HOLD_TARGET_TOL_M:
                 if self.dwell_since is None:
                     self.dwell_since = t
             else:
