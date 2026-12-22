@@ -19,6 +19,8 @@ class DatasetSourceSpec:
     root: str
     weight: float = 1.0
     normalization_source: bool = False
+    media_root: str | None = None
+    train_v: bool = True
 
 
 @dataclass
@@ -150,6 +152,7 @@ class Flux3CriticConfig:
     # --- MDP & Reward ---
     discount_per_sec: float = 0.96
     v_fail: float = -1.00
+    v_wrong: float = -0.65
     reward_mode: str = "stage_graded"
     max_retry_gap_frames: int = 90
 

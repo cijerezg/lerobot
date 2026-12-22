@@ -215,7 +215,15 @@ def compute_critic_microbatch_loss(
         exp_weights = smooth_expectile_weights(q_bar, v_pred, cfg.expectile_tau, cfg.expectile_smooth_delta)
 
     v_ce = F.cross_entropy(v_logits.float(), v_target_dist, reduction="none")
-    loss_v = (exp_weights * v_ce).mean() / max(float(exp_weights.mean().item()), 1.0e-6)
+    tv_mask = batch.get("train_v_mask")
+    if tv_mask is not None:
+        if bool(tv_mask.any()):
+            ew_sub = exp_weights[tv_mask]
+            loss_v = (ew_sub * v_ce[tv_mask]).mean() / max(float(ew_sub.mean().item()), 1.0e-6)
+        else:
+            loss_v = v_logits.float().sum() * 0.0
+    else:
+        loss_v = (exp_weights * v_ce).mean() / max(float(exp_weights.mean().item()), 1.0e-6)
 
     # 4. Optional 25% in-state half-speed time-dilation counterfactuals (reuses obs_mem[dil_slots]!)
     loss_dilated = torch.zeros((), device=dev, dtype=torch.float32)
@@ -326,6 +334,12 @@ def compute_critic_microbatch_loss(
             if q_std > 1e-6 and g_std > 1e-6:
                 corr_rtg = float(((qf - qf.mean()) * (gf - gf.mean())).mean().item() / (q_std * g_std))
 
+        w_flag = batch.get("wrong_subtask_mask")
+        q_wrong_gap = (
+            float((q_min[~w_flag].mean() - q_min[w_flag].mean()).item())
+            if (w_flag is not None and bool(w_flag.any() and (~w_flag).any()))
+            else float("nan")
+        )
         m_flag = batch["annot_mistake"]
         q_flag = batch["annot_quality_high"]
         q_clean_gap = (
@@ -365,6 +379,8 @@ def compute_critic_microbatch_loss(
         metrics["heldout/q_clean_minus_mistake"] = q_clean_gap
     if not math.isnan(q_qual_gap):
         metrics["heldout/q_quality_high_minus_std"] = q_qual_gap
+    if not math.isnan(q_wrong_gap):
+        metrics["critic/q_real_minus_wrong_subtask"] = q_wrong_gap
 
     return total_loss, metrics
 

@@ -318,31 +318,70 @@ def test_motion_oracle_keys_and_rig_depth_history_injection():
     assert console.motion_enabled is True
     assert shared.subtask_metadata_snapshot() == {"motion": "neutral"}
 
-    # Hold w (+FB), d (-LR = right), q (-UD = down) -> "forward + right + down"
-    console._on_press(SimpleNamespace(char="w"))
-    console._on_press(SimpleNamespace(char="d"))
-    console._on_press(SimpleNamespace(char="q"))
+    # Latched WASD + Q/E per-axis keys:
+    #   LR: a=left (+1),    d=right (-1),    z=neutral (0)
+    #   FB: w=forward (+1), s=backward (-1), x=neutral (0)
+    #   UD: q=up (+1),      e=down (-1),     c=neutral (0)
+    #   v = all-axes neutral (0, 0, 0)
+    console._on_press(SimpleNamespace(char="w"))  # +FB (forward)
+    console._on_press(SimpleNamespace(char="d"))  # -LR (right)
+    console._on_press(SimpleNamespace(char="e"))  # -UD (down)
     assert shared.subtask_metadata_snapshot()["motion"] == "forward + right + down"
 
-    # OS key-repeat on held key is idempotent
+    # OS key-repeat (and lacking on_release) keeps the latched state steady without neutral flicker
     console._on_press(SimpleNamespace(char="w"))
+    assert not hasattr(console, "_on_release")
     assert shared.subtask_metadata_snapshot()["motion"] == "forward + right + down"
     md_live = format_subtask_markdown(subtask_hud_snapshot(shared), home_entry=console.home)
     assert "[motion: forward + right + down]" in md_live
-    assert "`[w/s a/d e/q x]` motion" in md_live
+    assert "`[a/d/z w/s/x q/e/c v]` motion" in md_live
+    assert "LR (`a/d/z`): **right**" in md_live
+    assert "FB (`w/s/x`): **forward**" in md_live
+    assert "UD (`q/e/c`): **down**" in md_live
     assert "[HOME]" not in md_live  # live motion change must NOT masquerade as home override!
 
-    # Releasing keys updates live axes; releasing all returns to neutral
-    console._on_release(SimpleNamespace(char="d"))
+    # Flipping or zeroing individual axis channels leaves the other axes latched
+    console._on_press(SimpleNamespace(char="a"))  # LR -> +1 (left)
+    assert shared.subtask_metadata_snapshot()["motion"] == "forward + left + down"
+    console._on_press(SimpleNamespace(char="z"))  # LR -> 0 (LR neutral)
     assert shared.subtask_metadata_snapshot()["motion"] == "forward + down"
-    console._on_release(SimpleNamespace(char="w"))
-    console._on_release(SimpleNamespace(char="q"))
+    console._on_press(SimpleNamespace(char="s"))  # FB -> -1 (backward)
+    console._on_press(SimpleNamespace(char="q"))  # UD -> +1 (up)
+    assert shared.subtask_metadata_snapshot()["motion"] == "backward + up"
+    console._on_press(SimpleNamespace(char="x"))  # FB -> 0 (FB neutral)
+    assert shared.subtask_metadata_snapshot()["motion"] == "up"
+    console._on_press(SimpleNamespace(char="c"))  # UD -> 0 (UD neutral)
     assert shared.subtask_metadata_snapshot()["motion"] == "neutral"
 
-    # x clears any held keys and resets to neutral
+    # v zeros all three axes in one tap
+    console._on_press(SimpleNamespace(char="a"))
     console._on_press(SimpleNamespace(char="w"))
-    assert shared.subtask_metadata_snapshot()["motion"] == "forward"
-    console._on_press(SimpleNamespace(char="x"))
+    console._on_press(SimpleNamespace(char="e"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "forward + left + down"
+    console._on_press(SimpleNamespace(char="v"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "neutral"
+
+    # Subtask transitions (n / b / r) and episode reset clear latched motion back to step default ("neutral")
+    console._on_press(SimpleNamespace(char="a"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "left"
+    console._on_press(SimpleNamespace(char="n"))
+    assert shared.subtask_snapshot()[0] == "push in white 2x6"
+    assert shared.subtask_metadata_snapshot()["motion"] == "neutral"
+
+    console._on_press(SimpleNamespace(char="e"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "down"
+    console._on_press(SimpleNamespace(char="r"))
+    assert shared.subtask_snapshot()[0] == "return home"
+    assert shared.subtask_metadata_snapshot()["motion"] == "neutral"
+
+    console._on_press(SimpleNamespace(char="q"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "up"
+    console._on_press(SimpleNamespace(char="b"))
+    assert shared.subtask_snapshot()[0] == "approach white 2x6 along long side"
+    assert shared.subtask_metadata_snapshot()["motion"] == "neutral"
+
+    console._on_press(SimpleNamespace(char="d"))
+    shared.clear_subtask_state()
     assert shared.subtask_metadata_snapshot()["motion"] == "neutral"
 
     # Programmatic LLM oracle hooks on RTCSharedState

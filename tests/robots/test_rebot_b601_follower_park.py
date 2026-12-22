@@ -262,7 +262,11 @@ def test_park_callback_rate_and_sent_actions(monkeypatch, fps):
     robot = _robot(monkeypatch, moves=True)
     seen = []
     robot.park(on_step=seen.append, fps=fps)
-    ramp_ticks = math.ceil(fps * 90 / robot.config.park_deg_per_s)  # the shoulder's 90 deg
+    ramp_ticks = max(
+        math.ceil(fps * 90 / robot.config.park_deg_per_s),
+        math.ceil(fps * 120 / robot.config.park_elbow_deg_per_s)
+        + math.ceil(fps * abs(robot.config.park_wrist_bend_deg) / robot.config.park_deg_per_s),
+    )
     assert len(seen) == ramp_ticks + math.ceil(fps * module._PARK_SETTLE_CHECK_SEC)
     for name, motor in robot.motors.items():
         assert [action[f"{name}.pos"] for action in seen] == pytest.approx(motor.sent[1:])

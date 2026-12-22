@@ -105,11 +105,27 @@ With $\gamma_{\text{sec}} = 0.96$ ($\gamma = 0.96^{1/30} \approx 0.99864$, $\gam
 $$r_t = \text{rate}(t) \cdot (1 - \gamma)$$
 - **Stalling at $-1.00/\text{s}$ forever:** $\sum_{k=0}^\infty \gamma^k (-1.00)(1 - \gamma) = \mathbf{-1.0000}$.
 - **Success (`placed == True`):** Absorbing terminal value **$V_{\text{success}} = \mathbf{0.0000}$** (negative clock stops).
-- **Give-Up Failure (`placed == False`):** Terminal value **$V_{\text{fail}} = \mathbf{-1.0000}$** (exact fixed point of never finishing—giving up at $t = 1\text{ s}$ or $t = 25\text{ s}$ both yield $-1.00$, whereas finishing yields `-0.34` clean or `-0.68` with retry, eliminating early-quit shortcuts).
+- **Give-Up Failure (`placed == False`, physical drop/stall):** Terminal value **$V_{\text{fail}} = \mathbf{-1.0000}$** (exact fixed point of never finishing—giving up at $t = 1\text{ s}$ or $t = 25\text{ s}$ both yield $-1.00$, whereas finishing yields `-0.34` clean or `-0.68` with retry, eliminating early-quit shortcuts).
+- **Wrong-Subtask Soft Failure (`outcome in {"wrong_target", "wrong_piece"}`):** Terminal value **$V_{\text{wrong}} = \mathbf{-0.6500}$** (softer than $-1.00$ because the brick remains intact on the board/table and costs ~one recovery cycle rather than an unrecoverable drop/stall, while staying strictly below recovery successes `-0.55 -> 0.00`).
 - **60-frame Chunk Target ($n_t = \min(60, T_{\text{end}} - t)$, $R_t = \sum_{k=0}^{n_t - 1} \gamma^k r_{t+k}$):**
   - Interior ($t + 60 < T_{\text{end}}$): $y_Q = R_t + 0.9216\,\bar{V}_{\bar{\psi}}(s_{t+60})$ (using frame $(t+60)$'s updated subtask caption).
   - Terminal success: $y_Q = R_t + 0.00$.
+  - Terminal wrong-subtask soft failure: $y_Q = R_t + \gamma^{n_t}(-0.65)$.
   - Terminal give-up failure: $y_Q = R_t + \gamma^{n_t}(-1.00)$.
+
+### 3.3 Subtask as Bearer of Truth: Deterministic Expanded Roots (`annotation/rebot/build_counterfactual_roots.py`)
+
+To prevent the critic from scoring physically clean insertions high while ignoring the requested coordinates `(x1, y1)-(x2, y2)` or piece identity, we expand each annotated Lego root into **static, hardlinked LeRobot roots** (0 extra bytes of video/depth, 100% shared `VideoVAE` and wrist-depth memmaps via `parent_root` in `meta/counterfactual_manifest.json`):
+1. **Dual Inference Rollout Views (`-annotated-actual-v1` & `-annotated-goal-v1`):**
+   - `actual`: hindsight physical truth (wrong-spot insertions that interlock cleanly become `placed = True` `0.00` under their *actual* landed `(x, y)` coordinates).
+   - `goal`: original commanded prompt from `meta/online_labels.parquet` (wrong-spot insertions fail at the end of `move` with `outcome = "wrong_target"` $\to V_{\text{wrong}} = -0.65$; wrong-piece pickups fail at the end of `grasp` with `outcome = "wrong_piece"` $\to V_{\text{wrong}} = -0.65$; physical misses/drops keep `V_fail = -1.00`).
+2. **2x Board-Occupancy-Verified Coordinate Swaps (`-cf-coord1-v1`, `-cf-coord2-v1`):**
+   - Reconstructs live `16 x 8` board occupancy per recording episode and picks 2 distinct, physically unoccupied target boxes matching the brick's exact footprint (`>= 4.0` studs from actual placement, `>= 3.5` studs apart).
+   - Preserves `approach -> grasp -> move <piece> to (x', y')` and terminates the sequence in `wrong_target` (`-0.65`) right at the end of `move`.
+3. **Visible-Distractor Piece Swaps (`-cf-piece-v1`):**
+   - Only swaps `approach`/`grasp` to a distinct piece picked from the table in a **later** sub-episode of the same recording episode (guaranteeing both bricks are simultaneously visible in the scene) and terminates in `wrong_piece` (`-0.65`) right at the end of `grasp`.
+4. **IQL $V_\psi$ Protection (`train_v: false` on synthetic counterfactual sources):**
+   - Counterfactual sources supervise **`trunk + Q` ($L_Q$)** only and are masked out of $L_V$, keeping $V_\psi(s_t, c)$ calibrated to real attempts so wrong-subtask actions produce sharp negative advantages $A(s_t, c', a_{\text{wrong}}) = Q - V < 0$.
 
 ---
 

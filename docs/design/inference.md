@@ -190,7 +190,7 @@ dark-shirt reach), `8998:9` (ep2 shirt reach vs ep0 socks at the rest pose), `81
 - **Park on disconnect.** `RebotB601Follower.disconnect()` = freeze (present pose
   re-sent as the target, cancelling any in-flight sweep) -> linear descent to
   `park_pose` (default: calibration zero = sit-down, gripper closed) at
-  `park_deg_per_s` (15), the elbow at `park_elbow_deg_per_s` (30) so it lands first, with
+  `park_deg_per_s` (15), the elbow at `park_elbow_deg_per_s` (20) so it lands first, with
   `wrist_flex` going to `park_wrist_bend_deg` (-27, an L) on the elbow's clock and
   straightening over the rest (`park_ramp`; the manual park in tidy-up-v1 2026-11-25, easy
   on the cable; without the bend the leading elbow puts the tip on the table in the sim) -> settle: arrival re-checked every 0.5 s for up to 5 s (the

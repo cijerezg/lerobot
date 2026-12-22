@@ -48,18 +48,23 @@ HOME_KEY = "r"
 FREEZE_KEY = "f"
 MODEL_KEYS = {"o": 0, "p": 1}  # resident checkpoint to run; accepted only while frozen
 _INDEX_TO_MODEL_KEY = {v: k for k, v in MODEL_KEYS.items()}
-# Live 3D motion oracle keys (active when caption_include_motion=True, hold-to-steer):
-# Hold w/s = forward/backward (FB), a/d = left/right (LR), e/q = up/down (UD); release -> neutral.
-# x = emergency neutral reset (clears any held keys).
-MOTION_STEP_KEYS: dict[str, tuple[int, int]] = {
-    "w": (0, 1),
-    "s": (0, -1),
+# Live 3D motion oracle keys (active when caption_include_motion=True, tap-to-latch per axis):
+#   LR (axis 1): a = left (+1),    d = right (-1),    z = LR neutral (0)
+#   FB (axis 0): w = forward (+1), s = backward (-1), x = FB neutral (0)
+#   UD (axis 2): q = up (+1),      e = down (-1),     c = UD neutral (0)
+#   v = all-axes neutral (0, 0, 0). Subtask transitions (n/b/r) reset to the step's default motion.
+MOTION_AXIS_KEYS: dict[str, tuple[int, int]] = {
     "a": (1, 1),
     "d": (1, -1),
-    "e": (2, 1),
-    "q": (2, -1),
+    "z": (1, 0),
+    "w": (0, 1),
+    "s": (0, -1),
+    "x": (0, 0),
+    "q": (2, 1),
+    "e": (2, -1),
+    "c": (2, 0),
 }
-MOTION_NEUTRAL_KEY = "x"
+MOTION_ALL_NEUTRAL_KEY = "v"
 _PHRASE_TO_AXES: dict[str, tuple[int, int, int]] = {
     motion_phrase((fb, lr, ud)): (fb, lr, ud) for fb in (-1, 0, 1) for lr in (-1, 0, 1) for ud in (-1, 0, 1)
 }
@@ -91,13 +96,12 @@ class SubtaskConsole:
                 logger.info("[SUBTASK] %r is not in the checkpoint vocabulary; logs subtask_index -1.", text)
         self.home = indexed[-1]
         self.motion_enabled = any("motion" in entry[2] for entry in indexed)
-        self._held_motion_keys: set[str] = set()
         shared_state.set_subtask_script(indexed[:-1])
 
     def start(self) -> None:
         from pynput import keyboard
 
-        self.listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
+        self.listener = keyboard.Listener(on_press=self._on_press)
         self.listener.start()
         steps = "\n".join(
             f"  {i + 1}. {_describe(entry)}" for i, entry in enumerate(self.shared_state.subtask_script)
@@ -111,6 +115,12 @@ class SubtaskConsole:
             FREEZE_KEY,
             steps,
         )
+        if self.motion_enabled:
+            logger.info(
+                "[MOTION] Latched 3-axis keys active: [a/d/z] left/right/neutral, [w/s/x] forward/backward/neutral, "
+                "[q/e/c] up/down/neutral, [%s] all neutral (resets on n/b/r).",
+                MOTION_ALL_NEUTRAL_KEY,
+            )
         names = self.shared_state.policy_names
         if len(names) > 1:
             logger.info(
@@ -138,35 +148,20 @@ class SubtaskConsole:
             logger.info("[FREEZE] %s", "freeze requested" if frozen else "unfreeze requested")
         elif char in MODEL_KEYS:
             logger.info("[MODEL] %s", self.shared_state.select_policy(MODEL_KEYS[char]))
-        elif self.motion_enabled and char == MOTION_NEUTRAL_KEY:
-            self._held_motion_keys.clear()
+        elif self.motion_enabled and isinstance(char, str) and char.lower() == MOTION_ALL_NEUTRAL_KEY:
+            prev = self.shared_state.subtask_metadata_snapshot().get("motion", "neutral")
             phrase = self.shared_state.set_motion_axes(0, 0, 0)
-            logger.info("[MOTION] %s", phrase)
-        elif self.motion_enabled and isinstance(char, str) and char.lower() in MOTION_STEP_KEYS:
-            k = char.lower()
-            if k not in self._held_motion_keys:
-                self._held_motion_keys.add(k)
-                self._apply_held_motion()
-
-    def _on_release(self, key) -> None:
-        if not self.motion_enabled:
-            return
-        char = getattr(key, "char", None)
-        if isinstance(char, str) and char.lower() in MOTION_STEP_KEYS:
-            k = char.lower()
-            if k in self._held_motion_keys:
-                self._held_motion_keys.discard(k)
-                self._apply_held_motion()
-
-    def _apply_held_motion(self) -> None:
-        axes = [0, 0, 0]
-        for k in self._held_motion_keys:
-            axis, delta = MOTION_STEP_KEYS[k]
-            axes[axis] = max(-1, min(1, axes[axis] + delta))
-        prev = self.shared_state.subtask_metadata_snapshot().get("motion", "neutral")
-        phrase = self.shared_state.set_motion_axes(axes[0], axes[1], axes[2])
-        if phrase != prev:
-            logger.info("[MOTION] %s", phrase)
+            if phrase != prev:
+                logger.info("[MOTION] %s", phrase)
+        elif self.motion_enabled and isinstance(char, str) and char.lower() in MOTION_AXIS_KEYS:
+            axis, sign = MOTION_AXIS_KEYS[char.lower()]
+            prev = self.shared_state.subtask_metadata_snapshot().get("motion", "neutral")
+            fb, lr, ud = _PHRASE_TO_AXES.get(prev, (0, 0, 0))
+            axes = [fb, lr, ud]
+            axes[axis] = sign
+            phrase = self.shared_state.set_motion_axes(axes[0], axes[1], axes[2])
+            if phrase != prev:
+                logger.info("[MOTION] %s", phrase)
 
     def _move(self, delta: int) -> None:
         cursor = self.shared_state.advance_subtask(delta)
@@ -315,6 +310,16 @@ def format_subtask_markdown(snapshot: tuple, home_entry: tuple | None = None) ->
         nav.append(f"- **Home (`r`):** {home_desc}")
         lines.append("\n".join(nav))
 
+    if "motion" in current_meta:
+        fb, lr, ud = _PHRASE_TO_AXES.get(str(current_meta["motion"]), (0, 0, 0))
+        lr_lbl = "**left**" if lr > 0 else ("**right**" if lr < 0 else "neutral")
+        fb_lbl = "**forward**" if fb > 0 else ("**backward**" if fb < 0 else "neutral")
+        ud_lbl = "**up**" if ud > 0 else ("**down**" if ud < 0 else "neutral")
+        lines.append(
+            f"**Motion:** `{current_meta['motion']}` — "
+            f"LR (`a/d/z`): {lr_lbl} · FB (`w/s/x`): {fb_lbl} · UD (`q/e/c`): {ud_lbl} · `[v]` all neutral"
+        )
+
     lines.append("---")
     checklist = ["**Script**"]
     for i, entry in enumerate(script):
@@ -331,7 +336,7 @@ def format_subtask_markdown(snapshot: tuple, home_entry: tuple | None = None) ->
     lines.append("---")
     legend = "`[n]` next · `[b]` back · `[r]` home · `[f]` freeze"
     if "motion" in current_meta:
-        legend += " · `[w/s a/d e/q x]` motion"
+        legend += " · `[a/d/z w/s/x q/e/c v]` motion"
     if len(policy_names) > 1:
         legend += " · `[o/p]` swap model"
     lines.append(legend)

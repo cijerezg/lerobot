@@ -98,6 +98,17 @@ def _normalize_piece_name(piece: str) -> str:
     return _SUFFIX_RE.sub("", piece.strip()).strip()
 
 
+_WRONG_SUBTASK_OUTCOMES = frozenset({"wrong_target", "wrong_piece", "wrong_subtask"})
+
+
+def _is_wrong_subtask_row(row: dict) -> bool:
+    outcome = str(row.get("outcome", "")).strip()
+    if outcome in _WRONG_SUBTASK_OUTCOMES:
+        return True
+    mtypes = {t.strip() for t in str(row.get("mistake_types", "")).split(",") if t.strip()}
+    return bool(mtypes & _WRONG_SUBTASK_OUTCOMES)
+
+
 @dataclass(frozen=True)
 class ChainedEpisode:
     root_name: str
@@ -112,6 +123,8 @@ class ChainedEpisode:
     truncated: bool
     had_mistake_annot: bool  # strictly for held-out audit reporting
     mistake_types_annot: str  # strictly for held-out audit reporting
+    wrong_subtask: bool = False
+    first_swapped_index: int | None = None
 
     @property
     def num_frames(self) -> int:
@@ -127,6 +140,8 @@ class ChainedEpisode:
             return "truncated"
         if self.placed:
             return "recovery_success" if (self.num_attempts > 1 or self.had_mistake_annot) else "clean_success"
+        if self.wrong_subtask:
+            return "wrong_subtask_failure"
         return "give_up_failure"
 
 
@@ -139,6 +154,7 @@ class RootTransitions:
     discount_per_sec: float
     gamma_frame: float
     v_fail: float
+    v_wrong: float
     reward_mode: RewardMode
     episodes: list[ChainedEpisode]
     # Per-frame arrays of length ``num_frames``:
@@ -256,7 +272,8 @@ def build_chained_episodes(
             prev = groups[-1][-1]
             gap = int(u["from_index"]) - int(prev["to_index"])
             same_piece = _normalize_piece_name(str(u["piece"])) == _normalize_piece_name(str(prev["piece"]))
-            if (not bool(prev["placed"])) and same_piece and 0 <= gap <= max_retry_gap_frames:
+            either_wrong = _is_wrong_subtask_row(prev) or _is_wrong_subtask_row(u)
+            if (not either_wrong) and (not bool(prev["placed"])) and same_piece and 0 <= gap <= max_retry_gap_frames:
                 groups[-1].append(u)
             else:
                 groups.append([u])
@@ -267,11 +284,14 @@ def build_chained_episodes(
             f_lo = int(grp[0]["from_index"])
             f_hi = int(grp[-1]["to_index"])
             placed = bool(grp[-1]["placed"])
+            wrong_subtask = (not placed) and any(_is_wrong_subtask_row(u) for u in grp)
+            raw_fsi = grp[-1].get("first_swapped_index", None)
+            first_swapped_idx = int(raw_fsi) if (raw_fsi is not None and not pd.isna(raw_fsi) and int(raw_fsi) >= 0) else None
             all_mtypes = ", ".join(str(u.get("mistake_types", "")).strip() for u in grp if str(u.get("mistake_types", "")).strip())
             had_mistake = any(bool(u.get("had_mistake", False)) for u in grp) and (placed or bool(all_mtypes))
             # Check for non-failure truncations on unplaced units without recorded mistake_types:
             truncated = False
-            if not placed and not all_mtypes:
+            if not placed and not wrong_subtask and not all_mtypes:
                 if f_hi >= rec_end:
                     # Recording file ended mid-attempt (e.g. val ep=0 [2748:2937]).
                     truncated = True
@@ -305,6 +325,8 @@ def build_chained_episodes(
                     truncated=truncated,
                     had_mistake_annot=bool(all_mtypes) or (placed and any(bool(u.get("had_mistake", False)) for u in grp)),
                     mistake_types_annot=all_mtypes,
+                    wrong_subtask=wrong_subtask,
+                    first_swapped_index=first_swapped_idx,
                 )
             )
     return chained
@@ -317,6 +339,7 @@ def compute_root_transitions(
     fps: float = 30.0,
     discount_per_sec: float = 0.96,
     v_fail: float = -1.00,
+    v_wrong: float = -0.65,
     reward_mode: RewardMode = "stage_graded",
     stage_rates: dict[str, float] | None = None,
     max_retry_gap_frames: int = 90,
@@ -419,8 +442,9 @@ def compute_root_transitions(
             frame_reward[t] = float(r_sec * one_minus_gamma)
 
         # Exact empirical return-to-go G_t on non-truncated episodes.
+        ep_term_fail = float(v_wrong) if ep.wrong_subtask else float(v_fail)
         if not ep.truncated:
-            g_acc = 0.0 if ep.placed else float(v_fail)
+            g_acc = 0.0 if ep.placed else ep_term_fail
             for t in range(hi - 1, lo - 1, -1):
                 g_acc = float(frame_reward[t]) + gamma * g_acc
                 return_to_go[t] = g_acc
@@ -451,11 +475,16 @@ def compute_root_transitions(
                 if ep.truncated:
                     valid_anchor[t] = False
                     continue
+                if ep.wrong_subtask and ep.first_swapped_index is not None and t < ep.first_swapped_index:
+                    # Chunk starts before the swapped subtask caption begins AND hits terminal failure without
+                    # bootstrapping through the swapped caption; omit so identical pre-swap captions stay consistent.
+                    valid_anchor[t] = False
+                    continue
                 valid_anchor[t] = True
                 chunk_valid_steps[t] = rem
                 chunk_return[t] = float(np.dot(gamma_powers[:rem], ep_r[rel_t : rel_t + rem]))
                 bootstrap[t] = 0.0
-                terminal_value[t] = 0.0 if ep.placed else float((gamma ** rem) * v_fail)
+                terminal_value[t] = 0.0 if ep.placed else float((gamma ** rem) * ep_term_fail)
                 next_index[t] = t
                 is_terminal[t] = True
 
@@ -484,6 +513,7 @@ def compute_root_transitions(
         discount_per_sec=discount_per_sec,
         gamma_frame=gamma,
         v_fail=v_fail,
+        v_wrong=v_wrong,
         reward_mode=reward_mode,
         episodes=episodes,
         episode_id=episode_id,

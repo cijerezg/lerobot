@@ -12,6 +12,7 @@ columns at ``t + 60``) with a fast, zero-copy sampler over:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,21 @@ class PreparedRootData:
     depth_orig_hw: tuple[int, int] | None
     vae_mmap: np.memmap  # (N, 96, H_lat, W_lat) uint16 (bf16 bits)
     valid_indices: np.ndarray  # (N_valid,) int32 valid TD anchors
+    train_v: bool = True
+
+
+def _resolve_media_root(root_path: Path, explicit_media_root: str | None) -> Path:
+    if explicit_media_root:
+        return Path(explicit_media_root)
+    cf_manifest = root_path / "meta" / "counterfactual_manifest.json"
+    if cf_manifest.is_file():
+        try:
+            parent = json.loads(cf_manifest.read_text()).get("parent_root")
+            if parent and Path(parent).is_dir():
+                return Path(parent)
+        except Exception:
+            pass
+    return root_path
 
 
 class _DepthCfgShim:
@@ -147,60 +163,93 @@ class ChainedCriticDataset:
 
         prepared: list[PreparedRootData] = []
         depth_shim = _DepthCfgShim(cfg)
+        shared_media_cache: dict[
+            str,
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray | None,
+                np.memmap | None,
+                tuple[int, int] | None,
+                np.memmap,
+            ],
+        ] = {}
 
         for spec in sources:
             root_path = Path(spec.root)
+            media_path = _resolve_media_root(root_path, spec.media_root)
+            media_key = str(media_path.resolve())
             tr = compute_root_transitions(
                 root_path,
                 chunk_size=cfg.chunk_size,
                 fps=cfg.fps,
                 discount_per_sec=cfg.discount_per_sec,
                 v_fail=cfg.v_fail,
+                v_wrong=cfg.v_wrong,
                 reward_mode=cfg.reward_mode,  # type: ignore[arg-type]
                 max_retry_gap_frames=cfg.max_retry_gap_frames,
             )
-            frames_df = windows.read_frames(root_path, include_velocity=cfg.include_velocity)
-            st_raw = windows.states(frames_df, include_velocity=cfg.include_velocity)  # (N, 14 or 21)
-            cmd_raw = np.stack(frames_df[ACTION]).astype(np.float32)  # (N, 7)
 
-            st_win = windows.windows(st_raw, frames_df, cfg.obs_offsets_frames)  # (N, H_obs, D_state)
-            st_win_norm = np.clip(
-                2.0 * (st_win - st_q01[None, None, :]) / st_span[None, None, :] - 1.0,
-                -float(cfg.normalization_clip),
-                float(cfg.normalization_clip),
-            ).astype(np.float32)
-
-            idx_all = np.arange(tr.num_frames, dtype=np.int32)[:, None]
-            img_offs = np.asarray(cfg.image_offsets_frames, dtype=np.int32)[None, :]
-            img_snaps = np.clip(
-                idx_all + img_offs,
-                tr.recording_ep_start[:, None],
-                tr.recording_ep_end[:, None],
-            ).astype(np.int32)
-
-            depth_mmap, depth_rows, depth_orig_hw = None, None, None
-            if cfg.use_wrist_depth:
-                depth_mmap, frame_to_row, depth_orig_hw = load_or_build_root_depth_frames_cache(
-                    root_path,
-                    depth_shim,
-                    cache_dir=cfg.wrist_depth_cache_dir,
-                )
-                depth_rows = depth_window_rows(
-                    frame_to_row,
-                    tr.recording_episode.astype(np.int64),
-                    cfg.wrist_depth_offsets_frames,
-                )
-
-            if vae_Override_map is not None and str(root_path) in vae_Override_map:
-                vae_mmap = vae_Override_map[str(root_path)]
+            cached_media = shared_media_cache.get(media_key)
+            if cached_media is not None and cached_media[0].shape[0] == tr.num_frames:
+                st_raw, cmd_raw, st_win_norm, img_snaps, depth_rows, depth_mmap, depth_orig_hw, vae_mmap = cached_media
             else:
-                vae_mmap, _ = load_or_build_root_vae_latents(
-                    root_path,
-                    tr.num_frames,
-                    cfg,
-                    vae=vae,
-                    device=device,
-                    require_existing=require_existing_vae_cache,
+                frames_df = windows.read_frames(media_path, include_velocity=cfg.include_velocity)
+                st_raw = windows.states(frames_df, include_velocity=cfg.include_velocity)  # (N, 14 or 21)
+                cmd_raw = np.stack(frames_df[ACTION]).astype(np.float32)  # (N, 7)
+
+                st_win = windows.windows(st_raw, frames_df, cfg.obs_offsets_frames)  # (N, H_obs, D_state)
+                st_win_norm = np.clip(
+                    2.0 * (st_win - st_q01[None, None, :]) / st_span[None, None, :] - 1.0,
+                    -float(cfg.normalization_clip),
+                    float(cfg.normalization_clip),
+                ).astype(np.float32)
+
+                idx_all = np.arange(tr.num_frames, dtype=np.int32)[:, None]
+                img_offs = np.asarray(cfg.image_offsets_frames, dtype=np.int32)[None, :]
+                img_snaps = np.clip(
+                    idx_all + img_offs,
+                    tr.recording_ep_start[:, None],
+                    tr.recording_ep_end[:, None],
+                ).astype(np.int32)
+
+                depth_mmap, depth_rows, depth_orig_hw = None, None, None
+                if cfg.use_wrist_depth:
+                    depth_mmap, frame_to_row, depth_orig_hw = load_or_build_root_depth_frames_cache(
+                        media_path,
+                        depth_shim,
+                        cache_dir=cfg.wrist_depth_cache_dir,
+                    )
+                    depth_rows = depth_window_rows(
+                        frame_to_row,
+                        tr.recording_episode.astype(np.int64),
+                        cfg.wrist_depth_offsets_frames,
+                    )
+
+                if vae_Override_map is not None and str(root_path) in vae_Override_map:
+                    vae_mmap = vae_Override_map[str(root_path)]
+                elif vae_Override_map is not None and str(media_path) in vae_Override_map:
+                    vae_mmap = vae_Override_map[str(media_path)]
+                else:
+                    vae_mmap, _ = load_or_build_root_vae_latents(
+                        media_path,
+                        tr.num_frames,
+                        cfg,
+                        vae=vae,
+                        device=device,
+                        require_existing=require_existing_vae_cache,
+                    )
+                shared_media_cache[media_key] = (
+                    st_raw,
+                    cmd_raw,
+                    st_win_norm,
+                    img_snaps,
+                    depth_rows,
+                    depth_mmap,
+                    depth_orig_hw,
+                    vae_mmap,
                 )
 
             valid_indices = np.flatnonzero(tr.valid_anchor).astype(np.int32)
@@ -208,14 +257,21 @@ class ChainedCriticDataset:
                 raise ValueError(f"Root {root_path} has zero valid chained-episode anchors")
 
             logger.info(
-                "[ChainedCriticDataset] %s: %d/%d valid anchors (%d episodes: %s)",
+                "[ChainedCriticDataset] %s (train_v=%s): %d/%d valid anchors (%d episodes: %s)",
                 spec.name,
+                spec.train_v,
                 len(valid_indices),
                 tr.num_frames,
                 len(tr.episodes),
                 {
                     cat: sum(1 for e in tr.episodes if e.category == cat)
-                    for cat in ("clean_success", "recovery_success", "give_up_failure", "truncated")
+                    for cat in (
+                        "clean_success",
+                        "recovery_success",
+                        "wrong_subtask_failure",
+                        "give_up_failure",
+                        "truncated",
+                    )
                 },
             )
             prepared.append(
@@ -232,6 +288,7 @@ class ChainedCriticDataset:
                     depth_orig_hw=depth_orig_hw,
                     vae_mmap=vae_mmap,
                     valid_indices=valid_indices,
+                    train_v=bool(spec.train_v),
                 )
             )
         return cls(prepared, cfg, normalization_stats)
@@ -359,6 +416,8 @@ class ChainedCriticDataset:
         rtg = np.empty(b, dtype=np.float32)
         annot_mistake = np.zeros(b, dtype=bool)
         annot_qual = np.zeros(b, dtype=bool)
+        train_v_mask = np.ones(b, dtype=bool)
+        wrong_subtask_mask = np.zeros(b, dtype=bool)
 
         interior_batch_slots: list[int] = []
         next_picks: list[tuple[int, int]] = []
@@ -395,6 +454,10 @@ class ChainedCriticDataset:
             rtg[i] = tr.return_to_go[f_idx]
             annot_mistake[i] = bool(tr.annot_mistake[f_idx])
             annot_qual[i] = bool(tr.annot_quality_high[f_idx])
+            train_v_mask[i] = bool(root.train_v)
+            ep_idx_f = int(tr.episode_id[f_idx])
+            if 0 <= ep_idx_f < len(tr.episodes):
+                wrong_subtask_mask[i] = bool(tr.episodes[ep_idx_f].wrong_subtask)
 
             if tr.bootstrap[f_idx] > 0.0:
                 interior_batch_slots.append(i)
@@ -475,6 +538,8 @@ class ChainedCriticDataset:
             "return_to_go": torch.from_numpy(rtg).to(dev),
             "annot_mistake": torch.from_numpy(annot_mistake).to(dev),
             "annot_quality_high": torch.from_numpy(annot_qual).to(dev),
+            "train_v_mask": torch.from_numpy(train_v_mask).to(dev),
+            "wrong_subtask_mask": torch.from_numpy(wrong_subtask_mask).to(dev),
             "interior_slots": torch.tensor(interior_batch_slots, dtype=torch.int64, device=dev),
             "next_captions": captions_next,
             "next_obs": obs_next,

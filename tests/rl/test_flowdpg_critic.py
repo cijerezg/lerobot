@@ -411,3 +411,63 @@ def test_shared_flux3_tinyflux_guardrails_intact() -> None:
     win_sig = inspect.signature(windows.normalization_stats).parameters
     assert "symmetric_deltas" in win_sig
     assert "first_step_from_state" in win_sig
+
+
+def test_train_v_mask_excludes_counterfactual_samples_from_v_head_gradient() -> None:
+    cfg = _tiny_critic_config(use_wrist_depth=False)
+    critic = Flux3TwinCritic(cfg)
+    critic.apply_permanent_freeze()
+
+    class _FakeCaptionCache(CaptionContextCache):
+        def encode_batch(self, captions: list[str], device: torch.device | str) -> dict[str, torch.Tensor]:
+            hid_dim = int(self.cfg.dit_config["hidden_size"])  # type: ignore[index]
+            t = torch.ones((len(captions), int(self.cfg.text_fixed_length), hid_dim), dtype=torch.float32, device=device)
+            return pack_text_context(t)
+
+    cap_cache = _FakeCaptionCache(cfg, dtype=torch.float32)
+    b = 3
+    obs_cur = {k: v for k, v in _dummy_obs_inputs(cfg, b).items() if not k.startswith("ctx")}
+    batch_cf_only = {
+        "captions": ["The task is to t. The current step is move a to (10, 0)-(11, 1)."] * b,
+        "obs": obs_cur,
+        "norm_actions": torch.randn((b, cfg.chunk_size, cfg.action_dim)),
+        "valid_steps": torch.tensor([4, 5, 6], dtype=torch.int64),
+        "chunk_return": torch.tensor([-0.03, -0.03, -0.03], dtype=torch.float32),
+        "bootstrap": torch.zeros(b, dtype=torch.float32),
+        "terminal_value": torch.full((b,), -0.64, dtype=torch.float32),
+        "return_to_go": torch.full((b,), -0.67, dtype=torch.float32),
+        "annot_mistake": torch.ones(b, dtype=torch.bool),
+        "annot_quality_high": torch.zeros(b, dtype=torch.bool),
+        "train_v_mask": torch.zeros(b, dtype=torch.bool),  # 100% counterfactual batch
+        "wrong_subtask_mask": torch.ones(b, dtype=torch.bool),
+        "interior_slots": torch.zeros(0, dtype=torch.int64),
+        "next_captions": [],
+        "next_obs": None,
+        "dilated": None,
+    }
+    loss, metrics = compute_critic_microbatch_loss(critic, batch_cf_only, cap_cache, cfg)
+    assert metrics["loss/v"] == 0.0
+    loss.backward()
+    for p in critic.v_head.parameters():
+        assert p.grad is None or float(p.grad.abs().max().item()) == 0.0
+    assert float(critic.q1_head.logits_out.weight.grad.abs().max().item()) > 0.0
+
+
+@pytest.mark.skipif(
+    not Path("outputs/data/rebot_teleop_2026-12-19-lego4-cut-v1-annotated-v1-cf-coord1-v1/meta/sub_episodes.parquet").is_file(),
+    reason="Counterfactual lego4 roots not built on disk",
+)
+def test_counterfactual_coord_and_piece_roots_bellman_and_soft_failure() -> None:
+    base = "outputs/data/rebot_teleop_2026-12-19-lego4-cut-v1-annotated-v1"
+    for suf in ("-cf-coord1-v1", "-cf-coord2-v1", "-cf-piece-v1"):
+        tr = compute_root_transitions(base + suf, v_fail=-1.00, v_wrong=-0.65)
+        assert len(tr.episodes) > 0
+        assert all(e.category == "wrong_subtask_failure" and e.wrong_subtask for e in tr.episodes)
+        fin = tr.valid_anchor & np.isfinite(tr.return_to_go)
+        g = tr.return_to_go[fin]
+        # Soft failure v_wrong=-0.65 keeps returns strictly softer than hard v_fail=-1.00
+        assert float(g.min()) > -0.90
+        assert float(g.max()) < -0.55
+        next_g = np.where(tr.bootstrap[fin] > 0.0, tr.return_to_go[tr.next_index[fin]], 0.0)
+        rhs = tr.chunk_return[fin] + tr.bootstrap[fin] * next_g + tr.terminal_value[fin]
+        assert float(np.max(np.abs(g - rhs))) < 1e-5

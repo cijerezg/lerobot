@@ -33,19 +33,28 @@ STAGE_NAMES = {
 }
 
 
-def _collect_roots_from_yaml(config_path: Path) -> tuple[list[tuple[str, Path]], Path | None]:
+def _collect_roots_from_yaml(config_path: Path) -> tuple[list[tuple[str, Path]], Path | None, float, float]:
     raw = yaml.safe_load(config_path.read_text())
-    sources = [(str(s["name"]), Path(s["root"])) for s in raw["dataset"]["sources"]]
+    src_list = raw["dataset"]["sources"] if "dataset" in raw and "sources" in raw["dataset"] else raw["sources"]
+    sources = [(str(s["name"]), Path(s["root"])) for s in src_list]
     val_path = Path(raw["val_dataset_path"]) if raw.get("val_dataset_path") else None
-    return sources, val_path
+    v_fail = float(raw.get("v_fail", -1.00))
+    v_wrong = float(raw.get("v_wrong", -0.65))
+    return sources, val_path, v_fail, v_wrong
 
 
 def _summarize_transitions(transitions_list: list[tuple[str, RootTransitions]]) -> dict:
     all_g = []
-    clean_g, mistake_g = [], []
+    clean_g, mistake_g, wrong_sub_g = [], [], []
     high_q_g, std_q_g = [], []
     stage_g: dict[int, list[float]] = {k: [] for k in STAGE_NAMES}
-    ep_counts = {"clean_success": 0, "recovery_success": 0, "give_up_failure": 0, "truncated": 0}
+    ep_counts = {
+        "clean_success": 0,
+        "recovery_success": 0,
+        "wrong_subtask_failure": 0,
+        "give_up_failure": 0,
+        "truncated": 0,
+    }
     bellman_max_err = 0.0
     total_valid = 0
     total_terminal = 0
@@ -88,7 +97,18 @@ def _summarize_transitions(transitions_list: list[tuple[str, RootTransitions]]) 
                 if sc_mask.any():
                     stage_g[sc].append(g_cur[sc_mask])
 
-        root_cats = {"clean_success": 0, "recovery_success": 0, "give_up_failure": 0, "truncated": 0}
+        root_cats = {
+            "clean_success": 0,
+            "recovery_success": 0,
+            "wrong_subtask_failure": 0,
+            "give_up_failure": 0,
+            "truncated": 0,
+        }
+        wrong_ep_ids = {ep.chained_index for ep in tr.episodes if ep.wrong_subtask}
+        if fin.any() and wrong_ep_ids:
+            w_mask = np.isin(tr.episode_id[fin], list(wrong_ep_ids))
+            if w_mask.any():
+                wrong_sub_g.append(tr.return_to_go[fin][w_mask])
         for ep in tr.episodes:
             ep_counts[ep.category] += 1
             root_cats[ep.category] += 1
@@ -104,6 +124,7 @@ def _summarize_transitions(transitions_list: list[tuple[str, RootTransitions]]) 
     g_cat = np.concatenate(all_g) if all_g else np.zeros(0, dtype=np.float32)
     clean_arr = np.concatenate(clean_g) if clean_g else np.zeros(0, dtype=np.float32)
     mistake_arr = np.concatenate(mistake_g) if mistake_g else np.zeros(0, dtype=np.float32)
+    wrong_sub_arr = np.concatenate(wrong_sub_g) if wrong_sub_g else np.zeros(0, dtype=np.float32)
     high_arr = np.concatenate(high_q_g) if high_q_g else np.zeros(0, dtype=np.float32)
     std_arr = np.concatenate(std_q_g) if std_q_g else np.zeros(0, dtype=np.float32)
 
@@ -133,7 +154,9 @@ def _summarize_transitions(transitions_list: list[tuple[str, RootTransitions]]) 
         "held_out_separations": {
             "clean_mean_G": _safe_mean(clean_arr),
             "mistake_mean_G": _safe_mean(mistake_arr),
+            "wrong_subtask_mean_G": _safe_mean(wrong_sub_arr),
             "clean_minus_mistake_G": _safe_diff(clean_arr, mistake_arr),
+            "clean_minus_wrong_subtask_G": _safe_diff(clean_arr, wrong_sub_arr),
             "quality_high_mean_G": _safe_mean(high_arr),
             "quality_std_mean_G": _safe_mean(std_arr),
             "quality_high_minus_std_G": _safe_diff(high_arr, std_arr),
@@ -247,13 +270,33 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("outputs/analysis/flowdpg_step1_audit"))
     args = ap.parse_args()
 
-    sources, val_path = _collect_roots_from_yaml(args.config)
+    sources, val_path, v_fail, v_wrong = _collect_roots_from_yaml(args.config)
     staged_train = [
-        (name, compute_root_transitions(root, chunk_size=args.chunk_size, discount_per_sec=args.discount_per_sec, reward_mode="stage_graded"))
+        (
+            name,
+            compute_root_transitions(
+                root,
+                chunk_size=args.chunk_size,
+                discount_per_sec=args.discount_per_sec,
+                v_fail=v_fail,
+                v_wrong=v_wrong,
+                reward_mode="stage_graded",
+            ),
+        )
         for name, root in sources
     ]
     uniform_train = [
-        (name, compute_root_transitions(root, chunk_size=args.chunk_size, discount_per_sec=args.discount_per_sec, reward_mode="uniform"))
+        (
+            name,
+            compute_root_transitions(
+                root,
+                chunk_size=args.chunk_size,
+                discount_per_sec=args.discount_per_sec,
+                v_fail=v_fail,
+                v_wrong=v_wrong,
+                reward_mode="uniform",
+            ),
+        )
         for name, root in sources
     ]
 
@@ -263,7 +306,12 @@ def main() -> None:
     val_summary = None
     if val_path is not None and val_path.exists():
         val_tr = compute_root_transitions(
-            val_path, chunk_size=args.chunk_size, discount_per_sec=args.discount_per_sec, reward_mode="stage_graded"
+            val_path,
+            chunk_size=args.chunk_size,
+            discount_per_sec=args.discount_per_sec,
+            v_fail=v_fail,
+            v_wrong=v_wrong,
+            reward_mode="stage_graded",
         )
         val_summary = _summarize_transitions([("val", val_tr)])
 

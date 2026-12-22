@@ -66,7 +66,7 @@ class RebotB601FollowerConfig:
         }
     )
     park_deg_per_s: float = 15.0
-    park_elbow_deg_per_s: float = 30.0
+    park_elbow_deg_per_s: float = 20.0
     park_wrist_bend_deg: float = -27.0
     park_gripper_deg_per_s: float = 120.0  # gripper closes on its own rate (motor cap 180 deg/s)
     park_tolerance_deg: float = 10.0
