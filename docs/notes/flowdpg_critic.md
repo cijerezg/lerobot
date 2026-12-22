@@ -124,8 +124,8 @@ To prevent the critic from scoring physically clean insertions high while ignori
    - Preserves `approach -> grasp -> move <piece> to (x', y')` and terminates the sequence in `wrong_target` (`-0.65`) right at the end of `move`.
 3. **Visible-Distractor Piece Swaps (`-cf-piece-v1`):**
    - Only swaps `approach`/`grasp` to a distinct piece picked from the table in a **later** sub-episode of the same recording episode (guaranteeing both bricks are simultaneously visible in the scene) and terminates in `wrong_piece` (`-0.65`) right at the end of `grasp`.
-4. **IQL $V_\psi$ Protection (`train_v: false` on synthetic counterfactual sources):**
-   - Counterfactual sources supervise **`trunk + Q` ($L_Q$)** only and are masked out of $L_V$, keeping $V_\psi(s_t, c)$ calibrated to real attempts so wrong-subtask actions produce sharp negative advantages $A(s_t, c', a_{\text{wrong}}) = Q - V < 0$.
+4. **Unified $V_\psi$ & $Q_\phi$ Terminal Anchoring (`train_v: true` across all sources):**
+   - Every real and counterfactual source trains **both** $Q_\phi$ and $V_\psi$ ($\tau = 0.70$). At uncommitted early states (where both good `1.0x` and wrong `0.2x` trajectories start), asymmetric expectile $\tau = 0.70$ keeps $V_\psi(s_{\text{start}}, c)$ near the good branch (`~85%` weight on $Q_{\text{good}}$), while once a trajectory commits into a wrong-piece / wrong-spot visual state $s_{t+60}$, $V_\psi(s_{t+60}, c)$ drops sharply to the `-0.65` anchor—propagating the terminal penalty cleanly backward through multi-chunk Bellman backups.
 
 ---
 
