@@ -318,13 +318,13 @@ def test_motion_oracle_keys_and_rig_depth_history_injection():
     assert console.motion_enabled is True
     assert shared.subtask_metadata_snapshot() == {"motion": "neutral"}
 
-    # w (+FB), d (-LR = right), q (-UD = down) -> "forward + right + down"
+    # Hold w (+FB), d (-LR = right), q (-UD = down) -> "forward + right + down"
     console._on_press(SimpleNamespace(char="w"))
     console._on_press(SimpleNamespace(char="d"))
     console._on_press(SimpleNamespace(char="q"))
     assert shared.subtask_metadata_snapshot()["motion"] == "forward + right + down"
 
-    # Clamped at +1/-1 on repeated presses; x resets to neutral
+    # OS key-repeat on held key is idempotent
     console._on_press(SimpleNamespace(char="w"))
     assert shared.subtask_metadata_snapshot()["motion"] == "forward + right + down"
     md_live = format_subtask_markdown(subtask_hud_snapshot(shared), home_entry=console.home)
@@ -332,6 +332,16 @@ def test_motion_oracle_keys_and_rig_depth_history_injection():
     assert "`[w/s a/d e/q x]` motion" in md_live
     assert "[HOME]" not in md_live  # live motion change must NOT masquerade as home override!
 
+    # Releasing keys updates live axes; releasing all returns to neutral
+    console._on_release(SimpleNamespace(char="d"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "forward + down"
+    console._on_release(SimpleNamespace(char="w"))
+    console._on_release(SimpleNamespace(char="q"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "neutral"
+
+    # x clears any held keys and resets to neutral
+    console._on_press(SimpleNamespace(char="w"))
+    assert shared.subtask_metadata_snapshot()["motion"] == "forward"
     console._on_press(SimpleNamespace(char="x"))
     assert shared.subtask_metadata_snapshot()["motion"] == "neutral"
 

@@ -214,7 +214,7 @@ def main() -> None:
                     aim_run.track(v, name=f"train/{k}", step=step)
 
         if step % cfg.save_freq == 0 or step == cfg.total_steps:
-            save_critic_checkpoint(out_dir, step, critic, cfg)
+            save_critic_checkpoint(out_dir, step, critic, cfg, text_stem=caption_cache.text_stem)
 
     if aim_run is not None:
         aim_run.close()

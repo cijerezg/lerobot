@@ -1,4 +1,4 @@
-"""Training, evaluation, and checkpointing engine for ``Flux3TwinCritic`` (FlowDPG Step 1)."""
+"""Training, evaluation, and checkpointing engine for ``Flux3TwinCritic`` (Proposal C 3.21B Single-Critic default)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import json
 import logging
 import math
 from pathlib import Path
-import time
 from typing import Any
 
 import numpy as np
@@ -21,8 +20,11 @@ from lerobot.policies.flux3.f3.text_encoder import load_text_encoder, text_conte
 from lerobot.rl.flowdpg.config import Flux3CriticConfig
 from lerobot.rl.flowdpg.dataset import ChainedCriticDataset
 from lerobot.rl.flowdpg.modeling_critic import (
+    Flux3TextStem,
     Flux3TwinCritic,
     ObsMemory,
+    _resolve_dit_params,
+    _resolve_safetensors_file,
     expected_value,
     hl_gauss_target,
     pack_text_context,
@@ -35,20 +37,41 @@ from lerobot.rl.stochastic_rounding_adamw import StochasticRoundingAdamW
 logger = logging.getLogger(__name__)
 
 
+def _eval_q_pair(q1_logits: Tensor, q2_logits: Tensor | None, centers: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """Return ``(q_min, q_lcb_val, twin_gap)`` seamlessly for single-critic (``q2_logits is None``) or twin."""
+    q1 = expected_value(q1_logits, centers)
+    if q2_logits is None:
+        return q1, q1, torch.zeros_like(q1)
+    q2 = expected_value(q2_logits, centers)
+    return torch.minimum(q1, q2), q_lcb(q1, q2), (q1 - q2).abs()
+
+
 class CaptionContextCache:
-    """CPU-resident Qwen3-VL text context cache with automatic text-encoder offload."""
+    """CPU-resident Qwen3-VL (+ optional frozen 5-block ``Flux3TextStem``) cache with automatic GPU offload."""
 
     def __init__(
         self,
         cfg: Flux3CriticConfig,
         *,
         text_encoder: nn.Module | None = None,
+        text_stem: Flux3TextStem | None = None,
         dtype: torch.dtype = torch.bfloat16,
     ):
         self.cfg = cfg
         self.dtype = dtype
         self.text_encoder = text_encoder
-        self._cache: dict[str, Tensor] = {}
+        self.text_stem = text_stem
+        if self.text_stem is None and cfg.precompute_text_stem:
+            self.text_stem = Flux3TextStem(_resolve_dit_params(cfg)).to(dtype=dtype)
+            ckpt_src = cfg.init_checkpoint_path or cfg.fallback_trunk_weights
+            if ckpt_src is not None:
+                try:
+                    resolved = _resolve_safetensors_file(ckpt_src)
+                except FileNotFoundError:
+                    resolved = _resolve_safetensors_file(cfg.fallback_trunk_weights) if cfg.fallback_trunk_weights else None
+                if resolved is not None:
+                    self.text_stem.load_from_flux3_checkpoint(resolved)
+        self._cache: dict[str, tuple[Tensor, Tensor]] = {}  # caption -> (emb [L, D], mask [L] bool)
         self.offloaded: bool = False
 
     def ensure_encoder(self, device: torch.device | str) -> nn.Module:
@@ -61,44 +84,71 @@ class CaptionContextCache:
         return self.text_encoder
 
     @torch.no_grad()
+    def _encode_single(self, caption: str, device: torch.device | str) -> tuple[Tensor, Tensor]:
+        enc = self.ensure_encoder(device)
+        raw_ctx = text_context(enc, caption, device, fixed_length=self.cfg.text_fixed_length)  # (1, L, 20480)
+        mask = (raw_ctx[0] != 0).any(dim=-1)
+        if mask.numel() > 0:
+            mask = mask.clone()
+            mask[0] = True
+        if self.text_stem is not None:
+            self.text_stem.to(device)
+            out = self.text_stem(raw_ctx.to(device=device, dtype=self.dtype), ctx_mask=mask.unsqueeze(0).to(device))[0]
+        else:
+            out = raw_ctx[0]
+        return out.detach().to(device="cpu", dtype=self.dtype), mask.detach().to(device="cpu", dtype=torch.bool)
+
+    @torch.no_grad()
     def warm_and_offload(self, captions: set[str], device: torch.device | str) -> None:
         missing = sorted(c for c in captions if c not in self._cache)
         if missing:
             enc = self.ensure_encoder(device)
             enc.to(device)
+            if self.text_stem is not None:
+                self.text_stem.to(device)
             for cap in missing:
-                ctx = text_context(enc, cap, device, fixed_length=self.cfg.text_fixed_length)
-                self._cache[cap] = ctx[0].detach().to(device="cpu", dtype=self.dtype)
-        if self.cfg.offload_text_encoder and self.text_encoder is not None and not self.offloaded:
-            self.text_encoder.to("cpu")
+                self._cache[cap] = self._encode_single(cap, device)
+        if self.cfg.offload_text_encoder and not self.offloaded:
+            if self.text_encoder is not None:
+                self.text_encoder.to("cpu")
+            if self.text_stem is not None:
+                self.text_stem.to("cpu")
             self.offloaded = True
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            logger.info("[CaptionContextCache] Warmed %d captions and offloaded Qwen3-VL to CPU", len(self._cache))
+            logger.info(
+                "[CaptionContextCache] Warmed %d captions (precompute_text_stem=%s) and offloaded text models to CPU",
+                len(self._cache),
+                bool(self.text_stem is not None),
+            )
 
     @torch.no_grad()
     def encode_batch(self, captions: list[str], device: torch.device | str) -> dict[str, Tensor]:
         rows: list[Tensor] = []
+        masks: list[Tensor] = []
         for cap in captions:
             hit = self._cache.get(cap)
             if hit is None:
                 enc_dev = "cpu" if self.offloaded else device
-                enc = self.ensure_encoder(enc_dev)
-                ctx = text_context(enc, cap, enc_dev, fixed_length=self.cfg.text_fixed_length)
-                hit = ctx[0].detach().to(device="cpu", dtype=self.dtype)
+                hit = self._encode_single(cap, enc_dev)
                 self._cache[cap] = hit
-            rows.append(hit)
+            rows.append(hit[0])
+            masks.append(hit[1])
 
         if len({r.shape[0] for r in rows}) == 1:
             stacked = torch.stack(rows, dim=0).to(device=device, non_blocking=True)
+            stacked_mask = torch.stack(masks, dim=0).to(device=device, non_blocking=True)
         else:
             max_len = max(r.shape[0] for r in rows)
-            ctx_dim = rows[0].shape[1]
-            stacked_cpu = torch.zeros((len(rows), max_len, ctx_dim), dtype=self.dtype)
-            for i, r in enumerate(rows):
+            feat_dim = rows[0].shape[1]
+            stacked_cpu = torch.zeros((len(rows), max_len, feat_dim), dtype=self.dtype)
+            mask_cpu = torch.zeros((len(rows), max_len), dtype=torch.bool)
+            for i, (r, m) in enumerate(zip(rows, masks, strict=True)):
                 stacked_cpu[i, : r.shape[0]] = r
+                mask_cpu[i, : m.shape[0]] = m
             stacked = stacked_cpu.to(device=device, non_blocking=True)
-        return pack_text_context(stacked)
+            stacked_mask = mask_cpu.to(device=device, non_blocking=True)
+        return pack_text_context(stacked, ctx_mask=stacked_mask)
 
 
 def slice_obs_memory(obs: ObsMemory, indices: Tensor) -> ObsMemory:
@@ -113,7 +163,7 @@ def compute_critic_microbatch_loss(
     caption_cache: CaptionContextCache,
     cfg: Flux3CriticConfig,
 ) -> tuple[Tensor, dict[str, float]]:
-    """Compute joint IQL Twin-Critic TD loss + Smooth Distributional Expectile V loss + Time-Dilation + Lip GP."""
+    """Compute IQL Critic TD loss + Smooth Distributional Expectile V loss + Time-Dilation + Lip GP."""
     dev = batch["norm_actions"].device
     centers = value_bin_centers(cfg, dev)
 
@@ -130,7 +180,7 @@ def compute_critic_microbatch_loss(
         y_q = y_raw.clamp(cfg.value_min, cfg.value_max)
         q_target_dist = hl_gauss_target(y_q, centers, cfg.hl_gauss_sigma_ratio)
 
-    # 2. Single trunk forward on s_t shared across V, Q1, Q2, EMA Q_target, time-dilation, and grad penalty!
+    # 2. Single trunk forward on s_t shared across V, Q, EMA Q_target, time-dilation, and grad penalty!
     cur_txt = caption_cache.encode_batch(batch["captions"], dev)
     obs_mem = critic.observe({**cur_txt, **batch["obs"]})
 
@@ -145,10 +195,13 @@ def compute_critic_microbatch_loss(
         target=False,
     )
     loss_q1 = F.cross_entropy(q1_logits.float(), q_target_dist, reduction="mean")
-    loss_q2 = F.cross_entropy(q2_logits.float(), q_target_dist, reduction="mean")
-    loss_q = 0.5 * (loss_q1 + loss_q2)
+    if q2_logits is not None:
+        loss_q2 = F.cross_entropy(q2_logits.float(), q_target_dist, reduction="mean")
+        loss_q = 0.5 * (loss_q1 + loss_q2)
+    else:
+        loss_q = loss_q1
 
-    # 3. Distributional expectile V loss against EMA target twin-critic minimum q_bar = min(Q1_bar, Q2_bar)
+    # 3. Distributional expectile V loss against EMA target critic q_bar
     with torch.no_grad():
         tq1_logits, tq2_logits = critic.predict_q_twin_logits(
             obs_mem,
@@ -156,9 +209,8 @@ def compute_critic_microbatch_loss(
             valid_steps=batch["valid_steps"],
             target=True,
         )
-        q_bar = torch.minimum(expected_value(tq1_logits, centers), expected_value(tq2_logits, centers)).clamp(
-            cfg.value_min, cfg.value_max
-        )
+        q_bar, _, _ = _eval_q_pair(tq1_logits, tq2_logits, centers)
+        q_bar = q_bar.clamp(cfg.value_min, cfg.value_max)
         v_target_dist = hl_gauss_target(q_bar, centers, cfg.hl_gauss_sigma_ratio)
         exp_weights = smooth_expectile_weights(q_bar, v_pred, cfg.expectile_tau, cfg.expectile_smooth_delta)
 
@@ -190,25 +242,27 @@ def compute_critic_microbatch_loss(
             v_logits=sub_v_logits,
             target=False,
         )
-        loss_dilated = 0.5 * (
-            F.cross_entropy(dq1_logits.float(), dil_target_dist, reduction="mean")
-            + F.cross_entropy(dq2_logits.float(), dil_target_dist, reduction="mean")
+        d_loss1 = F.cross_entropy(dq1_logits.float(), dil_target_dist, reduction="mean")
+        loss_dilated = (
+            0.5 * (d_loss1 + F.cross_entropy(dq2_logits.float(), dil_target_dist, reduction="mean"))
+            if dq2_logits is not None
+            else d_loss1
         )
         with torch.no_grad():
-            q_dil = torch.minimum(expected_value(dq1_logits, centers), expected_value(dq2_logits, centers))
-            q_orig = torch.minimum(
-                expected_value(q1_logits[d_slots].detach(), centers),
-                expected_value(q2_logits[d_slots].detach(), centers),
+            q_dil, _, _ = _eval_q_pair(dq1_logits, dq2_logits, centers)
+            q_orig, _, _ = _eval_q_pair(
+                q1_logits[d_slots].detach(),
+                q2_logits[d_slots].detach() if q2_logits is not None else None,
+                centers,
             )
             q_true_minus_dilated = float((q_orig - q_dil).mean().item())
             q_true_above_dilated = float((q_orig > q_dil).float().mean().item())
 
-    # 5. One-sided smooth-perturbation Lipschitz gradient penalty on d Q_LCB / d a (detached trunk M(s_t))
+    # 5. One-sided smooth-perturbation Lipschitz gradient penalty on dQ / da (detached trunk M(s_t))
     loss_gp = torch.zeros((), device=dev, dtype=torch.float32)
     grad_a_rms = 0.0
     if cfg.grad_penalty_weight > 0.0:
         det_mem = ObsMemory(obs_mem.tokens.detach(), obs_mem.pe, obs_mem.lengths, obs_mem.mask)
-        # Smooth low-frequency perturbation via 3-knot linear interpolation
         b_sz, t_sz, d_sz = batch["norm_actions"].shape
         knots = torch.randn((b_sz, 3, d_sz), device=dev, dtype=torch.float32) * float(cfg.grad_penalty_noise_std)
         noise = F.interpolate(knots.transpose(1, 2), size=t_sz, mode="linear", align_corners=True).transpose(1, 2)
@@ -216,7 +270,6 @@ def compute_critic_microbatch_loss(
             -cfg.normalization_clip, cfg.normalization_clip
         )
         a_noisy.requires_grad_(True)
-        # Use MATH SDPA kernel so double-backward (create_graph=True) works on both CPU and CUDA!
         with sdpa_kernel(SDPBackend.MATH):
             nq1_logits, nq2_logits = critic.predict_q_twin_logits(
                 det_mem,
@@ -225,14 +278,13 @@ def compute_critic_microbatch_loss(
                 v_logits=v_logits.detach(),
                 target=False,
             )
-            nq_lcb = q_lcb(expected_value(nq1_logits, centers), expected_value(nq2_logits, centers))
+            _, nq_obj, _ = _eval_q_pair(nq1_logits, nq2_logits, centers)
             g_a = torch.autograd.grad(
-                nq_lcb.sum(),
+                nq_obj.sum(),
                 a_noisy,
                 create_graph=critic.training,
                 retain_graph=critic.training,
             )[0].float()
-        # RMS gradient scaled by sqrt(T * D) so unit sensitivity across chunk = O(1)
         g_norm = torch.sqrt(g_a.square().sum(dim=(1, 2)) + 1.0e-12)
         grad_a_rms = float(g_norm.mean().item())
         excess = F.relu(g_norm - float(cfg.grad_penalty_max_norm))
@@ -242,11 +294,10 @@ def compute_critic_microbatch_loss(
 
     # 6. Action-awareness & held-out semantic ranking diagnostics (no_grad)
     with torch.no_grad():
-        q1_val = expected_value(q1_logits.detach(), centers)
-        q2_val = expected_value(q2_logits.detach(), centers)
-        q_min = torch.minimum(q1_val, q2_val)
+        q_min, _, twin_gap = _eval_q_pair(
+            q1_logits.detach(), q2_logits.detach() if q2_logits is not None else None, centers
+        )
 
-        # Shuffled-action test (roll batch by 1 on fixed ObsMemory)
         det_mem_eval = ObsMemory(obs_mem.tokens.detach(), obs_mem.pe, obs_mem.lengths, obs_mem.mask)
         if q_min.numel() > 1:
             oq1, oq2 = critic.predict_q_twin_logits(
@@ -256,7 +307,7 @@ def compute_critic_microbatch_loss(
                 v_logits=v_logits.detach(),
                 target=False,
             )
-            q_other = torch.minimum(expected_value(oq1, centers), expected_value(oq2, centers))
+            q_other, _, _ = _eval_q_pair(oq1, oq2, centers)
             q_other_abs = float((q_min - q_other).abs().mean().item())
             q_above_other = float((q_min > q_other).float().mean().item())
         else:
@@ -299,7 +350,7 @@ def compute_critic_microbatch_loss(
         "critic/q_mean": float(q_min.mean().item()),
         "critic/v_mean": float(v_pred.detach().mean().item()),
         "critic/v_minus_q": float((v_pred.detach() - q_min).mean().item()),
-        "critic/q_twin_gap": float((q1_val - q2_val).abs().mean().item()),
+        "critic/q_twin_gap": float(twin_gap.mean().item()),
         "critic/td_error": float((q_min - y_q).abs().mean().item()),
         "critic/mae_return_to_go": mae_rtg,
         "critic/corr_return_to_go": corr_rtg,
@@ -346,11 +397,16 @@ def save_critic_checkpoint(
     step: int,
     critic: Flux3TwinCritic,
     cfg: Flux3CriticConfig,
+    *,
+    text_stem: Flux3TextStem | None = None,
 ) -> Path:
     ckpt_dir = Path(out_dir) / "checkpoints" / f"{step:06d}"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     sd = {k: v.detach().cpu().contiguous() for k, v in critic.state_dict().items()}
     save_file(sd, str(ckpt_dir / "critic.safetensors"))
+    if text_stem is not None:
+        ts_sd = {k: v.detach().cpu().contiguous() for k, v in text_stem.state_dict().items()}
+        save_file(ts_sd, str(ckpt_dir / "text_stem.safetensors"))
     (ckpt_dir / "critic_config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=2))
     last_link = Path(out_dir) / "checkpoints" / "last"
     if last_link.is_symlink() or last_link.exists():
@@ -365,14 +421,15 @@ def load_critic_checkpoint(
     *,
     device: str | torch.device = "cpu",
     dtype_override: str | None = None,
-) -> tuple[Flux3TwinCritic, Flux3CriticConfig]:
+) -> tuple[Flux3TwinCritic, Flux3CriticConfig, Flux3TextStem | None]:
     p = Path(ckpt_dir_or_file)
     if p.is_file():
         weights_file = p
-        cfg_file = p.parent / "critic_config.json"
+        ckpt_dir = p.parent
     else:
         weights_file = p / "critic.safetensors"
-        cfg_file = p / "critic_config.json"
+        ckpt_dir = p
+    cfg_file = ckpt_dir / "critic_config.json"
 
     raw_cfg = json.loads(cfg_file.read_text())
     from lerobot.rl.flowdpg.config import DatasetSourceSpec, ProposalConfig
@@ -393,7 +450,16 @@ def load_critic_checkpoint(
     critic.apply_permanent_freeze()
     critic.to(device)
     critic.eval()
-    return critic, cfg
+
+    text_stem: Flux3TextStem | None = None
+    ts_path = ckpt_dir / "text_stem.safetensors"
+    if cfg.precompute_text_stem and ts_path.is_file():
+        text_stem = Flux3TextStem(_resolve_dit_params(cfg)).to(dtype=torch_dt)
+        ts_sd = load_file(str(ts_path), device="cpu")
+        text_stem.load_state_dict({k: v.to(dtype=torch_dt) for k, v in ts_sd.items()}, strict=True)
+        text_stem.eval()
+
+    return critic, cfg, text_stem
 
 
 @torch.no_grad()
@@ -418,7 +484,6 @@ def evaluate_validation_metrics(
     td_errs, shuf_above = [], []
     coord_swap_gaps = []
 
-    # Collect target-coordinate move subtasks across val_dataset for subtask-swap sanity probe.
     move_subtasks: list[str] = []
     for r in val_dataset.roots:
         move_subtasks.extend(s for s in r.transitions.subtasks_list if s.startswith("move ") and " to (" in s)
@@ -426,7 +491,6 @@ def evaluate_validation_metrics(
     try:
         for _ in range(num_batches):
             batch = val_dataset.sample_batch(cfg.micro_batch_size, rng, dev, training=False)
-            # No-grad evaluation of TD error, return correlation, and action shuffle
             y_raw = batch["chunk_return"].float() + batch["terminal_value"].float()
             if batch["next_obs"] is not None and batch["interior_slots"].numel() > 0:
                 ntxt = caption_cache.encode_batch(batch["next_captions"], dev)
@@ -442,7 +506,7 @@ def evaluate_validation_metrics(
             q1_l, q2_l = critic.predict_q_twin_logits(
                 omem, batch["norm_actions"], valid_steps=batch["valid_steps"], v_logits=vlog, target=False
             )
-            q_min = torch.minimum(expected_value(q1_l, centers), expected_value(q2_l, centers))
+            q_min, _, _ = _eval_q_pair(q1_l, q2_l, centers)
             td_errs.append(float((q_min - y_q).abs().mean().item()))
 
             if q_min.numel() > 1:
@@ -453,7 +517,7 @@ def evaluate_validation_metrics(
                     v_logits=vlog,
                     target=False,
                 )
-                qo = torch.minimum(expected_value(oq1, centers), expected_value(oq2, centers))
+                qo, _, _ = _eval_q_pair(oq1, oq2, centers)
                 shuf_above.append(float((q_min > qo).float().mean().item()))
 
             fin = torch.isfinite(batch["return_to_go"])
@@ -461,9 +525,12 @@ def evaluate_validation_metrics(
                 all_q.append(q_min[fin].cpu())
                 all_rtg.append(batch["return_to_go"][fin].float().cpu())
 
-            # Subtask coordinate-swap probe on any 'move ... to (...)' items in the batch
             if len(move_subtasks) >= 2:
-                move_slots = [i for i, cap in enumerate(batch["captions"]) if "Current step is move " in cap or "current step is move " in cap]
+                move_slots = [
+                    i
+                    for i, cap in enumerate(batch["captions"])
+                    if "Current step is move " in cap or "current step is move " in cap
+                ]
                 if move_slots:
                     swapped_caps = list(batch["captions"])
                     for idx_s in move_slots:
@@ -478,7 +545,7 @@ def evaluate_validation_metrics(
                     sq1, sq2 = critic.predict_q_twin_logits(
                         smem, batch["norm_actions"], valid_steps=batch["valid_steps"], v_logits=svlog, target=False
                     )
-                    sq_min = torch.minimum(expected_value(sq1, centers), expected_value(sq2, centers))
+                    sq_min, _, _ = _eval_q_pair(sq1, sq2, centers)
                     ms_t = torch.tensor(move_slots, dtype=torch.int64, device=dev)
                     coord_swap_gaps.append(float((q_min[ms_t] - sq_min[ms_t]).mean().item()))
     finally:

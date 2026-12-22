@@ -446,7 +446,7 @@ def main() -> None:
 
     init_logging()
     device = torch.device(args.device)
-    critic, cfg = load_critic_checkpoint(args.checkpoint, device=device)
+    critic, cfg, saved_text_stem = load_critic_checkpoint(args.checkpoint, device=device)
     if args.ascent_steps is not None:
         cfg.proposal.num_ascent_steps = int(args.ascent_steps)
     if args.arm_trust_deg is not None:
@@ -455,7 +455,8 @@ def main() -> None:
     # Cast lightweight readout heads to fp32 for machine-exact dQ/da gradients once M(s_t) is computed!
     critic.v_head.float()
     critic.q1_head.float()
-    critic.q2_head.float()
+    if critic.q2_head is not None:
+        critic.q2_head.float()
 
     specs: list[DatasetSourceSpec] = []
     if args.root is not None:
@@ -470,7 +471,7 @@ def main() -> None:
         cfg, specs, normalization_stats=cfg.normalization_stats, device=device
     )
     torch_dt = torch.bfloat16 if cfg.dtype == "bfloat16" else torch.float32
-    caption_cache = CaptionContextCache(cfg, dtype=torch_dt)
+    caption_cache = CaptionContextCache(cfg, text_stem=saved_text_stem, dtype=torch_dt)
     caption_cache.warm_and_offload(dataset.all_realized_captions(), device=device)
 
     arm = Arm()

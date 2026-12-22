@@ -1,4 +1,4 @@
-"""Configuration dataclasses for FlowDPG Step 1: Standalone FLUX 3 Twin-Critic IQL & Action Proposals."""
+"""Configuration dataclasses for FlowDPG Step 1: Standalone FLUX 3 Single-Critic IQL (Proposal C, 3.21B online / 3.71B w/ EMA)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ class DatasetSourceSpec:
 class ProposalConfig:
     """Metric-consistent physical-space Sobolev trust-region proposal settings."""
 
-    # Smooth LCB coefficient: Q_LCB = 0.5*(Q1 + Q2) - lcb_beta * sqrt((Q1 - Q2)^2 + lcb_eps^2)
+    # Used only if use_twin_critic=True; for single critic Q_LCB == Q directly.
     lcb_beta: float = 0.5
     lcb_eps: float = 1.0e-3
     # Physical joint step weights (deg/frame reference scale for arm joints 0..5, and gripper 6).
@@ -62,10 +62,9 @@ class ProposalConfig:
 
 @dataclass
 class Flux3CriticConfig:
-    """Configuration for the pruned FLUX 3 Twin-Critic IQL model and training loop."""
+    """Configuration for the Proposal-C 3.21B FLUX 3 Single-Critic IQL model and training loop."""
 
     # --- Pretrained weights & frozen encoders ---
-    # Points either to a Lego finetuned pretrained_model dir (or model.safetensors) or flux-3-action-base.safetensors.
     init_checkpoint_path: str | None = "outputs/runs/rebot-flux3-lego-20261219/checkpoints/last/pretrained_model"
     fallback_trunk_weights: str | None = "outputs/models/flux-3-action-base/flux-3-action-base.safetensors"
     video_vae_id: str = "outputs/models/flux-3-action-base/video_vae.safetensors"
@@ -121,12 +120,21 @@ class Flux3CriticConfig:
     include_motion: bool = False
     location_suffix_dropout: float = 0.15
 
-    # --- Critic heads, HL-Gauss & IQL ---
+    # --- Proposal C (3.21B online / 3.71B w/ EMA) block-slicing & single-critic settings ---
+    # Pre-fold frozen 5-block txt stem (txt_in + txt_mode_blocks[0..4]) into CPU caption cache (-0.68B GPU params, exact!).
+    precompute_text_stem: bool = True
+    use_twin_critic: bool = False
+    video_cond_block_indices: list[int] = field(default_factory=lambda: [0, 1, 2, 3, 4])
+    action_cond_block_indices: list[int] = field(default_factory=lambda: [0, 1, 2, 3, 4])
+    single_block_indices: list[int] = field(
+        default_factory=lambda: [0, 2, 4, 6, 8, 10, 12, 15, 18, 21, 23, 25]
+    )
+
     action_mlp_dim: int = 512
     action_conv_kernel: int = 5
-    action_mode_blocks: int = 5  # Uses pretrained content_mode_blocks.action.{0..4}
-    v_read_block_indices: list[int] = field(default_factory=lambda: [26, 27])
-    q1_read_block_indices: list[int] = field(default_factory=lambda: [24, 26])
+    q_action_mode_block_indices: list[int] = field(default_factory=lambda: [0])
+    v_read_block_indices: list[int] = field(default_factory=lambda: [27])
+    q1_read_block_indices: list[int] = field(default_factory=lambda: [26, 27])
     q2_read_block_indices: list[int] = field(default_factory=lambda: [25, 27])
     use_advantage_residual_logits: bool = True
 

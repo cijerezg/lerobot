@@ -48,8 +48,9 @@ HOME_KEY = "r"
 FREEZE_KEY = "f"
 MODEL_KEYS = {"o": 0, "p": 1}  # resident checkpoint to run; accepted only while frozen
 _INDEX_TO_MODEL_KEY = {v: k for k, v in MODEL_KEYS.items()}
-# Live 3D motion oracle keys (active when caption_include_motion=True):
-# w/s = forward/backward (FB), a/d = left/right (LR), e/q = up/down (UD), x = neutral reset.
+# Live 3D motion oracle keys (active when caption_include_motion=True, hold-to-steer):
+# Hold w/s = forward/backward (FB), a/d = left/right (LR), e/q = up/down (UD); release -> neutral.
+# x = emergency neutral reset (clears any held keys).
 MOTION_STEP_KEYS: dict[str, tuple[int, int]] = {
     "w": (0, 1),
     "s": (0, -1),
@@ -90,12 +91,13 @@ class SubtaskConsole:
                 logger.info("[SUBTASK] %r is not in the checkpoint vocabulary; logs subtask_index -1.", text)
         self.home = indexed[-1]
         self.motion_enabled = any("motion" in entry[2] for entry in indexed)
+        self._held_motion_keys: set[str] = set()
         shared_state.set_subtask_script(indexed[:-1])
 
     def start(self) -> None:
         from pynput import keyboard
 
-        self.listener = keyboard.Listener(on_press=self._on_press)
+        self.listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
         self.listener.start()
         steps = "\n".join(
             f"  {i + 1}. {_describe(entry)}" for i, entry in enumerate(self.shared_state.subtask_script)
@@ -137,14 +139,33 @@ class SubtaskConsole:
         elif char in MODEL_KEYS:
             logger.info("[MODEL] %s", self.shared_state.select_policy(MODEL_KEYS[char]))
         elif self.motion_enabled and char == MOTION_NEUTRAL_KEY:
+            self._held_motion_keys.clear()
             phrase = self.shared_state.set_motion_axes(0, 0, 0)
             logger.info("[MOTION] %s", phrase)
-        elif self.motion_enabled and char in MOTION_STEP_KEYS:
-            axis, delta = MOTION_STEP_KEYS[char]
-            cur_phrase = self.shared_state.subtask_metadata_snapshot().get("motion", "neutral")
-            axes = list(_PHRASE_TO_AXES.get(str(cur_phrase), (0, 0, 0)))
+        elif self.motion_enabled and isinstance(char, str) and char.lower() in MOTION_STEP_KEYS:
+            k = char.lower()
+            if k not in self._held_motion_keys:
+                self._held_motion_keys.add(k)
+                self._apply_held_motion()
+
+    def _on_release(self, key) -> None:
+        if not self.motion_enabled:
+            return
+        char = getattr(key, "char", None)
+        if isinstance(char, str) and char.lower() in MOTION_STEP_KEYS:
+            k = char.lower()
+            if k in self._held_motion_keys:
+                self._held_motion_keys.discard(k)
+                self._apply_held_motion()
+
+    def _apply_held_motion(self) -> None:
+        axes = [0, 0, 0]
+        for k in self._held_motion_keys:
+            axis, delta = MOTION_STEP_KEYS[k]
             axes[axis] = max(-1, min(1, axes[axis] + delta))
-            phrase = self.shared_state.set_motion_axes(axes[0], axes[1], axes[2])
+        prev = self.shared_state.subtask_metadata_snapshot().get("motion", "neutral")
+        phrase = self.shared_state.set_motion_axes(axes[0], axes[1], axes[2])
+        if phrase != prev:
             logger.info("[MOTION] %s", phrase)
 
     def _move(self, delta: int) -> None:
