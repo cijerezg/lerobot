@@ -471,3 +471,165 @@ def test_counterfactual_coord_and_piece_roots_bellman_and_soft_failure() -> None
         next_g = np.where(tr.bootstrap[fin] > 0.0, tr.return_to_go[tr.next_index[fin]], 0.0)
         rhs = tr.chunk_return[fin] + tr.bootstrap[fin] * next_g + tr.terminal_value[fin]
         assert float(np.max(np.abs(g - rhs))) < 1e-5
+
+
+@pytest.mark.skipif(
+    not Path("outputs/data/rebot_rollouts_2026-12-21b-lego-raw-v1-annotated-actual-v1/meta/info.json").is_file(),
+    reason="Batch-2 rollout root not on disk",
+)
+def test_multi_episode_shared_mp4_fallback_decoder_matches_lerobot_dataset() -> None:
+    import cv2
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from lerobot.rl.flowdpg.latent_cache import _decode_video_frames_fallback
+
+    root = Path("outputs/data/rebot_rollouts_2026-12-21b-lego-raw-v1-annotated-actual-v1")
+    cams = ["observation.images.top", "observation.images.wrist"]
+    decoded = _decode_video_frames_fallback(root, cams, 5802, (448, 448))
+    ds = LeRobotDataset(repo_id=root.name, root=root, video_backend="pyav")
+    for idx in (0, 2100, 5801):
+        item = ds[idx]
+        for c in cams:
+            ref = (item[c].permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
+            ref_448 = np.transpose(cv2.resize(ref, (448, 448), interpolation=cv2.INTER_LINEAR), (2, 0, 1))
+            assert float(np.abs(decoded[c][idx].astype(np.float32) - ref_448.astype(np.float32)).mean()) == 0.0
+
+
+def test_v2_211_bin_value_scale_and_terminal_anchors() -> None:
+    cfg = load_critic_yaml(Path("config_critic_lego.yaml"))
+    assert cfg.num_value_bins == 211
+    assert cfg.value_min == pytest.approx(-2.05)
+    assert cfg.value_max == pytest.approx(0.05)
+    assert cfg.v_fail == pytest.approx(-2.00)
+    assert cfg.v_wrong == pytest.approx(-1.50)
+    assert cfg.use_advantage_residual_logits is False
+    assert cfg.use_oracle_valid_steps_in_q is False
+
+    centers = value_bin_centers(cfg, "cpu")
+    assert centers.shape == (211,)
+    targets = torch.tensor([-2.00, -1.50, -1.00, -0.50, 0.00], dtype=torch.float32)
+    probs = hl_gauss_target(targets, centers, cfg.hl_gauss_sigma_ratio)
+    assert torch.allclose(probs.sum(dim=-1), torch.ones_like(targets), atol=1e-6)
+    recovered = (probs * centers[None, :]).sum(dim=-1)
+    assert torch.allclose(recovered, targets, atol=1e-5)
+
+    cf_root = Path("outputs/data/rebot_teleop_2026-12-19-lego4-cut-v1-annotated-v1-cf-coord1-v1")
+    if cf_root.joinpath("meta/sub_episodes.parquet").is_file():
+        tr = compute_root_transitions(cf_root, v_fail=cfg.v_fail, v_wrong=cfg.v_wrong)
+        fin = tr.valid_anchor & np.isfinite(tr.return_to_go)
+        g = tr.return_to_go[fin]
+        assert float(g.min()) <= -1.45
+        assert float(g.min()) >= -1.60
+        assert float(g.max()) < -0.80
+        next_g = np.where(tr.bootstrap[fin] > 0.0, tr.return_to_go[tr.next_index[fin]], 0.0)
+        rhs = tr.chunk_return[fin] + tr.bootstrap[fin] * next_g + tr.terminal_value[fin]
+        assert float(np.max(np.abs(g - rhs))) < 1e-5
+
+
+def test_ik_redirect_2x2_loss_drives_positive_caption_action_interaction_without_v_leak() -> None:
+    torch.manual_seed(0)
+    cfg = _tiny_critic_config(
+        use_wrist_depth=False,
+        use_advantage_residual_logits=False,
+        use_oracle_valid_steps_in_q=False,
+        ik_redirect_loss_weight=1.0,
+        ik_redirect_include_swapped_positive=True,
+        grad_penalty_weight=0.0,
+        heads_lr=5.0e-3,
+        trunk_lr=2.0e-3,
+    )
+    critic = Flux3TwinCritic(cfg)
+    critic.apply_permanent_freeze()
+
+    hid_dim = int(cfg.dit_config["hidden_size"])  # type: ignore[index]
+    emb_true = torch.randn((int(cfg.text_fixed_length), hid_dim), dtype=torch.float32)
+    emb_swap = torch.randn((int(cfg.text_fixed_length), hid_dim), dtype=torch.float32)
+
+    class _DistinctCaptionCache(CaptionContextCache):
+        def encode_batch(self, captions: list[str], device: torch.device | str) -> dict[str, torch.Tensor]:
+            rows = [emb_swap if "swap" in c else emb_true for c in captions]
+            return pack_text_context(torch.stack(rows, dim=0).to(device))
+
+    cap_cache = _DistinctCaptionCache(cfg, dtype=torch.float32)
+    obs_1 = {k: v for k, v in _dummy_obs_inputs(cfg, 1).items() if not k.startswith("ctx")}
+    a_recon = torch.full((1, cfg.chunk_size, cfg.action_dim), 0.65, dtype=torch.float32)
+    a_redir = torch.full((1, cfg.chunk_size, cfg.action_dim), -0.65, dtype=torch.float32)
+
+    batch = {
+        "captions": ["true move to (2, 2)-(3, 3)"],
+        "obs": obs_1,
+        "norm_actions": a_recon.clone(),
+        "valid_steps": torch.tensor([5], dtype=torch.int64),  # terminal n_t < chunk_size must NOT mask Q when causal
+        "chunk_return": torch.tensor([-0.20], dtype=torch.float32),
+        "bootstrap": torch.tensor([0.0], dtype=torch.float32),
+        "terminal_value": torch.tensor([0.0], dtype=torch.float32),
+        "return_to_go": torch.tensor([-0.20], dtype=torch.float32),
+        "annot_mistake": torch.tensor([False]),
+        "annot_quality_high": torch.tensor([True]),
+        "train_v_mask": torch.tensor([False]),
+        "interior_slots": torch.zeros(0, dtype=torch.int64),
+        "next_captions": [],
+        "next_obs": None,
+        "dilated": None,
+        "ik_redirect": {
+            "batch_slots": torch.tensor([0], dtype=torch.int64),
+            "recon_norm_actions": a_recon,
+            "redirect_norm_actions": a_redir,
+            "swap_captions": ["swap move to (12, 4)-(13, 5)"],
+            "wrong_target_rtg": torch.tensor([-1.50], dtype=torch.float32),
+            "penalty_alpha": torch.tensor([1.0], dtype=torch.float32),
+            "is_near": torch.tensor([False]),
+        },
+    }
+
+    opt = build_critic_optimizer(critic, cfg)
+    first_inter = None
+    last_metrics: dict[str, float] = {}
+    for step_i in range(55):
+        opt.zero_grad(set_to_none=True)
+        loss, last_metrics = compute_critic_microbatch_loss(critic, batch, cap_cache, cfg)
+        loss.backward()
+        if step_i == 0:
+            first_inter = last_metrics["critic/redir_ca_interaction"]
+            # V head must receive zero gradient when train_v_mask is False even with 2x2 redirect loss active
+            for p in critic.v_head.parameters():
+                assert p.grad is None or float(p.grad.abs().max().item()) == 0.0
+        torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+        opt.step()
+
+    assert first_inter is not None
+    assert last_metrics["critic/redir_ca_interaction"] > 1.0
+    assert last_metrics["critic/redir_quad_win"] == 1.0
+
+
+@pytest.mark.skipif(
+    not Path("outputs/data/rebot_val_2026-12-13-lego-v1-annotated-v2/meta/sub_episodes.parquet").is_file(),
+    reason="Real Lego val root not on disk",
+)
+def test_real_val_calibrated_ik_redirect_synthesis() -> None:
+    from lerobot.rl.flowdpg.config import ProposalConfig
+    from lerobot.rl.flowdpg.ik_redirects import build_root_move_redirect_index, synthesize_ik_redirect_pair
+
+    val_rp = Path("outputs/data/rebot_val_2026-12-13-lego-v1-annotated-v2")
+    tr = compute_root_transitions(val_rp, v_fail=-2.0, v_wrong=-1.5)
+    df = windows.read_frames(val_rp, include_velocity=False)
+    st = windows.states(df, include_velocity=False)
+    cmds = np.stack(df["action"]).astype(np.float32)
+
+    ridx = build_root_move_redirect_index(tr, st)
+    assert ridx.num_calibrated_units == 4
+    assert ridx.num_eligible_frames > 250
+    assert len(ridx.all_swapped_captions()) >= 30
+
+    u0 = ridx.units[0]
+    f0 = u0.move_lo + 4
+    rec, red, ok = synthesize_ik_redirect_pair(
+        cmds[f0 : f0 + 60],
+        st[f0, :7],
+        u0.far_candidates[0].delta_xy_m,
+        rem_move_frames=u0.move_hi - f0,
+        proposal_cfg=ProposalConfig(),
+    )
+    assert ok is True
+    assert rec.shape == (60, 7) and red.shape == (60, 7)
+    assert float(np.max(np.abs(rec[:, :6] - cmds[f0 : f0 + 60, :6]))) < 0.25
+    assert float(np.max(np.abs(red[:, :6] - rec[:, :6]))) > 2.0

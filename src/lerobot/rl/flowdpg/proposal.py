@@ -21,7 +21,7 @@ import torch
 from torch import Tensor
 
 from lerobot.rl.flowdpg.config import Flux3CriticConfig, ProposalConfig
-from lerobot.rl.flowdpg.modeling_critic import Flux3TwinCritic, ObsMemory
+from lerobot.rl.flowdpg.modeling_critic import Flux3TwinCritic, ObsMemory, expected_value, q_lcb, value_bin_centers
 
 
 def normalize_With_quantiles(
@@ -166,6 +166,44 @@ class ActionProposalResult:
     v_state: Tensor  # (B,)
     arm_gate: Tensor  # (B,) in [0, 1]
     gripper_gate: Tensor  # (B,) in [0, 1]
+    arm_k_norm: Tensor | None = None  # (B,) Sobolev norm sqrt(<g_arm, K g_arm>)
+    gripper_k_norm: Tensor | None = None  # (B,) Sobolev norm sqrt(<g_grip, K g_grip>)
+
+
+def _evaluate_proposal_objective(
+    critic: Flux3TwinCritic,
+    obs: ObsMemory,
+    norm_action: Tensor,
+    *,
+    cfg: Flux3CriticConfig,
+    valid_steps: Tensor | None,
+    lcb_beta: float,
+    lcb_eps: float,
+    ignore_v_residual: bool = False,
+) -> dict[str, Tensor]:
+    """Evaluate critic Q/V, optionally bypassing ``sg(v_logits)`` to diagnose residual-logit clamping."""
+    if not ignore_v_residual:
+        return critic.evaluate_actions(
+            obs,
+            norm_action,
+            valid_steps=valid_steps,
+            lcb_beta=lcb_beta,
+            lcb_eps=lcb_eps,
+        )
+    centers = value_bin_centers(cfg, norm_action.device)
+    v_logits = critic.predict_v_logits(obs, target=False)
+    v_val = expected_value(v_logits, centers)
+    q1_raw = critic.q1_head(obs, norm_action, valid_steps=valid_steps, v_logits=None)
+    q1_val = expected_value(q1_raw, centers)
+    if critic.q2_head is not None:
+        q2_raw = critic.q2_head(obs, norm_action, valid_steps=valid_steps, v_logits=None)
+        q2_val = expected_value(q2_raw, centers)
+        q_min_v = torch.minimum(q1_val, q2_val)
+        q_lcb_v = q_lcb(q1_val, q2_val, beta=lcb_beta, eps=lcb_eps)
+    else:
+        q_min_v = q1_val
+        q_lcb_v = q1_val
+    return {"v": v_val, "q_min": q_min_v, "q_lcb": q_lcb_v}
 
 
 def propose_improved_actions(
@@ -181,6 +219,7 @@ def propose_improved_actions(
     valid_steps: Tensor | None = None,
     use_sobolev_smoothing: bool = True,
     enforce_step_slew: bool = True,
+    ignore_v_residual: bool = False,
 ) -> ActionProposalResult:
     """Compute FlowDPG action-chunk proposal ``a*`` from ``(M(s_t), a_0)`` in fp32 with reused ``ObsMemory``."""
     pcfg = cfg.proposal if proposal_cfg is None else proposal_cfg
@@ -216,6 +255,8 @@ def propose_improved_actions(
     first_eval: dict[str, Tensor] | None = None
     last_arm_gate = torch.zeros(b, dtype=torch.float32, device=dev)
     last_grip_gate = torch.zeros(b, dtype=torch.float32, device=dev)
+    first_arm_knorm = torch.zeros(b, dtype=torch.float32, device=dev)
+    first_grip_knorm = torch.zeros(b, dtype=torch.float32, device=dev)
 
     n_iters = max(int(pcfg.num_ascent_steps), 1)
     step_scale = 1.0 / np.sqrt(float(n_iters))
@@ -226,12 +267,15 @@ def propose_improved_actions(
         for step_i in range(n_iters):
             a_leaf = a_cur.detach().requires_grad_(True)
             with torch.enable_grad():
-                ev = critic.evaluate_actions(
+                ev = _evaluate_proposal_objective(
+                    critic,
                     obs,
                     a_leaf,
+                    cfg=cfg,
                     valid_steps=valid_steps,
                     lcb_beta=pcfg.lcb_beta,
                     lcb_eps=pcfg.lcb_eps,
+                    ignore_v_residual=ignore_v_residual,
                 )
                 grad_a = torch.autograd.grad(ev["q_lcb"].sum(), a_leaf, retain_graph=False, create_graph=False)[0].float()
 
@@ -257,7 +301,14 @@ def propose_improved_actions(
                 d_arm = d_tilde[:, :, arm_dims]
                 k_norm_sq = (g_arm * d_arm).sum(dim=(1, 2)).clamp(min=0.0)
                 k_norm = torch.where(k_norm_sq > 0.0, torch.sqrt(k_norm_sq), torch.zeros_like(k_norm_sq))
-                gate_arm = torch.tanh(k_norm / max(float(pcfg.arm_grad_gate_norm), 1.0e-6))
+                if step_i == 0:
+                    first_arm_knorm = k_norm.detach()
+                gate_denom = float(pcfg.arm_grad_gate_norm)
+                gate_arm = (
+                    torch.tanh(k_norm / gate_denom)
+                    if gate_denom > 0.0
+                    else (k_norm > 1.0e-12).to(k_norm.dtype)
+                )
                 last_arm_gate = gate_arm.detach()
 
                 # Physical degree step direction: w_d * d_tilde
@@ -272,7 +323,14 @@ def propose_improved_actions(
                 d_grip = d_tilde[:, :, abs_dims]
                 k_norm_g_sq = (g_grip * d_grip).sum(dim=(1, 2)).clamp(min=0.0)
                 k_norm_g = torch.where(k_norm_g_sq > 0.0, torch.sqrt(k_norm_g_sq), torch.zeros_like(k_norm_g_sq))
-                gate_grip = torch.tanh(k_norm_g / max(float(pcfg.gripper_grad_gate_norm), 1.0e-6))
+                if step_i == 0:
+                    first_grip_knorm = k_norm_g.detach()
+                gate_g_denom = float(pcfg.gripper_grad_gate_norm)
+                gate_grip = (
+                    torch.tanh(k_norm_g / gate_g_denom)
+                    if gate_g_denom > 0.0
+                    else (k_norm_g > 1.0e-12).to(k_norm_g.dtype)
+                )
                 last_grip_gate = gate_grip.detach()
 
                 dir_g_deg = d_grip * w_d[None, None, abs_dims]
@@ -302,12 +360,15 @@ def propose_improved_actions(
             a_cur = a_next
 
         with torch.no_grad():
-            final_ev = critic.evaluate_actions(
+            final_ev = _evaluate_proposal_objective(
+                critic,
                 obs,
                 a_cur,
+                cfg=cfg,
                 valid_steps=valid_steps,
                 lcb_beta=pcfg.lcb_beta,
                 lcb_eps=pcfg.lcb_eps,
+                ignore_v_residual=ignore_v_residual,
             )
     finally:
         critic.train(was_training)
@@ -328,4 +389,6 @@ def propose_improved_actions(
         v_state=first_eval["v"],
         arm_gate=last_arm_gate,
         gripper_gate=last_grip_gate,
+        arm_k_norm=first_arm_knorm,
+        gripper_k_norm=first_grip_knorm,
     )

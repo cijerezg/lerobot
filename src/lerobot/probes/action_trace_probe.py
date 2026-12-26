@@ -612,6 +612,7 @@ def _analyse(
     motor_speeds_deg_s: np.ndarray | None = None,
     joint_lower: np.ndarray | None = None,
     joint_upper: np.ndarray | None = None,
+    smooth_samples: bool = True,
 ):
     """Reduce raw command chunks into spatial, orientation, actuator, and safety readouts.
 
@@ -638,9 +639,12 @@ def _analyse(
     # and the numbers printed on it cannot disagree about which trajectory they describe.
     # GT is left raw — it is the demonstrated leader command, which never passed through
     # this filter — and so is the normalized ``pred``, which scores the model itself.
-    sample_chunks = np.stack(
-        [apply_butterworth_filter(np.asarray(sample[:horizon], dtype=np.float64)) for sample in samples]
-    )
+    if smooth_samples:
+        sample_chunks = np.stack(
+            [apply_butterworth_filter(np.asarray(sample[:horizon], dtype=np.float64)) for sample in samples]
+        )
+    else:
+        sample_chunks = np.stack([np.asarray(sample[:horizon], dtype=np.float64) for sample in samples])
     state = np.asarray(state, dtype=np.float64).reshape(-1)
     action_dim = gt_chunk.shape[-1]
 
@@ -776,7 +780,14 @@ def _analyse(
     }
 
 
-def _figure(records: list[dict], p, fps: float = 30.0) -> "go.Figure":  # noqa: F821
+def _figure(
+    records: list[dict],
+    p,
+    fps: float = 30.0,
+    *,
+    gt_name: str = "ground truth targets",
+    gt_short: str = "GT",
+) -> "go.Figure":  # noqa: F821
     """Interactive action inspector: trace scene, arm-pose panel, wrist roll, gripper.
 
     The trace scene holds commanded paths only. The arm itself is drawn once, small, in
@@ -977,9 +988,9 @@ def _figure(records: list[dict], p, fps: float = 30.0) -> "go.Figure":  # noqa: 
                     mode="lines+markers",
                     line=dict(color="#111111", width=4),
                     marker=dict(size=4),
-                    name=f"GT {label}",
+                    name=f"{gt_short} {label}",
                     showlegend=False,
-                    hovertemplate=f"GT {label}<br>step %{{x}}: %{{y:.1f}}°<extra></extra>",
+                    hovertemplate=f"{gt_short} {label}<br>step %{{x}}: %{{y:.1f}}°<extra></extra>",
                 ),
                 row,
                 2,
@@ -990,9 +1001,9 @@ def _figure(records: list[dict], p, fps: float = 30.0) -> "go.Figure":  # noqa: 
                     y=[record["state"][joint_idx], gt_chunk[0, joint_idx]],
                     mode="lines",
                     line=dict(color="#D81B60", width=5, dash="dash"),
-                    name=f"GT initial {slug} gap",
+                    name=f"{gt_short} initial {slug} gap",
                     showlegend=False,
-                    hovertemplate=f"GT initial {slug} gap: %{{y:.1f}}°<extra></extra>",
+                    hovertemplate=f"{gt_short} initial {slug} gap: %{{y:.1f}}°<extra></extra>",
                 ),
                 row,
                 2,
@@ -1089,8 +1100,8 @@ def _figure(records: list[dict], p, fps: float = 30.0) -> "go.Figure":  # noqa: 
                     gt_ee,
                     gt_chunk,
                     color="#111111",
-                    name="ground truth targets",
-                    title="GT command",
+                    name=gt_name,
+                    title=f"{gt_short} command",
                     width=9,
                     marker_size=3,
                 ),
@@ -1117,7 +1128,7 @@ def _figure(records: list[dict], p, fps: float = 30.0) -> "go.Figure":  # noqa: 
                     color="#D81B60",
                     # The numbers behind this segment live in the hover, metrics.csv and
                     # the run log; the legend only has to name it.
-                    name="GT initial target gap / possible follower lag",
+                    name=f"{gt_short} initial target gap / possible follower lag",
                     width=9,
                     dash="dash",
                     opacity=1.0,
@@ -1133,7 +1144,7 @@ def _figure(records: list[dict], p, fps: float = 30.0) -> "go.Figure":  # noqa: 
             ),
         ]
         for axis_trace in orientation_traces(
-            gt_ee[-1], record["gt_rotation"][-1], prefix="GT", opacity=1.0, dash="solid"
+            gt_ee[-1], record["gt_rotation"][-1], prefix=gt_short, opacity=1.0, dash="solid"
         ):
             traces.append((axis_trace, 1, 1))
 
@@ -1281,7 +1292,7 @@ def _figure(records: list[dict], p, fps: float = 30.0) -> "go.Figure":  # noqa: 
                     1,
                     2,
                 ),
-                (context_path(gt_ee, color="#111111", name="GT path (pose panel)", width=5), 1, 2),
+                (context_path(gt_ee, color="#111111", name=f"{gt_short} path (pose panel)", width=5), 1, 2),
             ]
         )
         if has_fast:

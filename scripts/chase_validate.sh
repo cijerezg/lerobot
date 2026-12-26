@@ -70,12 +70,12 @@ log() { printf '[%s] %s\n' "$(date '+%F %H:%M:%S')" "$*" | tee -a "$STATE/chase.
 if [[ -z "$TRAIN_PID" ]]; then
   # -o: the OLDEST match is the launcher that lives for the whole run. The newest match
   # is often a short-lived worker forked off it, which would end the chase when it exits.
-  TRAIN_PID="$(pgrep -o -f 'lerobot\.scripts\.rl_offline')"
+  TRAIN_PID="$(pgrep -o -f 'lerobot\.scripts\.(rl_offline|train_flowdpg_critic)')"
 fi
 if [[ -n "$TRAIN_PID" ]]; then
   log "following training pid $TRAIN_PID"
 else
-  log "no rl_offline process found — running until $STATE/STOP appears"
+  log "no rl_offline / train_flowdpg_critic process found — running until $STATE/STOP appears"
 fi
 
 log "chasing $RUN  (poll ${POLL}s, ${RETRIES} retries)"
@@ -89,7 +89,7 @@ newest() {
 # A save is complete when the model config is there and the tree stops growing.
 settled() {
   local d="$1" a b
-  [[ -f "$d/pretrained_model/config.json" ]] || return 1
+  [[ -f "$d/pretrained_model/config.json" || -f "$d/critic_config.json" ]] || return 1
   a="$(du -sbL "$d" 2>/dev/null | cut -f1)"
   sleep "$SETTLE"
   b="$(du -sbL "$d" 2>/dev/null | cut -f1)"
@@ -108,7 +108,7 @@ while :; do
   alive=1
   if [[ -n "$TRAIN_PID" ]] && ! kill -0 "$TRAIN_PID" 2>/dev/null; then
     # A restarted run has not completed: adopt the new process instead of ending the chase.
-    newpid="$(pgrep -o -f 'lerobot\.scripts\.rl_offline')"
+    newpid="$(pgrep -o -f 'lerobot\.scripts\.(rl_offline|train_flowdpg_critic)')"
     if [[ -n "$newpid" ]]; then
       log "training pid $TRAIN_PID gone, adopting $newpid (run restarted)"
       TRAIN_PID="$newpid"

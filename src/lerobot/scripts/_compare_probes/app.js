@@ -76,6 +76,26 @@ const RULES={
    return null;},
   axes:['Group','Layer','Robot'],
   order:{Group:['class','wrist+state','instances','decoding','frames'],Layer:['headline','L14','L32']}
+ },
+ flowdpg_critic:{
+  family:'Trajectories by Stage',
+  parse(key){
+   let m=key.match(/^sim_stage\/([a-z0-9_]+)\/sample_(\d+)\.mp4$/);
+   if(m)return {facets:{Stage:m[1].replace(/_/g,' '),View:'Action Sim (MuJoCo)',Sample:'#'+Number(m[2])}};
+   m=key.match(/^proposals_3d\/([a-z0-9_]+)\.html$/);
+   if(m)return {facets:{Stage:m[1].replace(/_/g,' '),View:'3D Proposal Inspector'}};
+   if(key==='proposals_3d.html')return {facets:{Stage:'all',View:'3D Proposal Inspector'}};
+   m=key.match(/^anchors\/anchor(\d+)\.png$/);
+   if(m)return {facets:{View:'2D Camera Cards',Sample:'#'+(Number(m[1])+1)}};
+   m=key.match(/^sim\/anchor(\d+)\.mp4$/);
+   if(m)return {facets:{Stage:'legacy',View:'Action Sim (MuJoCo)',Sample:'#'+(Number(m[1])+1)}};
+   return null;
+  },
+  axes:['Stage','View','Sample'],
+  order:{
+   Stage:['move','approach','grasp','adjust','release','push in','all','legacy'],
+   View:['Action Sim (MuJoCo)','3D Proposal Inspector','2D Camera Cards']
+  }
  }
 };
 // Generic fallback: anything in a sub-directory becomes Folder x File; top-level files stay flat cards.

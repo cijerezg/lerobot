@@ -22,6 +22,11 @@ import torch
 
 from lerobot.rl.flowdpg.config import DatasetSourceSpec, Flux3CriticConfig, ProposalConfig
 from lerobot.rl.flowdpg.dataset import ChainedCriticDataset
+from lerobot.rl.flowdpg.lego_hold_probe.live_val import (
+    evaluate_sim_lego_hold_probe,
+    load_or_build_sim_hold_bundle,
+    sim_hold_all_captions,
+)
 from lerobot.rl.flowdpg.modeling_critic import Flux3TwinCritic
 from lerobot.rl.flowdpg.trainer import (
     CaptionContextCache,
@@ -56,6 +61,11 @@ def main() -> None:
     ap.add_argument("--output-dir", type=Path, default=None)
     ap.add_argument("--no-aim", action="store_true")
     ap.add_argument("--cache-only", action="store_true", help="Pre-build VideoVAE snapshot latent caches and exit.")
+    ap.add_argument(
+        "--local-sim-hold-val",
+        action="store_true",
+        help="Run 16-scene sim lego_hold probe locally on save steps (off by default when chase_validate runs on Spark).",
+    )
     args = ap.parse_args()
 
     init_logging()
@@ -82,7 +92,15 @@ def main() -> None:
             device=device,
         )
 
+    sim_hold_bundle = None
+    if cfg.sim_hold_val_enable and (args.cache_only or args.local_sim_hold_val):
+        sim_hold_bundle = load_or_build_sim_hold_bundle(cfg, device=device)
+
     if args.cache_only:
+        if sim_hold_bundle is not None:
+            torch_dt_c = torch.bfloat16 if cfg.dtype == "bfloat16" else torch.float32
+            cc_warm = CaptionContextCache(cfg, dtype=torch_dt_c)
+            load_or_build_sim_hold_bundle(cfg, caption_cache=cc_warm, device=device)
         logging.info("[FlowDPGCritic] VideoVAE snapshot caches verified/built for all sources. Exiting (--cache-only).")
         return
 
@@ -92,6 +110,8 @@ def main() -> None:
     all_caps = set(train_dataset.all_realized_captions())
     if val_dataset is not None:
         all_caps.update(val_dataset.all_realized_captions())
+    if args.local_sim_hold_val and sim_hold_bundle is not None:
+        all_caps.update(sim_hold_all_captions(sim_hold_bundle))
     caption_cache.warm_and_offload(all_caps, device=device)
 
     # 3. Build Flux3TwinCritic, load pretrained Lego FLUX 3 pathways, move to GPU.
@@ -173,11 +193,18 @@ def main() -> None:
         step_sec = time.perf_counter() - t0
         step_metrics = {k: float(np.mean(vals)) for k, vals in agg.items()}
         step_metrics["optim/grad_norm"] = grad_norm
+        for grp in optimizer.param_groups:
+            gname = grp.get("name", "param")
+            step_metrics[f"optim/lr_{gname}"] = float(grp["lr"])
         step_metrics["run/step_seconds"] = step_sec
         if device.type == "cuda":
             step_metrics["run/gpu_peak_gib"] = float(torch.cuda.max_memory_allocated(device) / (1024**3))
 
-        if step % cfg.val_freq == 0 and val_dataset is not None:
+        is_log_step = step == 1 or step % cfg.log_freq == 0
+        is_val_step = step == 1 or (cfg.val_freq > 0 and step % cfg.val_freq == 0)
+        is_save_step = (cfg.save_freq > 0 and step % cfg.save_freq == 0) or step == cfg.total_steps
+        if is_val_step and val_dataset is not None:
+            # Fixed stationary seed (cfg.seed + 12345) so step-to-step changes reflect critic weights only!
             val_m = evaluate_validation_metrics(
                 critic,
                 val_dataset,
@@ -185,35 +212,97 @@ def main() -> None:
                 cfg,
                 device,
                 num_batches=cfg.val_eval_batches,
-                seed=cfg.seed + step,
+                seed=cfg.seed + 12345,
             )
             step_metrics.update(val_m)
 
-        if step == 1 or step % cfg.log_freq == 0 or step % cfg.val_freq == 0:
+        if args.local_sim_hold_val and (step == 1 or is_save_step) and sim_hold_bundle is not None:
+            sim_val_dir = out_dir / "local_sim_hold" / f"step_{step:08d}"
+            sim_m = evaluate_sim_lego_hold_probe(
+                critic,
+                caption_cache,
+                cfg,
+                sim_hold_bundle,
+                device,
+                out_png=sim_val_dir / "lego_hold_grid.png",
+                out_json=sim_val_dir / "lego_hold_summary.json",
+            )
+            step_metrics.update(sim_m)
+
+        if is_log_step or is_val_step or is_save_step:
             headline = (
                 f"[CRITIC] step={step:04d}/{cfg.total_steps}  "
                 f"L_q={step_metrics['loss/q']:.4f}  L_v={step_metrics['loss/v']:.4f}  "
+                f"L_red={step_metrics.get('loss/ik_redirect', 0.0):.4f}  "
                 f"Q={step_metrics['critic/q_mean']:.3f}  V-Q={step_metrics['critic/v_minus_q']:+.3f}  "
                 f"corr_G={step_metrics['critic/corr_return_to_go']:.3f}  "
                 f"Q>shuf={step_metrics['critic/q_data_above_other']:.2f}  "
-                f"|dQ_shuf|={step_metrics['critic/q_other_abs_change']:.3f}  "
                 f"gnorm={grad_norm:.2f}  ({step_sec:.1f}s)"
             )
+            if "critic/redir_ca_interaction" in step_metrics:
+                headline += (
+                    f"  red_CA={step_metrics['critic/redir_ca_interaction']:+.3f}"
+                    f"({step_metrics.get('critic/redir_quad_win', 0.0):.2f})"
+                )
+            tier_parts = [
+                f"{lbl}={step_metrics[k]:.3f}"
+                for lbl, k in (
+                    ("Q_succ", "critic/q_on_success"),
+                    ("Q_wrong", "critic/q_on_wrong_subtask"),
+                    ("Q_fail", "critic/q_on_hard_fail"),
+                )
+                if k in step_metrics
+            ]
+            if tier_parts:
+                headline += "  [" + " ".join(tier_parts) + "]"
             if "heldout/q_clean_minus_mistake" in step_metrics:
                 headline += f"  clean-mist={step_metrics['heldout/q_clean_minus_mistake']:+.3f}"
-            if "heldout/q_quality_high_minus_std" in step_metrics:
-                headline += f"  hiQ-stdQ={step_metrics['heldout/q_quality_high_minus_std']:+.3f}"
-            if "val/corr_return_to_go" in step_metrics:
-                headline += f"  val_corr={step_metrics['val/corr_return_to_go']:.3f}"
-            if "val/subtask_coord_swap_gap" in step_metrics:
-                headline += f"  val_coord_gap={step_metrics['val/subtask_coord_swap_gap']:+.3f}"
             logging.info(headline)
+
+            if "val/loss_q" in step_metrics:
+                val_line = (
+                    f"[CRITIC VAL] step={step:04d}  "
+                    f"val_L_q={step_metrics['val/loss_q']:.4f}  "
+                    f"val_td={step_metrics['val/td_error']:.4f}  "
+                    f"val_corr={step_metrics['val/corr_return_to_go']:.3f}  "
+                    f"val_Q>shuf={step_metrics['val/q_data_above_other']:.2f}"
+                )
+                for lbl, k, signed in (
+                    ("CA_far", "val/ca_interaction_far", True),
+                    ("quad_win", "val/ca_quad_win_far", False),
+                    ("near_win", "val/instate_near_win", False),
+                    ("g_steer", "val/grad_steer_cos", True),
+                    ("coord_gap", "val/subtask_coord_swap_gap", True),
+                    ("v_coord_gap", "val/v_only_coord_swap_gap", True),
+                    ("piece_gap", "val/subtask_piece_swap_gap", True),
+                    ("swap_img", "val/swap_image", False),
+                    ("swap_dep", "val/swap_depth", False),
+                ):
+                    if k in step_metrics:
+                        fmt = f"{step_metrics[k]:+.4f}" if signed else f"{step_metrics[k]:.3f}"
+                        val_line += f"  {lbl}={fmt}"
+                logging.info(val_line)
+
+            if "val_sim_hold/ca_interaction" in step_metrics:
+                logging.info(
+                    "[CRITIC SIM HOLD] step=%04d  CA_int=%+.4f  top1=%.2f  err_studs=%.1f(resid %.1f)  rho=%+.2f  LR_win=%.2f  grad_cos=%+.2f  swap_cos=%+.2f",
+                    step,
+                    step_metrics["val_sim_hold/ca_interaction"],
+                    step_metrics["val_sim_hold/ca_row_top1"],
+                    step_metrics["val_sim_hold/raw_slot_argmax_err_studs"],
+                    step_metrics["val_sim_hold/resid_slot_argmax_err_studs"],
+                    step_metrics["val_sim_hold/slot_spearman_rho"],
+                    step_metrics["val_sim_hold/lr_pair_win_rate"],
+                    step_metrics["val_sim_hold/grad_hold_to_target_cos"],
+                    step_metrics["val_sim_hold/grad_pair_contrast_cos"],
+                )
 
             if aim_run is not None:
                 for k, v in step_metrics.items():
-                    aim_run.track(v, name=f"train/{k}", step=step)
+                    track_name = k if k.startswith(("val/", "val_sim_hold/")) else f"train/{k}"
+                    aim_run.track(v, name=track_name, step=step)
 
-        if step % cfg.save_freq == 0 or step == cfg.total_steps:
+        if is_save_step:
             save_critic_checkpoint(out_dir, step, critic, cfg, text_stem=caption_cache.text_stem)
 
     if aim_run is not None:

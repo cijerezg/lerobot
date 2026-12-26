@@ -43,6 +43,7 @@ import argparse  # noqa: E402
 import json  # noqa: E402
 import re  # noqa: E402
 from pathlib import Path  # noqa: E402
+from typing import Any  # noqa: E402
 
 import matplotlib  # noqa: E402
 
@@ -399,6 +400,273 @@ def fit(image: np.ndarray, width: int, height: int) -> np.ndarray:
     return np.asarray(Image.fromarray(np.ascontiguousarray(image)).resize((width, height), Image.BILINEAR))
 
 
+def render_records_sim(
+    records: Any,
+    out_dir: str | Path,
+    *,
+    anchors: list[int] | None = None,
+    episodes: set[int] | None = None,
+    time_scale: float = 1.0,
+    execute_sim: bool = False,
+    substeps: int = 17,
+    no_gravcomp: bool = False,
+    dataset_root_override: str | None = None,
+    no_video: bool = False,
+    sample_labels: list[str] | None = None,
+    sample_hex_colors: list[str] | None = None,
+    demo_label: str | None = None,
+    legend_override: str | None = None,
+    filename_pattern: str = "anchor{anchor:03d}_ep{episode:04d}_fr{frame:06d}.mp4",
+    filenames: list[str] | None = None,
+    video_clips: dict[str, list[list[np.ndarray]]] | None = None,
+    write_summary_json: bool = True,
+) -> dict[str, Any]:
+    """Render side-by-side MuJoCo ReBot B601 trajectory MP4s from an NPZ archive or in-memory dict."""
+    rec_keys = set(records.files) if hasattr(records, "files") else set(records.keys())
+    fps = float(records["fps"])
+    table_z = float(records["table_z"])
+    joint_names = [str(name) for name in records["joint_names"]]
+    camera_labels = [key[len("image_") :] for key in rec_keys if key.startswith("image_")]
+    has_fast = "fast_chunk" in rec_keys
+    n_anchors, n_samples = records["sample_chunks"].shape[:2]
+    chosen = list(range(n_anchors)) if anchors is None else list(anchors)
+    if episodes is not None:
+        chosen = [a for a in chosen if int(records["episode"][a]) in episodes]
+
+    video = None
+    dataset_root = dataset_root_override or (
+        str(records["dataset_root"]) if "dataset_root" in rec_keys else ""
+    )
+    if not no_video and dataset_root and Path(dataset_root).is_dir() and "dataset_repo_id" in rec_keys:
+        video = ChunkVideo(str(records["dataset_repo_id"]), dataset_root, fps)
+
+    model = load_model(table_z, gravcomp=not no_gravcomp)
+    model.opt.timestep = 1.0 / fps / substeps
+    data = mujoco.MjData(model)
+    arm = Arm(model)
+    plain_lighting(model)
+    renderer = mujoco.Renderer(model, PANEL, PANEL)
+    renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SKYBOX] = 0
+    demo_rgb = hex_rgb(DEMO_COLOR)
+    measured_rgb = hex_rgb(MEASURED_COLOR)
+    fast_rgb = hex_rgb(FAST_COLOR)
+    palette = sample_hex_colors if sample_hex_colors else SAMPLE_COLORS
+    sample_colors = [hex_rgb(palette[k % len(palette)]) for k in range(n_samples)]
+    panel_colors = [demo_rgb, *sample_colors]
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    width = (n_samples + 1) * PANEL + CAM_W
+    height = TITLE_H + PANEL + CAP_H + PLOT_H
+    video_fps = max(int(round(fps / time_scale)), 1)
+    if legend_override is not None:
+        legend = legend_override
+    else:
+        legend = "grey = demo command, colours = flow samples"
+        if execute_sim:
+            legend = "grey = demo command, black = real follower, colours = flow samples (dashed = sim achieved), small sphere = command target"
+        if has_fast:
+            legend += f", {FAST_COLOR} path = FAST decode"
+
+    anchors_summary = []
+    for anchor in chosen:
+        episode = int(records["episode"][anchor])
+        frame = int(records["frame"][anchor])
+        subtask = str(records["subtask"][anchor]) or "-"
+        state = np.asarray(records["state"][anchor], dtype=np.float64)[: len(joint_names)]
+        gt_chunk = np.asarray(records["gt_chunk"][anchor], dtype=np.float64)
+        gt_chunk = gt_chunk[~np.isnan(gt_chunk[:, 0])]
+        measured = np.asarray(records["measured_states"][anchor], dtype=np.float64)
+        measured = measured[~np.isnan(measured[:, 0])][:, : len(joint_names)]
+        samples = [
+            np.asarray(chunk, dtype=np.float64)[~np.isnan(np.asarray(chunk, dtype=np.float64)[:, 0])]
+            for chunk in records["sample_chunks"][anchor]
+        ]
+        horizon = len(gt_chunk)
+        command_paths = [arm.ee_path(chunk) for chunk in samples]
+        demo_path = arm.ee_path(gt_chunk)
+        measured_path = arm.ee_path(measured) if len(measured) else demo_path[:1]
+        fast_path = None
+        if has_fast:
+            fast_chunk = np.asarray(records["fast_chunk"][anchor], dtype=np.float64)
+            fast_chunk = fast_chunk[~np.isnan(fast_chunk[:, 0])]
+            if len(fast_chunk):
+                fast_path = arm.ee_path(fast_chunk)
+        runs = (
+            [execute(model, data, state, chunk, substeps) for chunk in samples] if execute_sim else None
+        )
+        if video_clips is not None:
+            clips = {
+                label: video_clips[label][anchor]
+                for label in camera_labels
+                if label in video_clips and anchor < len(video_clips[label])
+            }
+        elif video:
+            clips = {label: video.frames(episode, frame, horizon, label) for label in camera_labels}
+        else:
+            clips = {}
+        drawn = [demo_path, measured_path, *command_paths]
+        if fast_path is not None:
+            drawn.append(fast_path)
+        if execute_sim and runs is not None:
+            drawn += [ee for _, ee, _ in runs]
+        camera = anchor_camera(np.concatenate(drawn), table_z)
+
+        final_spread = max(
+            (
+                np.linalg.norm(command_paths[i][-1] - command_paths[j][-1])
+                for i in range(n_samples)
+                for j in range(i + 1, n_samples)
+            ),
+            default=0.0,
+        )
+        per_sample = []
+        base_demo_lbl = demo_label or ("demo: real follower" if execute_sim else "demo command")
+        captions = [(base_demo_lbl, "")]
+        for k, path in enumerate(command_paths):
+            s_lbl = sample_labels[k] if (sample_labels and k < len(sample_labels)) else f"sample {k}"
+            row = {
+                "clearance_mm": float(records["sample_clearance"][anchor][k] * 1000),
+                "final_vs_demo_mm": float(np.linalg.norm(path[-1] - demo_path[-1]) * 1000),
+                "path_mm": float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum() * 1000),
+            }
+            if execute_sim and runs is not None:
+                qpos, ee, touched = runs[k]
+                row["contact_ticks"] = int(touched.sum())
+                row["max_lag_mm"] = float(np.linalg.norm(ee - path, axis=1).max() * 1000)
+                row["final_vs_demo_mm"] = float(np.linalg.norm(ee[-1] - demo_path[-1]) * 1000)
+                second = f"table contact {row['contact_ticks']} ticks   max lag {row['max_lag_mm']:.0f} mm"
+            else:
+                second = f"path {row['path_mm']:.0f} mm"
+            captions.append(
+                (
+                    f"{s_lbl}   clearance {row['clearance_mm']:.0f} mm   vs init {row['final_vs_demo_mm']:.0f} mm",
+                    second,
+                )
+            )
+            per_sample.append(row)
+        title = f"anchor {anchor}   episode {episode}   frame {frame}   subtask: {subtask}"
+        if n_samples > 1:
+            title += f"   final EE spread: {final_spread * 1000:.0f} mm"
+
+        achieved = (
+            [np.stack([from_qpos(q) for q in qpos]) for qpos, _, _ in runs]
+            if (execute_sim and runs is not None)
+            else None
+        )
+        strip, geometry = joint_strip(
+            width,
+            joint_names,
+            fps,
+            gt_chunk,
+            samples,
+            sample_colors,
+            measured if execute_sim else None,
+            achieved,
+        )
+        stills = {label: fit(records[f"image_{label}"][anchor], CAM_W, CAM_H) for label in camera_labels}
+
+        name = (
+            filenames[anchor]
+            if (filenames is not None and anchor < len(filenames))
+            else filename_pattern.format(anchor=anchor, episode=episode, frame=frame)
+        )
+        out_file = out / name
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        writer = VideoWriter(out_file, video_fps, width, height)
+        for step in range(horizon):
+            canvas = np.full((height, width, 3), 255, dtype=np.uint8)
+            for p in range(n_samples + 1):
+                paths = [(demo_path, demo_rgb, 0.002)]
+                if fast_path is not None:
+                    paths.append((fast_path, fast_rgb, 0.0015))
+                if p == 0:
+                    if execute_sim:
+                        paths.append((measured_path, measured_rgb, 0.002))
+                        pose_step = min(step, len(measured) - 1)
+                        qpos = to_qpos(measured[pose_step]) if len(measured) else to_qpos(gt_chunk[step])
+                        markers = [
+                            (demo_path[step], demo_rgb, 0.005),
+                            (measured_path[pose_step], measured_rgb, 0.007),
+                        ]
+                    else:
+                        qpos = to_qpos(gt_chunk[step])
+                        markers = [(demo_path[step], demo_rgb, 0.007)]
+                else:
+                    k = p - 1
+                    paths.append((command_paths[k], sample_colors[k], 0.0015))
+                    if execute_sim and runs is not None:
+                        qpos_run, ee, _ = runs[k]
+                        qpos = qpos_run[step]
+                        paths.append((ee[: step + 1], sample_colors[k], 0.003))
+                        markers = [(command_paths[k][step], sample_colors[k], 0.005)]
+                    else:
+                        qpos = to_qpos(samples[k][step])
+                        markers = [(command_paths[k][step], sample_colors[k], 0.007)]
+                arm.tint(panel_colors[p])
+                x = p * PANEL
+                canvas[TITLE_H : TITLE_H + PANEL, x : x + PANEL] = render_panel(
+                    renderer, arm, camera, qpos, paths, markers
+                )
+                canvas[TITLE_H : TITLE_H + 4, x : x + PANEL] = rgb255(panel_colors[p])
+            x = (n_samples + 1) * PANEL
+            for c, label in enumerate(camera_labels):
+                frames = clips.get(label)
+                image = fit(frames[step], CAM_W, CAM_H) if frames and step < len(frames) else stills[label]
+                canvas[TITLE_H + c * CAM_H : TITLE_H + (c + 1) * CAM_H, x : x + CAM_W] = image
+            plot_y = TITLE_H + PANEL + CAP_H
+            canvas[plot_y:, :] = strip
+            for x0, x_per_s, y_top, y_bottom in geometry:
+                cursor = int(round(x0 + x_per_s * step / fps))
+                canvas[plot_y + y_top : plot_y + y_bottom, max(cursor - 1, 0) : cursor + 1] = (30, 30, 30)
+
+            image = Image.fromarray(canvas)
+            draw = ImageDraw.Draw(image)
+            draw.text((8, 4), title, fill=(20, 20, 20), font=FONT)
+            draw.text((8, 20), legend, fill=(90, 90, 90), font=FONT)
+            for p, (first, second) in enumerate(captions):
+                draw.text((p * PANEL + 8, TITLE_H + PANEL + 2), first, fill=(20, 20, 20), font=FONT)
+                draw.text((p * PANEL + 8, TITLE_H + PANEL + 17), second, fill=(90, 90, 90), font=FONT)
+            for c, label in enumerate(camera_labels):
+                draw.text((x + 6, TITLE_H + c * CAM_H + 4), label, fill=(255, 255, 255), font=FONT)
+            writer.write(np.asarray(image))
+        writer.close()
+
+        anchors_summary.append(
+            {
+                "anchor": int(anchor),
+                "episode": episode,
+                "frame": frame,
+                "subtask": subtask,
+                "file": name,
+                "final_spread_mm": float(final_spread * 1000),
+                "samples": per_sample,
+            }
+        )
+
+    renderer.close()
+    summary: dict[str, Any] = {
+        "execute": bool(execute_sim),
+        "time_scale": time_scale,
+        "n_anchors": len(anchors_summary),
+        "n_samples": int(n_samples),
+        "final_spread_mm_mean": float(np.mean([a["final_spread_mm"] for a in anchors_summary]))
+        if anchors_summary
+        else None,
+        "anchors": anchors_summary,
+    }
+    if execute_sim and anchors_summary:
+        summary["contact_anchor_fraction"] = float(
+            np.mean([any(s["contact_ticks"] > 0 for s in a["samples"]) for a in anchors_summary])
+        )
+        summary["max_lag_mm_mean"] = float(
+            np.mean([s["max_lag_mm"] for a in anchors_summary for s in a["samples"]])
+        )
+    if write_summary_json:
+        (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    return summary
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -431,231 +699,22 @@ def main() -> None:
     args = parser.parse_args()
 
     records = np.load(args.records)
-    fps = float(records["fps"])
-    table_z = float(records["table_z"])
-    joint_names = [str(name) for name in records["joint_names"]]
-    camera_labels = [key[len("image_") :] for key in records.files if key.startswith("image_")]
-    has_fast = "fast_chunk" in records.files
-    n_anchors, n_samples = records["sample_chunks"].shape[:2]
-    chosen = list(range(n_anchors))
-    if args.anchors:
-        chosen = [int(a) for a in args.anchors.split(",")]
-    if args.episodes:
-        wanted = {int(e) for e in args.episodes.split(",")}
-        chosen = [a for a in chosen if int(records["episode"][a]) in wanted]
-
-    video = None
-    dataset_root = args.dataset_root or (
-        str(records["dataset_root"]) if "dataset_root" in records.files else ""
-    )
-    if not args.no_video and dataset_root and Path(dataset_root).is_dir():
-        video = ChunkVideo(str(records["dataset_repo_id"]), dataset_root, fps)
-        print(f"playing video from {dataset_root}")
-    elif not args.no_video:
-        print(f"dataset root {dataset_root!r} not found here; showing anchor still frames")
-
-    model = load_model(table_z, gravcomp=not args.no_gravcomp)
-    model.opt.timestep = 1.0 / fps / args.substeps
-    data = mujoco.MjData(model)
-    arm = Arm(model)
-    plain_lighting(model)
-    renderer = mujoco.Renderer(model, PANEL, PANEL)
-    renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SKYBOX] = 0
-    demo_rgb = hex_rgb(DEMO_COLOR)
-    measured_rgb = hex_rgb(MEASURED_COLOR)
-    fast_rgb = hex_rgb(FAST_COLOR)
-    sample_colors = [hex_rgb(SAMPLE_COLORS[k % len(SAMPLE_COLORS)]) for k in range(n_samples)]
-    panel_colors = [demo_rgb, *sample_colors]
-
+    chosen = [int(a) for a in args.anchors.split(",")] if args.anchors else None
+    wanted = {int(e) for e in args.episodes.split(",")} if args.episodes else None
     out = Path(args.out) if args.out else Path(args.records).with_name("action_trace_sim")
-    out.mkdir(parents=True, exist_ok=True)
-    width = (n_samples + 1) * PANEL + CAM_W
-    height = TITLE_H + PANEL + CAP_H + PLOT_H
-    video_fps = int(round(fps / args.time_scale))
-    legend = "grey = demo command, colours = flow samples"
-    if args.execute:
-        legend = "grey = demo command, black = real follower, colours = flow samples (dashed = sim achieved), small sphere = command target"
-    if has_fast:
-        legend += f", {FAST_COLOR} path = FAST decode"
-
-    anchors_summary = []
-    for anchor in chosen:
-        episode = int(records["episode"][anchor])
-        frame = int(records["frame"][anchor])
-        subtask = str(records["subtask"][anchor]) or "-"
-        state = np.asarray(records["state"][anchor], dtype=np.float64)[: len(joint_names)]
-        gt_chunk = records["gt_chunk"][anchor]
-        gt_chunk = gt_chunk[~np.isnan(gt_chunk[:, 0])]
-        measured = records["measured_states"][anchor]
-        measured = measured[~np.isnan(measured[:, 0])][:, : len(joint_names)]
-        samples = [chunk[~np.isnan(chunk[:, 0])] for chunk in records["sample_chunks"][anchor]]
-        horizon = len(gt_chunk)
-        command_paths = [arm.ee_path(chunk) for chunk in samples]
-        demo_path = arm.ee_path(gt_chunk)
-        measured_path = arm.ee_path(measured) if len(measured) else demo_path[:1]
-        fast_path = None
-        if has_fast:
-            fast_chunk = records["fast_chunk"][anchor]
-            fast_chunk = fast_chunk[~np.isnan(fast_chunk[:, 0])]
-            if len(fast_chunk):
-                fast_path = arm.ee_path(fast_chunk)
-        runs = (
-            [execute(model, data, state, chunk, args.substeps) for chunk in samples] if args.execute else None
-        )
-        clips = (
-            {label: video.frames(episode, frame, horizon, label) for label in camera_labels} if video else {}
-        )
-        drawn = [demo_path, measured_path, *command_paths]
-        if fast_path is not None:
-            drawn.append(fast_path)
-        if args.execute:
-            drawn += [ee for _, ee, _ in runs]
-        camera = anchor_camera(np.concatenate(drawn), table_z)
-
-        final_spread = max(
-            (
-                np.linalg.norm(command_paths[i][-1] - command_paths[j][-1])
-                for i in range(n_samples)
-                for j in range(i + 1, n_samples)
-            ),
-            default=0.0,
-        )
-        per_sample = []
-        captions = [("demo: real follower" if args.execute else "demo command", "")]
-        for k, path in enumerate(command_paths):
-            row = {
-                "clearance_mm": float(records["sample_clearance"][anchor][k] * 1000),
-                "final_vs_demo_mm": float(np.linalg.norm(path[-1] - demo_path[-1]) * 1000),
-                "path_mm": float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum() * 1000),
-            }
-            if args.execute:
-                qpos, ee, touched = runs[k]
-                row["contact_ticks"] = int(touched.sum())
-                row["max_lag_mm"] = float(np.linalg.norm(ee - path, axis=1).max() * 1000)
-                row["final_vs_demo_mm"] = float(np.linalg.norm(ee[-1] - demo_path[-1]) * 1000)
-                second = f"table contact {row['contact_ticks']} ticks   max lag {row['max_lag_mm']:.0f} mm"
-            else:
-                second = f"path {row['path_mm']:.0f} mm"
-            captions.append(
-                (
-                    f"sample {k}   clearance {row['clearance_mm']:.0f} mm   final vs demo {row['final_vs_demo_mm']:.0f} mm",
-                    second,
-                )
-            )
-            per_sample.append(row)
-        title = f"anchor {anchor}   episode {episode}   frame {frame}   subtask: {subtask}   final EE spread across samples: {final_spread * 1000:.0f} mm"
-
-        achieved = [np.stack([from_qpos(q) for q in qpos]) for qpos, _, _ in runs] if args.execute else None
-        strip, geometry = joint_strip(
-            width,
-            joint_names,
-            fps,
-            gt_chunk,
-            samples,
-            sample_colors,
-            measured if args.execute else None,
-            achieved,
-        )
-        stills = {label: fit(records[f"image_{label}"][anchor], CAM_W, CAM_H) for label in camera_labels}
-
-        name = f"anchor{anchor:03d}_ep{episode:04d}_fr{frame:06d}.mp4"
-        writer = VideoWriter(out / name, video_fps, width, height)
-        for step in range(horizon):
-            canvas = np.full((height, width, 3), 255, dtype=np.uint8)
-            # Arm panels: demo first, then every sample.
-            for p in range(n_samples + 1):
-                paths = [(demo_path, demo_rgb, 0.002)]
-                if fast_path is not None:
-                    paths.append((fast_path, fast_rgb, 0.0015))
-                if p == 0:
-                    if args.execute:
-                        paths.append((measured_path, measured_rgb, 0.002))
-                        pose_step = min(step, len(measured) - 1)
-                        qpos = to_qpos(measured[pose_step]) if len(measured) else to_qpos(gt_chunk[step])
-                        markers = [
-                            (demo_path[step], demo_rgb, 0.005),
-                            (measured_path[pose_step], measured_rgb, 0.007),
-                        ]
-                    else:
-                        qpos = to_qpos(gt_chunk[step])
-                        markers = [(demo_path[step], demo_rgb, 0.007)]
-                else:
-                    k = p - 1
-                    paths.append((command_paths[k], sample_colors[k], 0.0015))
-                    if args.execute:
-                        qpos_run, ee, _ = runs[k]
-                        qpos = qpos_run[step]
-                        paths.append((ee[: step + 1], sample_colors[k], 0.003))
-                        markers = [(command_paths[k][step], sample_colors[k], 0.005)]
-                    else:
-                        qpos = to_qpos(samples[k][step])
-                        markers = [(command_paths[k][step], sample_colors[k], 0.007)]
-                arm.tint(panel_colors[p])
-                x = p * PANEL
-                canvas[TITLE_H : TITLE_H + PANEL, x : x + PANEL] = render_panel(
-                    renderer, arm, camera, qpos, paths, markers
-                )
-                canvas[TITLE_H : TITLE_H + 4, x : x + PANEL] = rgb255(panel_colors[p])
-            # Cameras, stacked at the right end of the arm row.
-            x = (n_samples + 1) * PANEL
-            for c, label in enumerate(camera_labels):
-                frames = clips.get(label)
-                image = fit(frames[step], CAM_W, CAM_H) if frames and step < len(frames) else stills[label]
-                canvas[TITLE_H + c * CAM_H : TITLE_H + (c + 1) * CAM_H, x : x + CAM_W] = image
-            # Joint strip with the cursor.
-            plot_y = TITLE_H + PANEL + CAP_H
-            canvas[plot_y:, :] = strip
-            for x0, x_per_s, y_top, y_bottom in geometry:
-                cursor = int(round(x0 + x_per_s * step / fps))
-                canvas[plot_y + y_top : plot_y + y_bottom, cursor - 1 : cursor + 1] = (30, 30, 30)
-
-            image = Image.fromarray(canvas)
-            draw = ImageDraw.Draw(image)
-            draw.text((8, 4), title, fill=(20, 20, 20), font=FONT)
-            draw.text((8, 20), legend, fill=(90, 90, 90), font=FONT)
-            for p, (first, second) in enumerate(captions):
-                draw.text((p * PANEL + 8, TITLE_H + PANEL + 2), first, fill=(20, 20, 20), font=FONT)
-                draw.text((p * PANEL + 8, TITLE_H + PANEL + 17), second, fill=(90, 90, 90), font=FONT)
-            for c, label in enumerate(camera_labels):
-                draw.text((x + 6, TITLE_H + c * CAM_H + 4), label, fill=(255, 255, 255), font=FONT)
-            writer.write(np.asarray(image))
-        writer.close()
-
-        anchors_summary.append(
-            {
-                "anchor": int(anchor),
-                "episode": episode,
-                "frame": frame,
-                "subtask": subtask,
-                "file": name,
-                "final_spread_mm": float(final_spread * 1000),
-                "samples": per_sample,
-            }
-        )
-        print(
-            f"anchor {anchor}: ep{episode} frame {frame}  final spread {final_spread * 1000:.0f} mm  -> {name}"
-        )
-
-    renderer.close()
-    summary = {
-        "execute": bool(args.execute),
-        "time_scale": args.time_scale,
-        "n_anchors": len(anchors_summary),
-        "n_samples": int(n_samples),
-        "final_spread_mm_mean": float(np.mean([a["final_spread_mm"] for a in anchors_summary]))
-        if anchors_summary
-        else None,
-        "anchors": anchors_summary,
-    }
-    if args.execute and anchors_summary:
-        summary["contact_anchor_fraction"] = float(
-            np.mean([any(s["contact_ticks"] > 0 for s in a["samples"]) for a in anchors_summary])
-        )
-        summary["max_lag_mm_mean"] = float(
-            np.mean([s["max_lag_mm"] for a in anchors_summary for s in a["samples"]])
-        )
-    (out / "summary.json").write_text(json.dumps(summary, indent=2))
-    print(f"wrote {len(anchors_summary)} videos and summary.json to {out}")
+    summary = render_records_sim(
+        records,
+        out,
+        anchors=chosen,
+        episodes=wanted,
+        time_scale=args.time_scale,
+        execute_sim=bool(args.execute),
+        substeps=args.substeps,
+        no_gravcomp=bool(args.no_gravcomp),
+        dataset_root_override=args.dataset_root,
+        no_video=bool(args.no_video),
+    )
+    print(f"wrote {len(summary['anchors'])} videos and summary.json to {out}")
 
 
 if __name__ == "__main__":

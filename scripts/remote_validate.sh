@@ -12,6 +12,7 @@
 #   lerobot/scripts/remote_validate.sh --sim outputs/runs/.../checkpoints/000400   # MuJoCo nail-clipper eval instead of the probes
 #   lerobot/scripts/remote_validate.sh --with-sim outputs/runs/.../checkpoints/000400   # probes, then the sim eval, one pass (chase: -- --with-sim)
 #   lerobot/scripts/remote_validate.sh outputs/runs/<tinyflux run>/checkpoints/001000    # a tinyflux_rl checkpoint: validate_tinyflux.py instead of the probes
+#   lerobot/scripts/remote_validate.sh outputs/runs/<flowdpg critic>/checkpoints/000400  # a flowdpg critic checkpoint: validate_flowdpg_critic.py instead of the probes
 #
 # The remote run is launched detached (setsid + nohup), so a dropped ssh does not kill
 # a two-hour probe suite — the tail reconnects, and `--attach` picks a run back up from
@@ -92,10 +93,12 @@ CODE="${CODE:-$WS}"
 [[ -d "$CODE" ]] || die "code tree not found: $CODE"
 CODE="$(cd "$CODE" && pwd)"
 if (( SIM )); then CONFIG="${CONFIG:-$WS/config_rl_sim.yaml}"; LAUNCHER=run_sim_eval.sh; else CONFIG="${CONFIG:-$WS/config_rl_validate.yaml}"; LAUNCHER=run_probes.sh; fi
-[[ -f "$CONFIG" ]] || die "config not found: $CONFIG"
 (( SIM && WITH_SIM )) && die "--sim and --with-sim are exclusive"
 SIM_CONFIG="${SIM_CONFIG:-$WS/config_rl_sim.yaml}"  # --with-sim: sim config; SIM_LAYOUTS = layouts (default: the registry's eval set); SIM_EVAL_ARGS = run_sim_eval.sh's extra flags
-(( WITH_SIM )) && { [[ -f "$SIM_CONFIG" ]] || die "sim config not found: $SIM_CONFIG"; }
+if [[ ! -f "$CKPT/critic_config.json" ]]; then
+  [[ -f "$CONFIG" ]] || die "config not found: $CONFIG"
+  (( WITH_SIM )) && { [[ -f "$SIM_CONFIG" ]] || die "sim config not found: $SIM_CONFIG"; }
+fi
 
 if   [[ -d "$CODE/src/lerobot" ]];         then SRC="$CODE/src/lerobot"
 elif [[ -d "$CODE/lerobot/src/lerobot" ]]; then SRC="$CODE/lerobot/src/lerobot"
@@ -108,13 +111,21 @@ else die "no .venv found under $CODE or $WS"; fi
 [[ -d "$CKPT" ]] || die "checkpoint not found: $CKPT"
 CKPT="$(cd "$CKPT" && pwd)"
 if [[ -d "$CKPT/pretrained_model" ]]; then MODEL="$CKPT/pretrained_model"; else MODEL="$CKPT"; fi
-[[ -f "$MODEL/config.json" ]] || die "no config.json in $MODEL — is that a checkpoint?"
-# A tinyflux_rl checkpoint (the type in its config.json) runs scripts/sim_builders/small_objects/validate_tinyflux.py: no probe
-# config, no buffer cache. TINYFLUX_VAL_ARGS = the script's extra flags (--scenes 2 --frames 64 ...).
+FLOWDPG_CRITIC=0
 TINYFLUX=0
-[[ "$("$VENV/bin/python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["type"])' "$MODEL/config.json")" == tinyflux_rl ]] && TINYFLUX=1
-(( TINYFLUX && (SIM || WITH_SIM) )) && die "--sim / --with-sim are not for a tinyflux_rl checkpoint"
-if (( TINYFLUX )); then CONFIG="$MODEL/train_config.json"; LAUNCHER=sim_builders/small_objects/validate_tinyflux.py; fi
+if [[ -f "$MODEL/critic_config.json" ]]; then
+  FLOWDPG_CRITIC=1
+  (( SIM )) && die "--sim is not for a flowdpg critic checkpoint (pass --with-sim for optional MuJoCo chunk MP4s)"
+  CONFIG="$MODEL/critic_config.json"
+  LAUNCHER="lerobot.scripts.validate_flowdpg_critic"
+else
+  [[ -f "$MODEL/config.json" ]] || die "no config.json or critic_config.json in $MODEL — is that a checkpoint?"
+  # A tinyflux_rl checkpoint (the type in its config.json) runs scripts/sim_builders/small_objects/validate_tinyflux.py: no probe
+  # config, no buffer cache. TINYFLUX_VAL_ARGS = the script's extra flags (--scenes 2 --frames 64 ...).
+  [[ "$("$VENV/bin/python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["type"])' "$MODEL/config.json")" == tinyflux_rl ]] && TINYFLUX=1
+  (( TINYFLUX && (SIM || WITH_SIM) )) && die "--sim / --with-sim are not for a tinyflux_rl checkpoint"
+  if (( TINYFLUX )); then CONFIG="$MODEL/train_config.json"; LAUNCHER=sim_builders/small_objects/validate_tinyflux.py; fi
+fi
 SMALL="$WS/lerobot/scripts/sim_builders"
 SIM_RL="$WS/outputs/sim_rl"
 
@@ -154,7 +165,7 @@ info "workspace  $WS"
 info "code       $SRC  (venv: $VENV)"
 info "checkpoint $MODEL"
 info "config     $CONFIG"
-info "launcher   $LAUNCHER$( (( WITH_SIM )) && echo " + run_sim_eval.sh ($SIM_CONFIG)")"
+info "launcher   $LAUNCHER$( (( WITH_SIM && FLOWDPG_CRITIC )) && echo " (--with-sim)" )$( (( WITH_SIM && ! FLOWDPG_CRITIC )) && echo " + run_sim_eval.sh ($SIM_CONFIG)")"
 info "run dir    $RUN_DIR"
 info "results    $RESULT_DIR"
 
@@ -178,6 +189,16 @@ else
     grep -hoE "(^|[[:space:]])($asset_keys):[[:space:]]*[^[:space:]#]+" "$CONFIG" \
       | sed -E 's/.*:[[:space:]]*//; s/^"//; s/"$//' | grep -v '^null$' | sort -u
   )
+  # flowdpg critic: held-out val_dataset_path + text_encoder_id (+ video_vae_id if val VAE snapshot cache isn't pre-warmed).
+  if (( FLOWDPG_CRITIC )); then
+    mapfile -t ASSETS < <("$VENV/bin/python" -c 'import json, sys
+cfg = json.load(open(sys.argv[1]))
+keys = ("val_dataset_path", "text_encoder_id", "video_vae_id")
+vals = [cfg.get(k) for k in keys if cfg.get(k)]
+if not cfg.get("val_dataset_path") and cfg.get("sources"):
+    vals.append(cfg["sources"][0]["root"])
+print("\n".join(vals))' "$MODEL/critic_config.json")
+  fi
   # tinyflux_rl: the dataset roots of the run, the held-out root of validate_tinyflux.py (HELD_OUT), the VAE and the word table.
   if (( TINYFLUX )); then
     mapfile -t ASSETS < <("$VENV/bin/python" -c 'import json, sys
@@ -216,7 +237,7 @@ print("\n".join([policy["video_vae_id"], policy["molmo_dir"], *(source["root"] f
       "$SRC/" "$HOST:$SRC/" || die "code rsync failed"
   run sshx "mkdir -p '$RUN_DIR' '$WS/lerobot/scripts/probes'" || die "cannot prepare probe config directory"
   run rsync -a -e "ssh ${SSH_OPTS[*]}" "$CONFIG" "$HOST:$REMOTE_CONFIG" || die "config rsync failed"
-  (( ! WITH_SIM )) || run rsync -a -e "ssh ${SSH_OPTS[*]}" "$SIM_CONFIG" "$HOST:$REMOTE_SIM_CONFIG" || die "sim config rsync failed"
+  (( ! WITH_SIM || FLOWDPG_CRITIC )) || run rsync -a -e "ssh ${SSH_OPTS[*]}" "$SIM_CONFIG" "$HOST:$REMOTE_SIM_CONFIG" || die "sim config rsync failed"
   run rsync -a -e "ssh ${SSH_OPTS[*]}" "$WS/lerobot/scripts/run_probes.sh" "$WS/lerobot/scripts/run_sim_eval.sh" "$HOST:$WS/lerobot/scripts/" || die "probe launcher rsync failed"
   run rsync -a -e "ssh ${SSH_OPTS[*]}" "$WS/lerobot/scripts/probes/" "$HOST:$WS/lerobot/scripts/probes/" || die "probe helpers rsync failed"
   if [[ -d "$WS/lerobot/adhocs/flux3_smoke" ]]; then
@@ -269,13 +290,15 @@ export LAYOUTS='${SIM_LAYOUTS:-}'
 export SIM_EVAL_ARGS='${SIM_EVAL_ARGS:-}'
 cd '$WS' || exit 97
 echo \$\$ > '$STATE/pid'
-if (( $TINYFLUX )); then
+if (( $FLOWDPG_CRITIC )); then
+  MUJOCO_GL=egl PYTHONSAFEPATH=1 '$VENV/bin/python' -m $LAUNCHER '$MODEL' --out '$PROBE_RUN/validation/step_00000000' $( (( $WITH_SIM )) && echo '--with-sim' ) ${CRITIC_VAL_ARGS:-}
+elif (( $TINYFLUX )); then
   MUJOCO_GL=egl PYTHONSAFEPATH=1 '$VENV/bin/python' lerobot/scripts/$LAUNCHER '$MODEL' --out '$PROBE_RUN/validation/step_00000000' ${TINYFLUX_VAL_ARGS:-}
 else
   bash lerobot/scripts/$LAUNCHER '$MODEL' '$PROBE_RUN' '$REMOTE_CONFIG'
 fi
 rc=\$?
-if (( $WITH_SIM )); then
+if (( $WITH_SIM && ! $FLOWDPG_CRITIC )); then
   # Same run dir: run_sim_eval.sh adds validation/step_00000000/sim next to the probes.
   bash lerobot/scripts/run_sim_eval.sh '$MODEL' '$PROBE_RUN' '$REMOTE_SIM_CONFIG' || rc=1
 fi
@@ -367,9 +390,10 @@ echo
 if (( EXIT == 0 )); then
   info "done. results: $RESULT_DIR/"
   view_root="$RESULT_DIR"; [[ -n "$RUN_NAME" ]] && view_root="$RUN_ROOT"
-  if (( SIM || WITH_SIM )); then info "sim: $RESULT_DIR/sim/summary.md; videos: $RESULT_DIR/sim/<layout>/videos/ep<N>_{top,wrist,wrist_depth}.mp4 (compare_probes shows them side by side: uv run python -m lerobot.scripts.compare_probes '$view_root' ...)"; fi
-  if (( TINYFLUX )); then info "numbers: $RESULT_DIR/summary.json; clips: $RESULT_DIR/clips/"
-  elif (( ! SIM )); then info "view: uv run --no-project --python .venv/bin/python python -m lerobot.scripts.view_probes '$view_root'"; fi
+  if (( (SIM || WITH_SIM) && ! FLOWDPG_CRITIC )); then info "sim: $RESULT_DIR/sim/summary.md; videos: $RESULT_DIR/sim/<layout>/videos/ep<N>_{top,wrist,wrist_depth}.mp4 (compare_probes shows them side by side: uv run python -m lerobot.scripts.compare_probes '$view_root' ...)"; fi
+  if (( FLOWDPG_CRITIC )); then info "critic validation: $RESULT_DIR/flowdpg_critic/summary.json; view: uv run python -m lerobot.scripts.view_probes '$view_root'"
+  elif (( TINYFLUX )); then info "numbers: $RESULT_DIR/summary.json; clips: $RESULT_DIR/clips/"
+  elif (( ! SIM )); then info "view: uv run python -m lerobot.scripts.view_probes '$view_root'"; fi
 else
   info "log: $LLOG"
 fi

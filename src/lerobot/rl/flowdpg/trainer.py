@@ -19,6 +19,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from lerobot.policies.flux3.f3.text_encoder import load_text_encoder, text_context
 from lerobot.rl.flowdpg.config import Flux3CriticConfig
 from lerobot.rl.flowdpg.dataset import ChainedCriticDataset
+from lerobot.rl.flowdpg.ik_redirects import _get_thread_arm, synthesize_ik_redirect_pair
 from lerobot.rl.flowdpg.modeling_critic import (
     Flux3TextStem,
     Flux3TwinCritic,
@@ -32,6 +33,7 @@ from lerobot.rl.flowdpg.modeling_critic import (
     smooth_expectile_weights,
     value_bin_centers,
 )
+from lerobot.rl.flowdpg.proposal import commands_to_normalized_anchor_chunk, propose_improved_actions
 from lerobot.rl.stochastic_rounding_adamw import StochasticRoundingAdamW
 
 logger = logging.getLogger(__name__)
@@ -152,9 +154,19 @@ class CaptionContextCache:
 
 
 def slice_obs_memory(obs: ObsMemory, indices: Tensor) -> ObsMemory:
-    pe = obs.pe[indices] if obs.pe.shape[0] > 1 else obs.pe
+    k = int(indices.numel())
+    pe = obs.pe[indices] if obs.pe.shape[0] == obs.tokens.shape[0] else obs.pe.expand(k, *obs.pe.shape[1:])
     mask = obs.mask[indices] if obs.mask is not None else None
     return ObsMemory(tokens=obs.tokens[indices], pe=pe, lengths=obs.lengths, mask=mask)
+
+
+def _repeat_obs_memory_2x(obs: ObsMemory) -> ObsMemory:
+    tok2 = torch.cat([obs.tokens, obs.tokens], dim=0)
+    k = obs.tokens.shape[0]
+    pe_k = obs.pe if obs.pe.shape[0] == k else obs.pe.expand(k, *obs.pe.shape[1:])
+    pe2 = torch.cat([pe_k, pe_k], dim=0)
+    mask2 = torch.cat([obs.mask, obs.mask], dim=0) if obs.mask is not None else None
+    return ObsMemory(tokens=tok2, pe=pe2, lengths=obs.lengths, mask=mask2)
 
 
 def compute_critic_microbatch_loss(
@@ -180,7 +192,8 @@ def compute_critic_microbatch_loss(
         y_q = y_raw.clamp(cfg.value_min, cfg.value_max)
         q_target_dist = hl_gauss_target(y_q, centers, cfg.hl_gauss_sigma_ratio)
 
-    # 2. Single trunk forward on s_t shared across V, Q, EMA Q_target, time-dilation, and grad penalty!
+    # 2. Single trunk forward on s_t shared across V, Q, EMA Q_target, time-dilation, IK redirects, and grad penalty!
+    q_valid_steps = batch["valid_steps"] if cfg.use_oracle_valid_steps_in_q else None
     cur_txt = caption_cache.encode_batch(batch["captions"], dev)
     obs_mem = critic.observe({**cur_txt, **batch["obs"]})
 
@@ -190,7 +203,7 @@ def compute_critic_microbatch_loss(
     q1_logits, q2_logits = critic.predict_q_twin_logits(
         obs_mem,
         batch["norm_actions"],
-        valid_steps=batch["valid_steps"],
+        valid_steps=q_valid_steps,
         v_logits=v_logits,
         target=False,
     )
@@ -206,7 +219,7 @@ def compute_critic_microbatch_loss(
         tq1_logits, tq2_logits = critic.predict_q_twin_logits(
             obs_mem,
             batch["norm_actions"],
-            valid_steps=batch["valid_steps"],
+            valid_steps=q_valid_steps,
             target=True,
         )
         q_bar, _, _ = _eval_q_pair(tq1_logits, tq2_logits, centers)
@@ -266,6 +279,97 @@ def compute_critic_microbatch_loss(
             q_true_minus_dilated = float((q_orig - q_dil).mean().item())
             q_true_above_dilated = float((q_orig > q_dil).float().mean().item())
 
+    # 4b. In-state 2x2 spatial IK-redirect supervision: {c_true, c_swap} x {a_recon, a_redirect} at fixed s_t
+    # Strictly trains Q + trunk (never V!) so q1_head and trunk cross-attention ground board coordinates to action destinations.
+    loss_redirect = torch.zeros((), device=dev, dtype=torch.float32)
+    has_redir_metrics = False
+    redir_instate_gap = 0.0
+    redir_swapped_gap = 0.0
+    redir_ca_interaction = 0.0
+    redir_quad_win = 0.0
+    redir = batch.get("ik_redirect")
+    if redir is not None and redir["batch_slots"].numel() > 0 and cfg.ik_redirect_loss_weight > 0.0:
+        r_slots = redir["batch_slots"]
+        k_red = int(r_slots.numel())
+        with torch.no_grad():
+            y_pos_r = y_q[r_slots]
+            y_w_full = redir["wrong_target_rtg"].float().clamp(cfg.value_min, cfg.value_max)
+            alpha_r = redir["penalty_alpha"].float().clamp(0.0, 1.0)
+            y_neg_r = ((1.0 - alpha_r) * y_pos_r + alpha_r * y_w_full).clamp(cfg.value_min, cfg.value_max)
+            pos_dist_r = hl_gauss_target(y_pos_r, centers, cfg.hl_gauss_sigma_ratio)
+            neg_dist_r = hl_gauss_target(y_neg_r, centers, cfg.hl_gauss_sigma_ratio)
+
+        act_2k = torch.cat([redir["recon_norm_actions"], redir["redirect_norm_actions"]], dim=0)
+
+        # Row 1 (true caption c_true): reuses obs_mem[r_slots] (0 extra trunk forward!)
+        mem_tc = slice_obs_memory(obs_mem, r_slots)
+        v_tc_2k = (
+            torch.cat([v_logits[r_slots].detach(), v_logits[r_slots].detach()], dim=0)
+            if cfg.use_advantage_residual_logits
+            else None
+        )
+        tc_q1, tc_q2 = critic.predict_q_twin_logits(
+            _repeat_obs_memory_2x(mem_tc),
+            act_2k,
+            valid_steps=None,
+            v_logits=v_tc_2k,
+            target=False,
+        )
+        tc_tgt = torch.cat([pos_dist_r, neg_dist_r], dim=0)
+
+        # Row 2 (swapped target caption c_swap): runs trunk on identical visual/state/depth tensors + swapped text
+        sub_obs = {k_o: v_o[r_slots] for k_o, v_o in batch["obs"].items()}
+        sw_txt = caption_cache.encode_batch(redir["swap_captions"], dev)
+        mem_sc = critic.observe({**sw_txt, **sub_obs})
+        if cfg.ik_redirect_include_swapped_positive:
+            v_sc_2k = None
+            if cfg.use_advantage_residual_logits:
+                with torch.no_grad():
+                    v_sc_1 = critic.predict_v_logits(mem_sc, target=False).detach()
+                v_sc_2k = torch.cat([v_sc_1, v_sc_1], dim=0)
+            sc_q1, sc_q2 = critic.predict_q_twin_logits(
+                _repeat_obs_memory_2x(mem_sc),
+                act_2k,
+                valid_steps=None,
+                v_logits=v_sc_2k,
+                target=False,
+            )
+            sc_tgt = torch.cat([neg_dist_r, pos_dist_r], dim=0)
+        else:
+            v_sc_1 = None
+            if cfg.use_advantage_residual_logits:
+                with torch.no_grad():
+                    v_sc_1 = critic.predict_v_logits(mem_sc, target=False).detach()
+            sc_q1, sc_q2 = critic.predict_q_twin_logits(
+                mem_sc,
+                redir["recon_norm_actions"],
+                valid_steps=None,
+                v_logits=v_sc_1,
+                target=False,
+            )
+            sc_tgt = neg_dist_r
+
+        all_rq1 = torch.cat([tc_q1, sc_q1], dim=0)
+        all_rtgt = torch.cat([tc_tgt, sc_tgt], dim=0)
+        r_loss1 = F.cross_entropy(all_rq1.float(), all_rtgt, reduction="mean")
+        if tc_q2 is not None and sc_q2 is not None:
+            all_rq2 = torch.cat([tc_q2, sc_q2], dim=0)
+            loss_redirect = 0.5 * (r_loss1 + F.cross_entropy(all_rq2.float(), all_rtgt, reduction="mean"))
+        else:
+            loss_redirect = r_loss1
+
+        with torch.no_grad():
+            has_redir_metrics = True
+            q_tc_all, _, _ = _eval_q_pair(tc_q1.detach(), tc_q2.detach() if tc_q2 is not None else None, centers)
+            q_tc_rec, q_tc_red = q_tc_all[:k_red], q_tc_all[k_red:]
+            redir_instate_gap = float((q_tc_rec - q_tc_red).mean().item())
+            if cfg.ik_redirect_include_swapped_positive:
+                q_sc_all, _, _ = _eval_q_pair(sc_q1.detach(), sc_q2.detach() if sc_q2 is not None else None, centers)
+                q_sc_rec, q_sc_red = q_sc_all[:k_red], q_sc_all[k_red:]
+                redir_swapped_gap = float((q_sc_red - q_sc_rec).mean().item())
+                redir_ca_interaction = float((0.5 * ((q_tc_rec - q_tc_red) + (q_sc_red - q_sc_rec))).mean().item())
+                redir_quad_win = float(((q_tc_rec > q_tc_red) & (q_sc_red > q_sc_rec)).float().mean().item())
+
     # 5. One-sided smooth-perturbation Lipschitz gradient penalty on dQ / da (detached trunk M(s_t))
     loss_gp = torch.zeros((), device=dev, dtype=torch.float32)
     grad_a_rms = 0.0
@@ -282,7 +386,7 @@ def compute_critic_microbatch_loss(
             nq1_logits, nq2_logits = critic.predict_q_twin_logits(
                 det_mem,
                 a_noisy,
-                valid_steps=batch["valid_steps"],
+                valid_steps=q_valid_steps,
                 v_logits=v_logits.detach(),
                 target=False,
             )
@@ -298,7 +402,7 @@ def compute_critic_microbatch_loss(
         excess = F.relu(g_norm - float(cfg.grad_penalty_max_norm))
         loss_gp = float(cfg.grad_penalty_weight) * excess.square().mean()
 
-    total_loss = loss_q + loss_v + 0.5 * loss_dilated + loss_gp
+    total_loss = loss_q + loss_v + 0.5 * loss_dilated + float(cfg.ik_redirect_loss_weight) * loss_redirect + loss_gp
 
     # 6. Action-awareness & held-out semantic ranking diagnostics (no_grad)
     with torch.no_grad():
@@ -311,7 +415,7 @@ def compute_critic_microbatch_loss(
             oq1, oq2 = critic.predict_q_twin_logits(
                 det_mem_eval,
                 batch["norm_actions"].roll(1, dims=0),
-                valid_steps=batch["valid_steps"].roll(1, dims=0),
+                valid_steps=q_valid_steps.roll(1, dims=0) if q_valid_steps is not None else None,
                 v_logits=v_logits.detach(),
                 target=False,
             )
@@ -335,20 +439,33 @@ def compute_critic_microbatch_loss(
                 corr_rtg = float(((qf - qf.mean()) * (gf - gf.mean())).mean().item() / (q_std * g_std))
 
         w_flag = batch.get("wrong_subtask_mask")
+        is_wrong = w_flag if w_flag is not None else torch.zeros_like(batch["annot_mistake"])
+        p_flag = batch.get("ep_placed_mask")
+        hf_flag = batch.get("ep_hard_fail_mask")
+
+        q_on_succ = float(q_min[p_flag].mean().item()) if (p_flag is not None and bool(p_flag.any())) else float("nan")
+        q_on_wrong = float(q_min[is_wrong].mean().item()) if bool(is_wrong.any()) else float("nan")
+        q_on_hfail = float(q_min[hf_flag].mean().item()) if (hf_flag is not None and bool(hf_flag.any())) else float("nan")
+
+        q_probs = F.softmax(q1_logits.detach().float(), dim=-1)
+        q_entropy = float((-(q_probs * (q_probs.clamp_min(1e-12)).log()).sum(dim=-1)).mean().item())
+
         q_wrong_gap = (
-            float((q_min[~w_flag].mean() - q_min[w_flag].mean()).item())
-            if (w_flag is not None and bool(w_flag.any() and (~w_flag).any()))
+            float((q_min[~is_wrong].mean() - q_min[is_wrong].mean()).item())
+            if bool(is_wrong.any() and (~is_wrong).any())
             else float("nan")
         )
         m_flag = batch["annot_mistake"]
         q_flag = batch["annot_quality_high"]
+        real_clean = (~m_flag) & (~is_wrong)
+        real_mist = m_flag & (~is_wrong)
         q_clean_gap = (
-            float((q_min[~m_flag].mean() - q_min[m_flag].mean()).item())
-            if bool(m_flag.any() and (~m_flag).any())
+            float((q_min[real_clean].mean() - q_min[real_mist].mean()).item())
+            if bool(real_mist.any() and real_clean.any())
             else float("nan")
         )
-        clean_q_high = (~m_flag) & q_flag
-        clean_q_std = (~m_flag) & (~q_flag)
+        clean_q_high = real_clean & q_flag
+        clean_q_std = real_clean & (~q_flag)
         q_qual_gap = (
             float((q_min[clean_q_high].mean() - q_min[clean_q_std].mean()).item())
             if bool(clean_q_high.any() and clean_q_std.any())
@@ -360,6 +477,7 @@ def compute_critic_microbatch_loss(
         "loss/q": float(loss_q.detach().item()),
         "loss/v": float(loss_v.detach().item()),
         "loss/dilated": float(loss_dilated.detach().item()),
+        "loss/ik_redirect": float(loss_redirect.detach().item()),
         "loss/grad_penalty": float(loss_gp.detach().item()),
         "critic/q_mean": float(q_min.mean().item()),
         "critic/v_mean": float(v_pred.detach().mean().item()),
@@ -375,12 +493,25 @@ def compute_critic_microbatch_loss(
     if dil is not None and dil["batch_slots"].numel() > 0:
         metrics["critic/q_true_minus_dilated"] = q_true_minus_dilated
         metrics["critic/q_true_above_dilated"] = q_true_above_dilated
+    if has_redir_metrics:
+        metrics["critic/redir_instate_gap"] = redir_instate_gap
+        if cfg.ik_redirect_include_swapped_positive:
+            metrics["critic/redir_swapped_gap"] = redir_swapped_gap
+            metrics["critic/redir_ca_interaction"] = redir_ca_interaction
+            metrics["critic/redir_quad_win"] = redir_quad_win
     if not math.isnan(q_clean_gap):
         metrics["heldout/q_clean_minus_mistake"] = q_clean_gap
     if not math.isnan(q_qual_gap):
         metrics["heldout/q_quality_high_minus_std"] = q_qual_gap
     if not math.isnan(q_wrong_gap):
         metrics["critic/q_real_minus_wrong_subtask"] = q_wrong_gap
+    if not math.isnan(q_on_succ):
+        metrics["critic/q_on_success"] = q_on_succ
+    if not math.isnan(q_on_wrong):
+        metrics["critic/q_on_wrong_subtask"] = q_on_wrong
+    if not math.isnan(q_on_hfail):
+        metrics["critic/q_on_hard_fail"] = q_on_hfail
+    metrics["critic/q_entropy"] = q_entropy
 
     return total_loss, metrics
 
@@ -457,6 +588,8 @@ def load_critic_checkpoint(
     raw_cfg["optimizer_betas"] = tuple(raw_cfg["optimizer_betas"])
     if dtype_override is not None:
         raw_cfg["dtype"] = dtype_override
+    known_fields = {f.name for f in dataclasses.fields(Flux3CriticConfig)}
+    raw_cfg = {k: v for k, v in raw_cfg.items() if k in known_fields}
     cfg = Flux3CriticConfig(**raw_cfg)
 
     torch_dt = torch.bfloat16 if cfg.dtype == "bfloat16" else torch.float32
@@ -478,7 +611,189 @@ def load_critic_checkpoint(
     return critic, cfg, text_stem
 
 
-@torch.no_grad()
+def _get_or_build_real_val_spatial_cases(
+    val_dataset: ChainedCriticDataset,
+    cfg: Flux3CriticConfig,
+    *,
+    max_per_kind: int = 16,
+    seed: int = 20261224,
+) -> dict[str, Any]:
+    """Build and cache deterministic far (>=3.5 studs) and near (1..3.5 studs) 2x2 IK-redirect cases on ``val_dataset``."""
+    cached = getattr(val_dataset, "_cached_spatial_val_cases", None)
+    if cached is not None:
+        return cached
+
+    rng = np.random.default_rng(seed)
+    h = int(cfg.chunk_size)
+    d_act = int(cfg.action_dim)
+    cases: dict[str, list[dict[str, Any]]] = {"far": [], "near": []}
+
+    for r_idx, root in enumerate(val_dataset.roots):
+        ridx = root.redirect_index
+        if ridx is None or ridx.num_eligible_frames == 0:
+            continue
+        tr = root.transitions
+        # Stratify evenly across calibrated placed units in this validation root
+        for kind, attr in (("far", "far_candidates"), ("near", "near_candidates")):
+            per_unit = max(1, (max_per_kind + max(len(ridx.units) - 1, 0)) // max(len(ridx.units), 1))
+            for u in ridx.units:
+                cands = getattr(u, attr)
+                if not cands:
+                    continue
+                u_frames = [
+                    int(f)
+                    for f in range(u.move_lo, u.move_hi)
+                    if tr.valid_anchor[f] and int(ridx.frame_to_unit_slot[f]) >= 0
+                ]
+                if not u_frames:
+                    continue
+                # Pick early/mid move frames where observation alone has not yet arrived over the target studs
+                early_cut = max(1, int(round(0.75 * len(u_frames))))
+                pool = u_frames[:early_cut]
+                pick_idx = np.linspace(0, len(pool) - 1, min(per_unit, len(pool))).round().astype(int)
+                for p_i in np.unique(pick_idx).tolist():
+                    if len(cases[kind]) >= max_per_kind:
+                        break
+                    f = pool[int(p_i)]
+                    cand = cands[int(rng.integers(0, len(cands)))]
+                    cur_q = root.states_raw[f, :d_act].copy()
+                    n_t = int(tr.chunk_valid_steps[f])
+                    if n_t <= 0:
+                        n_t = max(1, min(h, len(root.commands_raw) - f))
+                    raw_sl = root.commands_raw[f : f + n_t]
+                    demo_chunk = (
+                        np.concatenate([raw_sl, np.repeat(raw_sl[-1:], h - n_t, axis=0)], axis=0)
+                        if n_t < h
+                        else raw_sl.copy()
+                    )
+                    rec_c, red_c, ok_ik = synthesize_ik_redirect_pair(
+                        demo_chunk,
+                        cur_q,
+                        cand.delta_xy_m,
+                        rem_move_frames=int(u.move_hi) - f,
+                        proposal_cfg=cfg.proposal,
+                        fps=cfg.fps,
+                    )
+                    if ok_ik:
+                        cases[kind].append(
+                            {
+                                "pick": (r_idx, f),
+                                "cur_pos": cur_q,
+                                "recon_cmds": rec_c,
+                                "redir_cmds": red_c,
+                                "true_caption": u.true_caption,
+                                "swap_caption": cand.caption,
+                                "delta_xy_m": np.asarray(cand.delta_xy_m, dtype=np.float64),
+                                "dist_studs": float(cand.dist_studs),
+                            }
+                        )
+
+    setattr(val_dataset, "_cached_spatial_val_cases", cases)
+    return cases
+
+
+def evaluate_real_val_spatial_grounding(
+    critic: Flux3TwinCritic,
+    val_dataset: ChainedCriticDataset,
+    caption_cache: CaptionContextCache,
+    cfg: Flux3CriticConfig,
+    device: torch.device | str,
+) -> dict[str, float]:
+    """Evaluate 2x2 Caption x Action interaction, local 2-stud basin win rate, and dQ/da XY steering on real ``val``."""
+    dev = torch.device(device)
+    centers = value_bin_centers(cfg, dev)
+    cases_by_kind = _get_or_build_real_val_spatial_cases(val_dataset, cfg)
+    q01_dev = val_dataset.action_q01.to(dev)
+    q99_dev = val_dataset.action_q99.to(dev)
+    arm = _get_thread_arm()
+    out: dict[str, float] = {}
+
+    # Un-gated 3x trust proposal config to read pure dQ/da steering direction without legacy gate suppression
+    pc = cfg.proposal
+    steer_pcfg = dataclasses.replace(
+        pc,
+        arm_trust_rms_deg=float(pc.arm_trust_rms_deg) * 3.0,
+        gripper_trust_rms_deg=float(pc.gripper_trust_rms_deg) * 3.0,
+        arm_grad_gate_norm=0.0,
+        gripper_grad_gate_norm=0.0,
+        num_ascent_steps=1,
+    )
+
+    for kind in ("far", "near"):
+        items = cases_by_kind.get(kind, [])
+        if not items:
+            continue
+        k = len(items)
+        picks = [it["pick"] for it in items]
+        cur_t = torch.from_numpy(np.stack([it["cur_pos"] for it in items], axis=0)).to(dev)
+        rec_t = torch.from_numpy(np.stack([it["recon_cmds"] for it in items], axis=0)).to(dev)
+        red_t = torch.from_numpy(np.stack([it["redir_cmds"] for it in items], axis=0)).to(dev)
+        rec_norm = commands_to_normalized_anchor_chunk(
+            rec_t, cur_t, q01_dev, q99_dev, absolute_dims=cfg.delta_absolute_dims, clip=cfg.normalization_clip
+        )
+        red_norm = commands_to_normalized_anchor_chunk(
+            red_t, cur_t, q01_dev, q99_dev, absolute_dims=cfg.delta_absolute_dims, clip=cfg.normalization_clip
+        )
+        act_2k = torch.cat([rec_norm, red_norm], dim=0)
+
+        with torch.no_grad():
+            _, obs_kw = val_dataset._gather_observation_dict(picks, dev, training=False, rng=None)
+            tc_txt = caption_cache.encode_batch([it["true_caption"] for it in items], dev)
+            sc_txt = caption_cache.encode_batch([it["swap_caption"] for it in items], dev)
+            mem_tc = critic.observe({**tc_txt, **obs_kw})
+            mem_sc = critic.observe({**sc_txt, **obs_kw})
+            v_tc = critic.predict_v_logits(mem_tc, target=False)
+            v_sc = critic.predict_v_logits(mem_sc, target=False)
+            v_tc_2k = torch.cat([v_tc, v_tc], dim=0) if cfg.use_advantage_residual_logits else None
+            v_sc_2k = torch.cat([v_sc, v_sc], dim=0) if cfg.use_advantage_residual_logits else None
+
+            tc_q1, tc_q2 = critic.predict_q_twin_logits(
+                _repeat_obs_memory_2x(mem_tc), act_2k, valid_steps=None, v_logits=v_tc_2k, target=False
+            )
+            sc_q1, sc_q2 = critic.predict_q_twin_logits(
+                _repeat_obs_memory_2x(mem_sc), act_2k, valid_steps=None, v_logits=v_sc_2k, target=False
+            )
+            q_tc_all, _, _ = _eval_q_pair(tc_q1, tc_q2, centers)
+            q_sc_all, _, _ = _eval_q_pair(sc_q1, sc_q2, centers)
+            q_tc_rec, q_tc_red = q_tc_all[:k], q_tc_all[k:]
+            q_sc_rec, q_sc_red = q_sc_all[:k], q_sc_all[k:]
+
+            instate_gap = q_tc_rec - q_tc_red
+            swapped_gap = q_sc_red - q_sc_rec
+            ca_inter = 0.5 * (instate_gap + swapped_gap)
+            out[f"val/instate_{kind}_gap"] = float(instate_gap.mean().item())
+            out[f"val/instate_{kind}_win"] = float((q_tc_rec > q_tc_red).float().mean().item())
+            out[f"val/ca_interaction_{kind}"] = float(ca_inter.mean().item())
+            out[f"val/ca_quad_win_{kind}"] = float(((q_tc_rec > q_tc_red) & (q_sc_red > q_sc_rec)).float().mean().item())
+
+        if kind == "far":
+            mem_tc_det = ObsMemory(mem_tc.tokens.detach(), mem_tc.pe, mem_tc.lengths, mem_tc.mask)
+            mem_sc_det = ObsMemory(mem_sc.tokens.detach(), mem_sc.pe, mem_sc.lengths, mem_sc.mask)
+            pr_tc = propose_improved_actions(
+                critic, mem_tc_det, rec_norm, cur_t, q01_dev, q99_dev,
+                cfg=cfg, proposal_cfg=steer_pcfg, valid_steps=None,
+            )
+            pr_sc = propose_improved_actions(
+                critic, mem_sc_det, rec_norm, cur_t, q01_dev, q99_dev,
+                cfg=cfg, proposal_cfg=steer_pcfg, valid_steps=None,
+            )
+            cmds_tc = pr_tc.proposed_commands_deg.detach().cpu().numpy()
+            cmds_sc = pr_sc.proposed_commands_deg.detach().cpu().numpy()
+            cos_list: list[float] = []
+            for idx_i, it in enumerate(items):
+                tip_tc = arm.gripper.fk(cmds_tc[idx_i, -1])[0][:2]
+                tip_sc = arm.gripper.fk(cmds_sc[idx_i, -1])[0][:2]
+                d_steer = tip_sc - tip_tc
+                d_tgt = it["delta_xy_m"]
+                denom = float(np.linalg.norm(d_steer) * np.linalg.norm(d_tgt))
+                cos_list.append(float(np.dot(d_steer, d_tgt) / denom) if denom > 1.0e-9 else 0.0)
+            if cos_list:
+                out["val/grad_steer_cos"] = float(np.mean(cos_list))
+                out["val/grad_steer_pos_frac"] = float(np.mean([c > 0.0 for c in cos_list]))
+
+    return out
+
+
 def evaluate_validation_metrics(
     critic: Flux3TwinCritic,
     val_dataset: ChainedCriticDataset,
@@ -489,81 +804,130 @@ def evaluate_validation_metrics(
     num_batches: int = 16,
     seed: int = 1234,
 ) -> dict[str, float]:
-    """Run held-out validation + subtask target-coordinate swap test on ``val_dataset``."""
+    """Run causal 60-step held-out validation + 2x2 coordinate x action spatial grounding & dQ/da steering."""
     was_training = critic.training
     critic.eval()
     rng = np.random.default_rng(seed)
     dev = torch.device(device)
     centers = value_bin_centers(cfg, dev)
+    q_use_oracle = bool(cfg.use_oracle_valid_steps_in_q)
 
     all_q, all_rtg = [], []
-    td_errs, shuf_above = [], []
-    coord_swap_gaps = []
+    val_q_losses, td_errs, shuf_above, act_swap_gaps = [], [], [], []
+    coord_swap_gaps, v_coord_swap_gaps, piece_swap_gaps = [], [], []
+    img_swap_abs, depth_swap_abs, state_swap_abs = [], [], []
 
     move_subtasks: list[str] = []
+    ag_subtasks: list[str] = []
     for r in val_dataset.roots:
         move_subtasks.extend(s for s in r.transitions.subtasks_list if s.startswith("move ") and " to (" in s)
+        ag_subtasks.extend(
+            s for s in r.transitions.subtasks_list if s.startswith("approach ") or s.startswith("grasp ")
+        )
 
     try:
-        for _ in range(num_batches):
-            batch = val_dataset.sample_batch(cfg.micro_batch_size, rng, dev, training=False)
-            y_raw = batch["chunk_return"].float() + batch["terminal_value"].float()
-            if batch["next_obs"] is not None and batch["interior_slots"].numel() > 0:
-                ntxt = caption_cache.encode_batch(batch["next_captions"], dev)
-                nmem = critic.observe({**ntxt, **batch["next_obs"]})
-                nv = expected_value(critic.predict_v_logits(nmem, target=True), centers)
-                sl = batch["interior_slots"]
-                y_raw[sl] = batch["chunk_return"][sl].float() + batch["bootstrap"][sl].float() * nv
-            y_q = y_raw.clamp(cfg.value_min, cfg.value_max)
+        with torch.no_grad():
+            for _ in range(num_batches):
+                batch = val_dataset.sample_batch(cfg.micro_batch_size, rng, dev, training=False)
+                q_valid = batch["valid_steps"] if q_use_oracle else None
+                y_raw = batch["chunk_return"].float() + batch["terminal_value"].float()
+                if batch["next_obs"] is not None and batch["interior_slots"].numel() > 0:
+                    ntxt = caption_cache.encode_batch(batch["next_captions"], dev)
+                    nmem = critic.observe({**ntxt, **batch["next_obs"]})
+                    nv = expected_value(critic.predict_v_logits(nmem, target=True), centers)
+                    sl = batch["interior_slots"]
+                    y_raw[sl] = batch["chunk_return"][sl].float() + batch["bootstrap"][sl].float() * nv
+                y_q = y_raw.clamp(cfg.value_min, cfg.value_max)
+                q_tgt_dist = hl_gauss_target(y_q, centers, cfg.hl_gauss_sigma_ratio)
 
-            ctxt = caption_cache.encode_batch(batch["captions"], dev)
-            omem = critic.observe({**ctxt, **batch["obs"]})
-            vlog = critic.predict_v_logits(omem, target=False)
-            q1_l, q2_l = critic.predict_q_twin_logits(
-                omem, batch["norm_actions"], valid_steps=batch["valid_steps"], v_logits=vlog, target=False
-            )
-            q_min, _, _ = _eval_q_pair(q1_l, q2_l, centers)
-            td_errs.append(float((q_min - y_q).abs().mean().item()))
-
-            if q_min.numel() > 1:
-                oq1, oq2 = critic.predict_q_twin_logits(
-                    omem,
-                    batch["norm_actions"].roll(1, dims=0),
-                    valid_steps=batch["valid_steps"].roll(1, dims=0),
-                    v_logits=vlog,
-                    target=False,
+                ctxt = caption_cache.encode_batch(batch["captions"], dev)
+                omem = critic.observe({**ctxt, **batch["obs"]})
+                vlog = critic.predict_v_logits(omem, target=False)
+                v_cur = expected_value(vlog, centers)
+                q1_l, q2_l = critic.predict_q_twin_logits(
+                    omem, batch["norm_actions"], valid_steps=q_valid, v_logits=vlog, target=False
                 )
-                qo, _, _ = _eval_q_pair(oq1, oq2, centers)
-                shuf_above.append(float((q_min > qo).float().mean().item()))
+                val_q_losses.append(float(F.cross_entropy(q1_l.float(), q_tgt_dist, reduction="mean").item()))
+                q_min, _, _ = _eval_q_pair(q1_l, q2_l, centers)
+                td_errs.append(float((q_min - y_q).abs().mean().item()))
 
-            fin = torch.isfinite(batch["return_to_go"])
-            if fin.any():
-                all_q.append(q_min[fin].cpu())
-                all_rtg.append(batch["return_to_go"][fin].float().cpu())
+                if q_min.numel() > 1:
+                    oq1, oq2 = critic.predict_q_twin_logits(
+                        omem,
+                        batch["norm_actions"].roll(1, dims=0),
+                        valid_steps=q_valid.roll(1, dims=0) if q_valid is not None else None,
+                        v_logits=vlog,
+                        target=False,
+                    )
+                    qo, _, _ = _eval_q_pair(oq1, oq2, centers)
+                    shuf_above.append(float((q_min > qo).float().mean().item()))
+                    act_swap_gaps.append(float((q_min - qo).mean().item()))
 
-            if len(move_subtasks) >= 2:
-                move_slots = [
-                    i
-                    for i, cap in enumerate(batch["captions"])
-                    if "Current step is move " in cap or "current step is move " in cap
-                ]
-                if move_slots:
-                    swapped_caps = list(batch["captions"])
-                    for idx_s in move_slots:
-                        orig_cap = swapped_caps[idx_s]
-                        alt = next((m for m in move_subtasks if m not in orig_cap), None)
+                    # Targeted modality input swaps (RGB, wrist depth, joint pos/torque) on stationary val pairs
+                    obs_b = batch["obs"]
+                    ck_key = f"x_{cfg.action_modality}_cond"
+                    for mod_name, mod_key, sink in (
+                        ("image", "x_video_cond", img_swap_abs),
+                        ("depth", "x_depth_cond", depth_swap_abs),
+                        ("state", ck_key, state_swap_abs),
+                    ):
+                        if mod_key in obs_b:
+                            sw_obs = dict(obs_b)
+                            sw_obs[mod_key] = obs_b[mod_key].roll(1, dims=0)
+                            m_mem = critic.observe({**ctxt, **sw_obs})
+                            m_vlog = critic.predict_v_logits(m_mem, target=False)
+                            mq1, mq2 = critic.predict_q_twin_logits(
+                                m_mem, batch["norm_actions"], valid_steps=q_valid, v_logits=m_vlog, target=False
+                            )
+                            mq_min, _, _ = _eval_q_pair(mq1, mq2, centers)
+                            sink.append(float((q_min - mq_min).abs().mean().item()))
+
+                fin = torch.isfinite(batch["return_to_go"])
+                if fin.any():
+                    all_q.append(q_min[fin].cpu())
+                    all_rtg.append(batch["return_to_go"][fin].float().cpu())
+
+                # Subtask coord swap (on `move` anchors) & piece swap (on `approach`/`grasp` anchors)
+                swapped_caps = list(batch["captions"])
+                move_slots: list[int] = []
+                piece_slots: list[int] = []
+                for idx_s, orig_cap in enumerate(swapped_caps):
+                    if "The current step is " not in orig_cap:
+                        continue
+                    prefix, rest = orig_cap.split("The current step is ", 1)
+                    cur_sub = rest[:-1] if rest.endswith(".") else rest
+                    if cur_sub.startswith("move ") and len(move_subtasks) >= 2:
+                        cur_coords = cur_sub.split(" to ", 1)[1] if " to " in cur_sub else cur_sub
+                        alt = next((m for m in move_subtasks if cur_coords not in m), None)
                         if alt is not None:
-                            prefix = orig_cap.split("The current step is ")[0]
                             swapped_caps[idx_s] = f"{prefix}The current step is {alt}."
+                            move_slots.append(idx_s)
+                    elif (cur_sub.startswith("approach ") or cur_sub.startswith("grasp ")) and len(ag_subtasks) >= 2:
+                        vb = "approach " if cur_sub.startswith("approach ") else "grasp "
+                        cur_body = cur_sub[len(vb) :].split(" north")[0].split(" south")[0].split(" east")[0].split(" west")[0].split(" along")[0].strip()
+                        alt = next((s for s in ag_subtasks if s.startswith(vb) and cur_body not in s), None)
+                        if alt is not None:
+                            swapped_caps[idx_s] = f"{prefix}The current step is {alt}."
+                            piece_slots.append(idx_s)
+
+                if move_slots or piece_slots:
                     stxt = caption_cache.encode_batch(swapped_caps, dev)
                     smem = critic.observe({**stxt, **batch["obs"]})
                     svlog = critic.predict_v_logits(smem, target=False)
+                    sv_cur = expected_value(svlog, centers)
                     sq1, sq2 = critic.predict_q_twin_logits(
-                        smem, batch["norm_actions"], valid_steps=batch["valid_steps"], v_logits=svlog, target=False
+                        smem, batch["norm_actions"], valid_steps=q_valid, v_logits=svlog, target=False
                     )
                     sq_min, _, _ = _eval_q_pair(sq1, sq2, centers)
-                    ms_t = torch.tensor(move_slots, dtype=torch.int64, device=dev)
-                    coord_swap_gaps.append(float((q_min[ms_t] - sq_min[ms_t]).mean().item()))
+                    if move_slots:
+                        ms_t = torch.tensor(move_slots, dtype=torch.int64, device=dev)
+                        coord_swap_gaps.append(float((q_min[ms_t] - sq_min[ms_t]).mean().item()))
+                        v_coord_swap_gaps.append(float((v_cur[ms_t] - sv_cur[ms_t]).mean().item()))
+                    if piece_slots:
+                        ps_t = torch.tensor(piece_slots, dtype=torch.int64, device=dev)
+                        piece_swap_gaps.append(float((q_min[ps_t] - sq_min[ps_t]).mean().item()))
+
+        spatial_m = evaluate_real_val_spatial_grounding(critic, val_dataset, caption_cache, cfg, dev)
     finally:
         critic.train(was_training)
 
@@ -576,11 +940,25 @@ def evaluate_validation_metrics(
             corr_val = float(((qc - qc.mean()) * (gc - gc.mean())).mean() / (qc.std() * gc.std()))
 
     out = {
+        "val/loss_q": float(np.mean(val_q_losses)) if val_q_losses else 0.0,
         "val/td_error": float(np.mean(td_errs)) if td_errs else 0.0,
         "val/mae_return_to_go": mae_val,
         "val/corr_return_to_go": corr_val,
         "val/q_data_above_other": float(np.mean(shuf_above)) if shuf_above else 0.5,
     }
+    if act_swap_gaps:
+        out["val/swap_action_gap"] = float(np.mean(act_swap_gaps))
     if coord_swap_gaps:
         out["val/subtask_coord_swap_gap"] = float(np.mean(coord_swap_gaps))
+    if v_coord_swap_gaps:
+        out["val/v_only_coord_swap_gap"] = float(np.mean(v_coord_swap_gaps))
+    if piece_swap_gaps:
+        out["val/subtask_piece_swap_gap"] = float(np.mean(piece_swap_gaps))
+    if img_swap_abs:
+        out["val/swap_image"] = float(np.mean(img_swap_abs))
+    if depth_swap_abs:
+        out["val/swap_depth"] = float(np.mean(depth_swap_abs))
+    if state_swap_abs:
+        out["val/swap_state"] = float(np.mean(state_swap_abs))
+    out.update(spatial_m)
     return out

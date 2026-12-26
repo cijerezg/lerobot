@@ -85,7 +85,12 @@ def _open_rgb_memmaps(memmap_dir: Path, camera_keys: list[str], n_frames: int) -
 
 
 def _decode_video_frames_fallback(root_path: Path, camera_keys: list[str], n_frames: int, target_hw: tuple[int, int]) -> dict[str, np.ndarray]:
-    """Decode MP4 videos directly via PyAV/OpenCV when a root has no prebuilt ReplayBuffer RGB memmap."""
+    """Decode MP4 videos directly via PyAV/OpenCV when a root has no prebuilt ReplayBuffer RGB memmap.
+
+    Honors ``meta/episodes/**/*.parquet`` ``chunk_index``, ``file_index``, and ``from_timestamp`` so
+    LeRobot v3 roots that pack multiple episodes into shared MP4 files decode the exact episode slice.
+    """
+    import av
     import pandas as pd
 
     files = sorted(root_path.glob("data/*/*.parquet"))
@@ -94,8 +99,16 @@ def _decode_video_frames_fallback(root_path: Path, camera_keys: list[str], n_fra
         raise RuntimeError(f"Expected {n_frames} frames in {root_path}, found {len(df)}")
 
     info = json.loads((root_path / "meta" / "info.json").read_text())
+    fps = float(info.get("fps", 30.0))
     video_tpl = info.get("video_path", "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4")
     chunks_size = int(info.get("chunks_size", 1000))
+
+    ep_meta_files = sorted((root_path / "meta" / "episodes").rglob("*.parquet"))
+    ep_meta_df = (
+        pd.concat((pd.read_parquet(p) for p in ep_meta_files), ignore_index=True).set_index("episode_index")
+        if ep_meta_files
+        else None
+    )
 
     th, tw = int(target_hw[0]), int(target_hw[1])
     arrays = {cam: np.empty((n_frames, 3, th, tw), dtype=np.uint8) for cam in camera_keys}
@@ -107,13 +120,50 @@ def _decode_video_frames_fallback(root_path: Path, camera_keys: list[str], n_fra
         ep_chunk = int(ep) // chunks_size
 
         for cam in camera_keys:
+            pre = f"videos/{cam}"
+            if (
+                ep_meta_df is not None
+                and int(ep) in ep_meta_df.index
+                and f"{pre}/file_index" in ep_meta_df.columns
+                and f"{pre}/from_timestamp" in ep_meta_df.columns
+            ):
+                erow = ep_meta_df.loc[int(ep)]
+                v_chunk = int(erow[f"{pre}/chunk_index"])
+                v_file = int(erow[f"{pre}/file_index"])
+                t0 = float(erow[f"{pre}/from_timestamp"])
+                mp4_v3 = root_path / pre / f"chunk-{v_chunk:03d}" / f"file-{v_file:03d}.mp4"
+                if mp4_v3.is_file():
+                    wanted = dict(zip(frame_idxs.tolist(), global_idxs.tolist(), strict=True))
+                    max_f = int(frame_idxs.max())
+                    with av.open(str(mp4_v3)) as container:
+                        stream = container.streams.video[0]
+                        tb = float(stream.time_base)
+                        container.seek(int(max(t0 - 0.5, 0.0) / tb), stream=stream, backward=True)
+                        f_i = 0
+                        for frame in container.decode(stream):
+                            if frame.pts is None or float(frame.pts * tb) < t0 - (0.5 / fps):
+                                continue
+                            g_i = wanted.get(f_i)
+                            if g_i is not None:
+                                rgb = frame.to_ndarray(format="rgb24")
+                                if (rgb.shape[0], rgb.shape[1]) != (th, tw):
+                                    rgb = cv2.resize(rgb, (tw, th), interpolation=cv2.INTER_LINEAR)
+                                arrays[cam][g_i] = np.transpose(rgb, (2, 0, 1))
+                            f_i += 1
+                            if f_i > max_f:
+                                break
+                        if f_i <= max_f:
+                            raise RuntimeError(
+                                f"Premature EOF at episode-local frame {f_i}/{max_f} reading {mp4_v3} (t0={t0:.3f}s)"
+                            )
+                    continue
+
             candidates = [
                 root_path / video_tpl.format(episode_chunk=ep_chunk, video_key=cam, episode_index=int(ep)),
                 root_path / "videos" / cam / f"chunk-{ep_chunk:03d}" / f"file-{int(ep):03d}.mp4",
             ]
             mp4 = next((c for c in candidates if c.is_file()), None)
             if mp4 is None:
-                # LeRobot v3 consolidated video layout fallback via LeRobotDataset
                 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
                 ds = LeRobotDataset(repo_id=root_path.name, root=root_path, video_backend="pyav")

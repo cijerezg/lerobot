@@ -208,6 +208,41 @@ def _interactive_samples(
             )
         return "frame", samples
 
+    if probe_id == "flowdpg_critic" and (
+        panel_file == "proposals_3d.html"
+        or (panel_file.startswith("proposals_3d/") and panel_file.endswith(".html"))
+    ):
+        summary_path = probe_dir / "summary.json"
+        if not summary_path.is_file():
+            return None
+        try:
+            with summary_path.open() as file:
+                summary = json.load(file)
+        except (OSError, ValueError):
+            return None
+        stage_filter_slug: str | None = None
+        if panel_file.startswith("proposals_3d/"):
+            stage_filter_slug = Path(panel_file).stem
+        samples = []
+        rows_src = summary.get("trace_anchors") or summary.get("anchors", [])
+        for idx, row in enumerate(rows_src):
+            if stage_filter_slug is not None:
+                row_verb = str(row.get("verb", "")).strip().lower()
+                row_slug = re.sub(r"[^a-z0-9]+", "_", row_verb).strip("_") or "other"
+                if row_slug != stage_filter_slug:
+                    continue
+            f_idx = int(row.get("frame_idx", idx))
+            samples.append(
+                {
+                    "key": f"0:{f_idx}",
+                    "label": str(row.get("anchor") or f"anchor{idx:02d} · frame {f_idx}"),
+                    "episode": 0,
+                    "frame": f_idx,
+                    "global_idx": f_idx,
+                }
+            )
+        return ("frame", samples) if samples else None
+
     if probe_id == "objective" and panel_file == "action_exemplars.html":
         summary_path = probe_dir / "objective.json"
         if not summary_path.is_file():

@@ -38,11 +38,14 @@ class ProposalConfig:
     sobolev_vel_frames: float = 6.0
     sobolev_acc_frames: float = 10.0
     # Trust-region RMS shift per step in physical degrees (decoupled arm 0..5 vs gripper 6).
-    arm_trust_rms_deg: float = 3.0
+    # Note: zero-pinned Sobolev smoothing concentrates shift toward the end of the 2.0 s chunk,
+    # so 1.5 deg chunk-wide arm RMS yields ~3-6 cm terminal fingertip displacement when unsuppressed.
+    arm_trust_rms_deg: float = 1.5
     gripper_trust_rms_deg: float = 8.0
-    # Soft gradient norm gate g_0: scales step by tanh(||g||_K / grad_gate_norm) so optimal actions stay still.
-    arm_grad_gate_norm: float = 0.015
-    gripper_grad_gate_norm: float = 0.015
+    # Soft gradient norm gate g_0: scales step by tanh(||g||_K / grad_gate_norm) so exact-zero
+    # gradients stay still without choking real HL-Gauss critic gradients (||g||_K ~ 8e-5..2e-3).
+    arm_grad_gate_norm: float = 1.2e-4
+    gripper_grad_gate_norm: float = 1.2e-4
     # Multi-step trust-region ascent iterations (1 = FlowDPG single-step shift; >1 = multi-step scrutiny).
     num_ascent_steps: int = 1
     # Physical ReBot B601 safety envelopes (deg and deg/frame).
@@ -138,11 +141,12 @@ class Flux3CriticConfig:
     v_read_block_indices: list[int] = field(default_factory=lambda: [27])
     q1_read_block_indices: list[int] = field(default_factory=lambda: [26, 27])
     q2_read_block_indices: list[int] = field(default_factory=lambda: [25, 27])
-    use_advantage_residual_logits: bool = True
+    use_advantage_residual_logits: bool = False
+    use_oracle_valid_steps_in_q: bool = False
 
-    # Interior-padded 111-bin HL-Gauss support [-1.05, +0.05] (0.01 spacing; -1.00 and 0.00 exact interior centers)
-    num_value_bins: int = 111
-    value_min: float = -1.05
+    # Interior-padded 211-bin HL-Gauss support [-2.05, +0.05] (0.01 spacing; -2.00, -1.50, -1.00, 0.00 exact centers)
+    num_value_bins: int = 211
+    value_min: float = -2.05
     value_max: float = 0.05
     hl_gauss_sigma_ratio: float = 0.75
     expectile_tau: float = 0.70
@@ -151,17 +155,26 @@ class Flux3CriticConfig:
 
     # --- MDP & Reward ---
     discount_per_sec: float = 0.96
-    v_fail: float = -1.00
-    v_wrong: float = -0.65
+    v_fail: float = -2.00
+    v_wrong: float = -1.50
     reward_mode: str = "stage_graded"
     max_retry_gap_frames: int = 90
 
-    # --- Off-manifold action gradient regularizers ---
+    # --- In-state spatial IK-redirect supervision & off-manifold gradient regularizers ---
+    ik_redirect_prob: float = 0.75
+    ik_redirect_loss_weight: float = 1.0
+    ik_redirect_near_prob: float = 0.35
+    ik_redirect_full_penalty_studs: float = 2.0
+    ik_redirect_include_swapped_positive: bool = True
     time_dilation_prob: float = 0.25
     grad_penalty_weight: float = 1.0e-3
     grad_penalty_max_norm: float = 2.0
     grad_penalty_noise_std: float = 0.08
     v_trains_trunk: bool = False  # Detach M(s_t) into L_V so TD loss L_Q cleanly drives trunk features
+
+    # --- Live sim lego_hold validation probe ---
+    sim_hold_val_enable: bool = True
+    sim_hold_captures_dir: str = "outputs/analysis/critic_lego_hold/captures"
 
     # --- Freezing & optimization ---
     freeze_text_stem: bool = True

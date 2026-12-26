@@ -28,6 +28,11 @@ from lerobot.rl.flowdpg.episodes import (
     compute_root_transitions,
     render_critic_caption,
 )
+from lerobot.rl.flowdpg.ik_redirects import (
+    RootMoveRedirectIndex,
+    build_root_move_redirect_index,
+    synthesize_ik_redirect_pair,
+)
 from lerobot.rl.flowdpg.latent_cache import gather_snapshot_latents, load_or_build_root_vae_latents
 from lerobot.rl.flowdpg.modeling_critic import (
     pack_cached_video_snapshots,
@@ -62,6 +67,7 @@ class PreparedRootData:
     vae_mmap: np.memmap  # (N, 96, H_lat, W_lat) uint16 (bf16 bits)
     valid_indices: np.ndarray  # (N_valid,) int32 valid TD anchors
     train_v: bool = True
+    redirect_index: RootMoveRedirectIndex | None = None
 
 
 def _resolve_media_root(root_path: Path, explicit_media_root: str | None) -> Path:
@@ -256,12 +262,21 @@ class ChainedCriticDataset:
             if len(valid_indices) == 0:
                 raise ValueError(f"Root {root_path} has zero valid chained-episode anchors")
 
+            redir_idx = build_root_move_redirect_index(
+                tr,
+                st_raw,
+                default_task=cfg.task,
+                seed=cfg.seed,
+            )
+
             logger.info(
-                "[ChainedCriticDataset] %s (train_v=%s): %d/%d valid anchors (%d episodes: %s)",
+                "[ChainedCriticDataset] %s (train_v=%s): %d/%d valid anchors (%d ik_redirect move frames across %d units; %d episodes: %s)",
                 spec.name,
                 spec.train_v,
                 len(valid_indices),
                 tr.num_frames,
+                redir_idx.num_eligible_frames,
+                redir_idx.num_calibrated_units,
                 len(tr.episodes),
                 {
                     cat: sum(1 for e in tr.episodes if e.category == cat)
@@ -289,12 +304,13 @@ class ChainedCriticDataset:
                     vae_mmap=vae_mmap,
                     valid_indices=valid_indices,
                     train_v=bool(spec.train_v),
+                    redirect_index=redir_idx,
                 )
             )
         return cls(prepared, cfg, normalization_stats)
 
-    def all_realized_captions(self) -> set[str]:
-        """All causal captions (with and without location-suffix dropout) across all loaded roots."""
+    def all_realized_captions(self, *, include_redirect_swaps: bool = True) -> set[str]:
+        """All causal captions (with and without location-suffix dropout, plus optional IK-redirect swap targets)."""
         caps: set[str] = set()
         for r in self.roots:
             tr = r.transitions
@@ -305,6 +321,8 @@ class ChainedCriticDataset:
                         continue
                     caps.add(render_critic_caption(t_txt, s_txt, drop_location_suffix=False))
                     caps.add(render_critic_caption(t_txt, s_txt, drop_location_suffix=True))
+            if include_redirect_swaps and r.redirect_index is not None:
+                caps.update(r.redirect_index.all_swapped_captions())
         return caps
 
     def _gather_observation_dict(
@@ -418,6 +436,8 @@ class ChainedCriticDataset:
         annot_qual = np.zeros(b, dtype=bool)
         train_v_mask = np.ones(b, dtype=bool)
         wrong_subtask_mask = np.zeros(b, dtype=bool)
+        ep_placed_mask = np.zeros(b, dtype=bool)
+        ep_hard_fail_mask = np.zeros(b, dtype=bool)
 
         interior_batch_slots: list[int] = []
         next_picks: list[tuple[int, int]] = []
@@ -426,6 +446,14 @@ class ChainedCriticDataset:
         dilated_next_picks: list[tuple[int, int]] = []
         dilated_cmds: list[np.ndarray] = []
         dilated_returns: list[float] = []
+
+        redir_slots: list[int] = []
+        redir_recon_cmds: list[np.ndarray] = []
+        redir_shift_cmds: list[np.ndarray] = []
+        redir_swap_captions: list[str] = []
+        redir_wrong_rtg: list[float] = []
+        redir_alpha: list[float] = []
+        redir_is_near: list[bool] = []
 
         half_h = h // 2
         interp_t = np.linspace(0.0, float(half_h - 1), h, dtype=np.float32)
@@ -438,6 +466,9 @@ class ChainedCriticDataset:
             tr = root.transitions
             cur_pos[i] = root.states_raw[f_idx, :d_act]
             n_t = int(tr.chunk_valid_steps[f_idx])
+            if n_t <= 0:
+                ep_rem = int(tr.recording_ep_end[f_idx]) - int(f_idx) + 1
+                n_t = max(1, min(h, ep_rem, len(root.commands_raw) - int(f_idx)))
             valid_steps[i] = n_t
 
             # Gather valid [f_idx, f_idx + n_t) commands and replicate-hold final valid command across k >= n_t.
@@ -457,7 +488,10 @@ class ChainedCriticDataset:
             train_v_mask[i] = bool(root.train_v)
             ep_idx_f = int(tr.episode_id[f_idx])
             if 0 <= ep_idx_f < len(tr.episodes):
-                wrong_subtask_mask[i] = bool(tr.episodes[ep_idx_f].wrong_subtask)
+                ep_obj = tr.episodes[ep_idx_f]
+                wrong_subtask_mask[i] = bool(ep_obj.wrong_subtask)
+                ep_placed_mask[i] = bool(ep_obj.placed)
+                ep_hard_fail_mask[i] = bool((not ep_obj.placed) and (not ep_obj.wrong_subtask) and (not ep_obj.truncated))
 
             if tr.bootstrap[f_idx] > 0.0:
                 interior_batch_slots.append(i)
@@ -479,6 +513,42 @@ class ChainedCriticDataset:
                         dilated_next_picks.append((r_idx, int(tr.half_next_index[f_idx])))
                         dilated_cmds.append(stretched.astype(np.float32))
                         dilated_returns.append(float(tr.half_chunk_return[f_idx]))
+
+            # Optional in-state 2x2 spatial IK-redirect supervision on calibrated placed `move` frames:
+            if (
+                training
+                and cfg.ik_redirect_prob > 0.0
+                and cfg.ik_redirect_loss_weight > 0.0
+                and root.redirect_index is not None
+                and rng is not None
+            ):
+                u_slot = int(root.redirect_index.frame_to_unit_slot[f_idx])
+                if u_slot >= 0 and rng.random() < cfg.ik_redirect_prob:
+                    u_cal = root.redirect_index.units[u_slot]
+                    use_near = bool(u_cal.near_candidates) and (
+                        (not u_cal.far_candidates) or (rng.random() < float(cfg.ik_redirect_near_prob))
+                    )
+                    cand_pool = u_cal.near_candidates if use_near else u_cal.far_candidates
+                    if cand_pool:
+                        cand = cand_pool[int(rng.integers(0, len(cand_pool)))]
+                        rec_c, red_c, ok_ik = synthesize_ik_redirect_pair(
+                            cmds_chunk[i],
+                            cur_pos[i],
+                            cand.delta_xy_m,
+                            rem_move_frames=int(u_cal.move_hi) - int(f_idx),
+                            proposal_cfg=cfg.proposal,
+                            fps=cfg.fps,
+                        )
+                        if ok_ik:
+                            full_s = max(float(cfg.ik_redirect_full_penalty_studs), 1.0e-3)
+                            alpha_p = min(float(cand.dist_studs) / full_s, 1.0)
+                            redir_slots.append(i)
+                            redir_recon_cmds.append(rec_c)
+                            redir_shift_cmds.append(red_c)
+                            redir_swap_captions.append(cand.caption)
+                            redir_wrong_rtg.append(float(root.redirect_index.wrong_target_rtg[f_idx]))
+                            redir_alpha.append(float(alpha_p))
+                            redir_is_near.append(bool(cand.is_near))
 
         cur_pos_t = torch.from_numpy(cur_pos).to(dev)
         cmds_t = torch.from_numpy(cmds_chunk).to(dev)
@@ -524,6 +594,38 @@ class ChainedCriticDataset:
                 "next_obs": obs_dil_next,
             }
 
+        redirect_payload: dict[str, Any] | None = None
+        if redir_slots:
+            r_slots_t = torch.tensor(redir_slots, dtype=torch.int64, device=dev)
+            rec_cmds_t = torch.from_numpy(np.stack(redir_recon_cmds, axis=0)).to(dev)
+            red_cmds_t = torch.from_numpy(np.stack(redir_shift_cmds, axis=0)).to(dev)
+            cur_sub = cur_pos_t[r_slots_t]
+            rec_norm = commands_to_normalized_anchor_chunk(
+                rec_cmds_t,
+                cur_sub,
+                q01_dev,
+                q99_dev,
+                absolute_dims=cfg.delta_absolute_dims,
+                clip=cfg.normalization_clip,
+            )
+            red_norm = commands_to_normalized_anchor_chunk(
+                red_cmds_t,
+                cur_sub,
+                q01_dev,
+                q99_dev,
+                absolute_dims=cfg.delta_absolute_dims,
+                clip=cfg.normalization_clip,
+            )
+            redirect_payload = {
+                "batch_slots": r_slots_t,
+                "recon_norm_actions": rec_norm,
+                "redirect_norm_actions": red_norm,
+                "swap_captions": redir_swap_captions,
+                "wrong_target_rtg": torch.tensor(redir_wrong_rtg, dtype=torch.float32, device=dev),
+                "penalty_alpha": torch.tensor(redir_alpha, dtype=torch.float32, device=dev),
+                "is_near": torch.tensor(redir_is_near, dtype=torch.bool, device=dev),
+            }
+
         return {
             "picks": picks,
             "captions": captions_cur,
@@ -540,10 +642,13 @@ class ChainedCriticDataset:
             "annot_quality_high": torch.from_numpy(annot_qual).to(dev),
             "train_v_mask": torch.from_numpy(train_v_mask).to(dev),
             "wrong_subtask_mask": torch.from_numpy(wrong_subtask_mask).to(dev),
+            "ep_placed_mask": torch.from_numpy(ep_placed_mask).to(dev),
+            "ep_hard_fail_mask": torch.from_numpy(ep_hard_fail_mask).to(dev),
             "interior_slots": torch.tensor(interior_batch_slots, dtype=torch.int64, device=dev),
             "next_captions": captions_next,
             "next_obs": obs_next,
             "dilated": dilated_payload,
+            "ik_redirect": redirect_payload,
         }
 
     def sample_batch(
