@@ -34,6 +34,7 @@ from lerobot.policies.flux3.f3 import (
     sampling,
     times_to_ids,
 )
+from lerobot.policies.flux3.torque_head import FUTURE_TORQUE, pack_torque_samples
 from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_FRAMES, WRIST_DEPTH_GRID
 from lerobot.probes.objective import flow_timestep_grid
 from lerobot.rl.flux3 import windows
@@ -191,6 +192,8 @@ class ValLoss:
         self._swap_video_ids: torch.Tensor | None = None
         self._swap_action_0: torch.Tensor | None = None
         self._swap_action_ids: torch.Tensor | None = None
+        self._swap_torque_0: torch.Tensor | None = None
+        self._swap_torque_ids: torch.Tensor | None = None
 
         policy_cfg = cfg.policy
         batch_size = int(batch_size or cfg.batch_size)
@@ -216,10 +219,21 @@ class ValLoss:
                 f"{root}: {n_sub} frames without a subtask, {int((speed < 0).sum())} without a speed level"
             )
 
+        predict_torque = bool(getattr(policy_cfg, "predict_torque", False))
+        state_arr = windows.states(frames, include_velocity=inc_vel)
         state_windows = windows.windows(
-            windows.states(frames, include_velocity=inc_vel),
+            state_arr,
             frames,
             policy_cfg.obs_offsets if policy_cfg.conditioning == "history" else [0],
+        )
+        torque_windows = (
+            windows.windows(
+                state_arr[:, -policy_cfg.action_dim :],
+                frames,
+                range(1, policy_cfg.chunk_size + 1),
+            )
+            if predict_torque
+            else None
         )
         action_offsets = (
             range(-policy_cfg.n_obs_steps, policy_cfg.chunk_size)
@@ -238,7 +252,10 @@ class ValLoss:
         else:
             future_offsets = list(range(1, policy_cfg.window_frames))
             image_offsets = list(range(policy_cfg.window_frames))
-        max_future = max(future_offsets[-1], policy_cfg.chunk_size - 1)
+        max_future = max(
+            future_offsets[-1],
+            policy_cfg.chunk_size if predict_torque else policy_cfg.chunk_size - 1,
+        )
 
         first, last = windows.episode_bounds(frames)
         valid_indices = np.flatnonzero(np.arange(n) + max_future <= last)
@@ -356,6 +373,8 @@ class ValLoss:
                         ACTION: torch.as_tensor(command_windows[idxs]),
                         **cam_videos,
                     }
+                    if torque_windows is not None:
+                        raw_batch[FUTURE_TORQUE] = torch.as_tensor(torque_windows[idxs])
                     if val_depth_grids is not None:
                         raw_batch[WRIST_DEPTH_GRID] = val_depth_grids[start:end]
                     elif val_depth_frames_u16 is not None:
@@ -370,6 +389,7 @@ class ValLoss:
                     cams = policy._cameras(batch)
                     state, past_actions = policy._conditioning_inputs(batch)
                     actions = policy._flip(batch[ACTION].float()).to(self._device)
+                    torques = batch[FUTURE_TORQUE].float().to(self._device) if predict_torque else None
                     selected_captions = policy._captions(batch, nb, training=False)
 
                     groups: dict[int, list[int]] = defaultdict(list)
@@ -408,6 +428,14 @@ class ValLoss:
                                 actions[group_idxs],
                             ).items()
                         }
+                        torque_packed = (
+                            {
+                                k: v.detach().cpu()
+                                for k, v in packing.pack_torque_targets(policy_cfg, torques[group_idxs]).items()
+                            }
+                            if torques is not None
+                            else None
+                        )
                         kwargs_cpu, targets_cpu = packing.build_forward_kwargs(
                             video_packed,
                             action_packed,
@@ -417,6 +445,7 @@ class ValLoss:
                             rng,
                             action_timesteps=batch_action_t[group_idxs].cpu(),
                             conditioning_noise_max=0.0,
+                            torque=torque_packed,
                         )
                         if getattr(policy_cfg, "use_wrist_depth", False):
                             depth_packed = {
@@ -749,6 +778,11 @@ class ValLoss:
             1, packing.LATENT_CHANNELS, n_pred, *policy_cfg.future_latent_hw, generator=noise_rng
         )
         drawn_action = torch.randn(1, policy_cfg.action_dim, policy_cfg.chunk_size, generator=noise_rng)
+        drawn_torque = (
+            torch.randn(1, policy_cfg.action_dim, policy_cfg.chunk_size, generator=noise_rng)
+            if bool(getattr(policy_cfg, "predict_torque", False))
+            else None
+        )
         x_video_0, x_video_ids = batched_prc_vid(drawn_video, policy.packer.predicted_video_times(policy_cfg, 1))
         x_video_ids = packing.future_grid_ids(policy_cfg, x_video_ids)
         x_action_0, x_action_ids = batched_prc_audio(
@@ -759,6 +793,10 @@ class ValLoss:
         self._swap_video_ids = x_video_ids.cpu()
         self._swap_action_0 = x_action_0.float().cpu()
         self._swap_action_ids = x_action_ids.cpu()
+        if drawn_torque is not None:
+            x_torque_0, x_torque_ids = pack_torque_samples(drawn_torque, policy_cfg)
+            self._swap_torque_0 = x_torque_0.float().cpu()
+            self._swap_torque_ids = x_torque_ids.cpu()
         self._swap_factor_rows = {f: factor_rows[f] for f in _SWAP_FACTORS_ORDER if factor_rows.get(f)}
         self._swap_num_rows = len(row_caps)
 
@@ -828,11 +866,13 @@ class ValLoss:
     def __call__(self, policy) -> dict[str, float]:
         """Mean held-out actor loss, action flow MSE, and video flow MSE over the fixed sample."""
         policy_cfg = self._policy_cfg
+        predict_torque = bool(getattr(policy_cfg, "predict_torque", False))
         was_training = policy.training
         policy.eval()
         loss_actor_sum = 0.0
         action_mse_sum = 0.0
         video_mse_sum = 0.0
+        torque_mse_sum = 0.0
         try:
             for kwargs_cpu, targets_cpu, group_caps, count in self._batches:
                 ctx = torch.cat([self._contexts[c] for c in group_caps], dim=0).to(self._device)
@@ -848,21 +888,28 @@ class ValLoss:
                     policy_cfg.video_loss_weight,
                     reduction=policy_cfg.loss_reduction,
                     channel_weights=policy_cfg.action_channel_weights,
+                    torque_weight=getattr(policy_cfg, "torque_loss_weight", 0.0),
+                    torque_channel_weights=getattr(policy_cfg, "torque_channel_weights", None),
                 )
                 w = count / self._total
                 loss_actor_sum += float(losses["loss"].item()) * w
                 action_mse_sum += float(losses["action_mse"].item()) * w
                 video_mse_sum += float(losses["video_mse"].item()) * w
+                if "torque_mse" in losses:
+                    torque_mse_sum += float(losses["torque_mse"].item()) * w
             swap_metrics = self._eval_quick_input_swap(policy)
         finally:
             policy.train(was_training)
 
-        return {
+        result = {
             "val_loss_actor": loss_actor_sum,
             "val_action_mse": action_mse_sum,
             "val_video_mse": video_mse_sum,
-            **swap_metrics,
         }
+        if predict_torque:
+            result["val_torque_mse"] = torque_mse_sum
+        result.update(swap_metrics)
+        return result
 
     def _eval_quick_input_swap(self, policy) -> dict[str, float]:
         if (
@@ -879,14 +926,18 @@ class ValLoss:
         mdt = policy.dtype_
         m = policy.modality
         ak, ck = f"x_{m}", f"x_{m}_cond"
+        act_guidance = (
+            float(policy_cfg.guidance_scale)
+            if policy_cfg.guidance_scale_action is None
+            else float(policy_cfg.guidance_scale_action)
+        )
         guidance = {
             "x_video": float(policy_cfg.guidance_scale),
-            ak: (
-                float(policy_cfg.guidance_scale)
-                if policy_cfg.guidance_scale_action is None
-                else float(policy_cfg.guidance_scale_action)
-            ),
+            ak: act_guidance,
         }
+        has_swap_torque = self._swap_torque_0 is not None and self._swap_torque_ids is not None
+        if has_swap_torque:
+            guidance["x_torque"] = act_guidance
         use_cfg = any(g != 1.0 for g in guidance.values())
 
         all_chunks = torch.empty(
@@ -909,6 +960,9 @@ class ValLoss:
                 f"{ck}_timesteps": torch.zeros(b, cond_cpu[ck].shape[1], device=dev),
                 "vector": torch.zeros(b, VEC_DIM, device=dev, dtype=mdt),
             }
+            if has_swap_torque and self._swap_torque_0 is not None and self._swap_torque_ids is not None:
+                flow["x_torque"] = self._swap_torque_0.expand(b, -1, -1).clone().to(dev)
+                fixed["x_torque_ids"] = self._swap_torque_ids.expand(b, -1, -1).to(dev)
             if "x_depth_cond" in cond_cpu:
                 fixed["x_depth_cond"] = cond_cpu["x_depth_cond"].to(dev, mdt)
                 fixed["x_depth_cond_ids"] = cond_cpu["x_depth_cond_ids"].to(dev)
@@ -923,12 +977,22 @@ class ValLoss:
             else:
                 ctx_uc = None
 
+            def _tick_to_float(val) -> float:
+                return float(val) / 1000.0 if isinstance(val, torch.Tensor) and not val.is_floating_point() else float(val)
+
             def predict(samples: dict[str, torch.Tensor], t) -> dict[str, torch.Tensor]:
-                t_f = float(t) / 1000.0 if isinstance(t, torch.Tensor) and not t.is_floating_point() else float(t)
+                if isinstance(t, dict):
+                    t_vid = _tick_to_float(t["x_video"])
+                    t_act = _tick_to_float(t[ak])
+                else:
+                    t_vid = t_act = _tick_to_float(t)
                 timesteps = {
-                    "x_video_timesteps": torch.full((b, samples["x_video"].shape[1]), t_f, device=dev),
-                    f"{ak}_timesteps": torch.full((b, policy_cfg.chunk_size), t_f, device=dev),
+                    "x_video_timesteps": torch.full((b, samples["x_video"].shape[1]), t_vid, device=dev),
+                    f"{ak}_timesteps": torch.full((b, policy_cfg.chunk_size), t_act, device=dev),
                 }
+                if "x_torque" in samples:
+                    t_trq = _tick_to_float(t["x_torque"]) if isinstance(t, dict) else t_act
+                    timesteps["x_torque_timesteps"] = torch.full((b, policy_cfg.chunk_size), t_trq, device=dev)
                 model_in = {k: v.to(mdt) for k, v in samples.items()}
                 if ctx_uc is None:
                     pred = policy.dit(
@@ -944,13 +1008,21 @@ class ValLoss:
                     pred = sampling.cfg_two_pass(policy.dit, model_in, fixed, timesteps, ctx_uc, ctx_c, guidance)
                 return {k: v.float() for k, v in pred.items()}
 
+            shift_v = float(policy_cfg.sampler_shift)
+            shift_a = shift_v if policy_cfg.sampler_shift_action is None else float(policy_cfg.sampler_shift_action)
+            if shift_a == shift_v:
+                shift_arg: float | dict[str, float] = shift_v
+            else:
+                shift_arg = {"x_video": shift_v, ak: shift_a}
+                if "x_torque" in flow:
+                    shift_arg["x_torque"] = shift_a
             if policy_cfg.sampler == "cosmos_unipc":
                 out = sampling.cosmos_unipc_order2(
-                    flow, predict, n_steps=policy_cfg.num_inference_steps, shift=policy_cfg.sampler_shift
+                    flow, predict, n_steps=policy_cfg.num_inference_steps, shift=shift_arg
                 )
             else:
                 out = sampling.euler(
-                    flow, predict, n_steps=policy_cfg.num_inference_steps, alpha=policy_cfg.sampler_shift
+                    flow, predict, n_steps=policy_cfg.num_inference_steps, alpha=shift_arg
                 )
 
             chunks = policy._flip(out[ak].float() / policy_cfg.action_scale).cpu()

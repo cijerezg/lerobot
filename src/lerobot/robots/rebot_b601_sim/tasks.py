@@ -76,7 +76,7 @@ TIER_TIME_S = {
     "twin_l1": 30.0, "twin_l2": 45.0, "twin_l3": 90.0, "twin_l4": 120.0,
     "tube": 45.0, "choice": 30.0,
     "small": 25.0, "small_near": 15.0, "small_turned": 15.0, "small_neutral": 30.0,
-    "lego": 30.0, "lego_near": 20.0, "lego_turned": 20.0, "lego_hold": 12.0,
+    "lego": 22.0, "lego_near": 20.0, "lego_turned": 20.0, "lego_hold": 10.0,
 }  # episode budget per tier; small/nut and multi-object lego overridden in _small_task / _lego_task
 # res600 run at 60 s: L1 successes finished by 25 s, L2 by 50 s (one), L4 sequences cannot finish in 60 s. Old tiers keep the config's value.
 SCENES_DIR = Path(__file__).resolve().parent / "scenes"
@@ -361,13 +361,13 @@ CHOICE_LAYOUTS = tuple(name for name in TASKS if name.startswith("choice_"))
 
 
 def _lego_task(*placements: LegoPlacement, tier: str = "lego") -> Task:
-    """LEGO board assembly (``build on the green board``, 2026-12-13; ``annotation_rubric.md`` section 2.1):
-    5-step rubric script per piece (approach, grasp, move to (x1, y1)-(x2, y2)[ open ...][ on top of ...], release, push in)
-    plus ``return home``. From park (``lego``): 30 s per piece; near/turned starts (``lego_near``, ``lego_turned``): 20 s on the
-    first piece + 30 s per extra piece."""
+    """LEGO board assembly (``build on the green board``, revised 2026-12-25; ``annotation_rubric.md`` section 2.1):
+    5-step explicit-reference visibility-first rubric script per piece (approach, grasp, move, release, push in)
+    plus ``return home``. From park (``lego``): 22 s for 1st piece + 20 s per extra piece (22 s / 42 s / 62 s / 82 s);
+    legacy ``lego_near`` / ``lego_turned`` remain registered for historical result summaries."""
     n = len(placements)
-    full_s = 30.0
-    first_s = 20.0 if tier != "lego" else full_s
+    extra_s = 20.0
+    first_s = 22.0 if tier == "lego" else 20.0
     steps = tuple(step for p in placements for step in p.subtasks()) + ("return home",)
     return Task(
         tier=tier,
@@ -377,92 +377,103 @@ def _lego_task(*placements: LegoPlacement, tier: str = "lego") -> Task:
         eval_subtask_precisions=(3, 4, 4, 4, 3) * n + (1,),
         eval_subtask_contacts=("na", "top-pinch", "na", "insert", "press") * n + ("na",),
         scorer=lego_board_scorer(placements),
-        time_s=first_s + (n - 1) * full_s,
+        time_s=first_s + (n - 1) * extra_s,
         robot=_SMALL_ROBOT,
     )
 
 
+# All 16 base layouts use the horizontal green board at yaw = +90 deg (yellow (0, 0) L-corner at northeast / top-right
+# in top camera, matching lego2..lego5 & rebot_val).
 _LEGO_BASE_LAYOUTS: dict[str, tuple[LegoPlacement, ...]] = {
     # Family 1: 2x6 long bricks + 2nd-layer stacking
     "lego_2x6_west": (
-        LegoPlacement("lego_white_2x6", "white 2x6", (2, 5, 7, 6), grasp_side="long"),
+        LegoPlacement("lego_white_2x6", "white 2x6", (9, 4, 14, 5), location="west of the green board", grasp_side="narrow"),
     ),
     "lego_2x6_east": (
-        LegoPlacement("lego_white_2x6", "white 2x6", (5, 1, 10, 2), grasp_side="long"),
+        LegoPlacement("lego_white_2x6", "white 2x6", (1, 4, 6, 5), location="east of the green board", grasp_side="narrow"),
     ),
     "lego_2x6_across": (
-        LegoPlacement("lego_white_2x6", "white 2x6", (1, 2, 2, 7), grasp_side="long"),
+        LegoPlacement("lego_white_2x6", "white 2x6", (12, 1, 13, 6), location="west of the green board", grasp_side="narrow"),
     ),
     "lego_2x6_stack": (
-        LegoPlacement("lego_white_2x6", "white 2x6", (4, 2, 9, 3), grasp_side="long"),
-        LegoPlacement("lego_light_blue_2x4", "light blue 2x4", (5, 2, 8, 3), layer=2, on_top_of="white 2x6", grasp_side="long"),
+        LegoPlacement("lego_white_2x6", "white 2x6", (5, 4, 10, 5), location="west of the green board", grasp_side="narrow"),
+        LegoPlacement(
+            "lego_light_blue_2x4", "light blue 2x4", (6, 4, 9, 5),
+            layer=2, on_top_of="white 2x6", support_span=(5, 4, 10, 5), ref_corner="southeast",
+            location="east of the green board", grasp_side="narrow",
+        ),
     ),
     # Family 2: coloured & white 2x4 bricks + 3-piece clutter stacking
     "lego_2x4_white": (
-        LegoPlacement("lego_white_2x4", "white 2x4", (3, 2, 6, 3), grasp_side="long"),
+        LegoPlacement("lego_white_2x4", "white 2x4", (2, 3, 5, 4), location="east of the green board", grasp_side="narrow"),
     ),
     "lego_2x4_blue": (
-        LegoPlacement("lego_light_blue_2x4", "light blue 2x4", (2, 2, 3, 5), grasp_side="long"),
+        LegoPlacement("lego_light_blue_2x4", "light blue 2x4", (2, 2, 3, 5), location="east of the green board", grasp_side="wide"),
     ),
     "lego_2x4_brown": (
-        LegoPlacement("lego_brown_2x4", "brown 2x4", (8, 3, 11, 4), grasp_side="long"),
+        LegoPlacement("lego_brown_2x4", "brown 2x4", (10, 3, 13, 4), location="west of the green board", grasp_side="narrow"),
     ),
     "lego_2x4_clutter": (
-        LegoPlacement("lego_white_2x6", "white 2x6", (2, 5, 7, 6), grasp_side="long"),
-        LegoPlacement("lego_brown_2x4", "brown 2x4", (9, 3, 12, 4), grasp_side="long"),
-        LegoPlacement("lego_white_2x2", "white 2x2", (10, 3, 11, 4), layer=2, on_top_of="brown 2x4", grasp_side=None),
+        LegoPlacement("lego_white_2x6", "white 2x6", (12, 1, 13, 6), location="west of the green board", grasp_side="narrow"),
+        LegoPlacement("lego_brown_2x4", "brown 2x4", (2, 4, 5, 5), location="east of the green board", grasp_side="narrow"),
+        LegoPlacement(
+            "lego_white_2x2", "white 2x2", (3, 4, 4, 5),
+            layer=2, on_top_of="brown 2x4", support_span=(2, 4, 5, 5), ref_corner="southeast",
+            location="southeast of the green board", grasp_side=None,
+        ),
     ),
-    # Family 3: symmetric 2x2 squares (no 'along ...' clause) + duplicate-disambiguated 2x2 tower
+    # Family 3: symmetric 2x2 squares + duplicate-disambiguated 2x2 tower
     "lego_2x2_east": (
-        LegoPlacement("lego_white_2x2", "white 2x2", (4, 3, 5, 4), grasp_side=None),
+        LegoPlacement("lego_white_2x2", "white 2x2", (3, 3, 4, 4), location="east of the green board", grasp_side=None),
     ),
     "lego_2x2_west": (
-        LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (8, 5, 9, 6), grasp_side=None),
+        LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (11, 4, 12, 5), location="west of the green board", grasp_side=None),
     ),
     "lego_2x2_across": (
-        LegoPlacement("lego_brown_2x2", "brown 2x2", (4, 2, 5, 3), grasp_side=None),
+        LegoPlacement("lego_brown_2x2", "brown 2x2", (7, 3, 8, 4), location="north of the green board", grasp_side=None),
     ),
     "lego_2x2_tower": (
-        LegoPlacement("lego_white_2x2", "white 2x2", (6, 3, 7, 4), location="west of the green board", grasp_side=None),
-        LegoPlacement("lego_white_2x2_2", "white 2x2", (6, 3, 7, 4), layer=2, on_top_of="white 2x2", location="east of the green board", grasp_side=None),
+        LegoPlacement("lego_white_2x2", "white 2x2", (7, 3, 8, 4), location="west of the green board", grasp_side=None),
+        LegoPlacement(
+            "lego_white_2x2_2", "white 2x2", (7, 3, 8, 4),
+            layer=2, on_top_of="white 2x2", support_span=(7, 3, 8, 4), ref_corner="southeast",
+            location="east of the green board", grasp_side=None,
+        ),
     ),
-    # Family 4: special shapes (2x2 corner with open (xo, yo), tan 2x3, white 1x6) + 4-piece clutter build
+    # Family 4: special shapes (2x2 corner, tan 2x3, white 1x6) + 4-piece clutter build
     "lego_special_corner": (
-        LegoPlacement("lego_white_corner", "white 2x2 corner", (4, 2, 5, 3), open_xy=(4, 2), grasp_side=None),
+        LegoPlacement("lego_white_corner", "white 2x2 corner", (3, 3, 4, 4), open_xy=(3, 4), location="east of the green board", grasp_side=None),
     ),
     "lego_special_2x3": (
-        LegoPlacement("lego_tan_2x3", "tan 2x3", (9, 2, 11, 3), grasp_side="long"),
+        LegoPlacement("lego_tan_2x3", "tan 2x3", (10, 3, 12, 4), location="west of the green board", grasp_side="narrow"),
     ),
     "lego_special_1x6": (
-        LegoPlacement("lego_white_1x6", "white 1x6", (5, 2, 10, 2), grasp_side="long"),
+        LegoPlacement("lego_white_1x6", "white 1x6", (3, 3, 8, 3), location="east of the green board", grasp_side="narrow"),
     ),
     "lego_special_four": (
-        LegoPlacement("lego_white_2x6", "white 2x6", (2, 5, 7, 6), grasp_side="long"),
-        LegoPlacement("lego_green_2x4", "green 2x4", (9, 5, 12, 6), grasp_side="long"),
-        LegoPlacement("lego_white_2x2", "white 2x2", (4, 2, 5, 3), grasp_side=None),
-        LegoPlacement("lego_white_corner", "white 2x2 corner", (9, 2, 10, 3), open_xy=(9, 2), grasp_side=None),
+        LegoPlacement("lego_white_2x6", "white 2x6", (12, 1, 13, 6), location="west of the green board", grasp_side="narrow"),
+        LegoPlacement("lego_green_2x4", "green 2x4", (2, 5, 5, 6), location="east of the green board", grasp_side="narrow"),
+        LegoPlacement("lego_white_2x2", "white 2x2", (7, 2, 8, 3), location="north of the green board", grasp_side=None),
+        LegoPlacement("lego_white_corner", "white 2x2 corner", (3, 2, 4, 3), open_xy=(3, 2), location="southeast of the green board", grasp_side=None),
     ),
 }
+# Legacy _near / _turned entries stay registered in TASKS only so historical 20261213/20261219 sim_summary / compare_probes resolve;
+# their scene folders are retired and excluded from LEGO_FULL_LAYOUTS / LEGO_ALL_LAYOUTS / LEGO_LAYOUTS.
 TASKS.update({
     name + level: _lego_task(*placements, tier="lego" + level)
     for name, placements in _LEGO_BASE_LAYOUTS.items()
     for level in ("", "_near", "_turned")
 })
-LEGO_ALL_LAYOUTS = tuple(
-    name + level for name in _LEGO_BASE_LAYOUTS for level in ("", "_near", "_turned")
-)
+LEGO_ALL_LAYOUTS = tuple(_LEGO_BASE_LAYOUTS)
 LEGO_FULL_LAYOUTS = tuple(
-    name + level
-    for name, placements in _LEGO_BASE_LAYOUTS.items()
-    if len(placements) == 1
-    for level in ("", "_near", "_turned")
+    name for name, placements in _LEGO_BASE_LAYOUTS.items() if len(placements) == 1
 )
 
 
 def _lego_hold_task(placement: LegoPlacement) -> Task:
-    """Held-brick LEGO coordinate-following diagnostic (tier ``lego_hold``, 2026-12-15):
-    arm starts already holding the brick clear of the board; single ``move <piece> to ...`` subtask;
-    distance-only reward in ``[0, 1]`` measuring closest XY approach to the target stud slot."""
+    """Held-brick LEGO coordinate-following diagnostic (tier ``lego_hold``, revised 2026-12-25):
+    arm runs a 2.0 s synthetic table-lift pre-roll into ``shared_state`` history and starts at t=0 holding the brick
+    near the +90 deg horizontal board; single ``move <piece> ...`` subtask; 10 s episode budget."""
     return Task(
         tier="lego_hold",
         task="build on the green board",
@@ -477,47 +488,52 @@ def _lego_hold_task(placement: LegoPlacement) -> Task:
 
 
 _LEGO_HOLD_PLACEMENTS: dict[str, LegoPlacement] = {
-    # Group 1: Horizontal board (yaw = -90), matched Left vs Right from center
-    "lego_hold_h_left_2x2": LegoPlacement("lego_white_2x2", "white 2x2", (2, 2, 3, 3), grasp_side=None),
-    "lego_hold_h_right_2x2": LegoPlacement("lego_white_2x2", "white 2x2", (13, 2, 14, 3), grasp_side=None),
-    "lego_hold_h_left_near_2x4": LegoPlacement("lego_brown_2x4", "brown 2x4", (1, 5, 4, 6), grasp_side="long"),
-    "lego_hold_h_right_far_2x4": LegoPlacement("lego_brown_2x4", "brown 2x4", (11, 0, 14, 1), grasp_side="long"),
-    # Group 2: Vertical board (yaw = 0), Near/Far + Left/Right from center
-    "lego_hold_v_west_near_2x2": LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (13, 6, 14, 7), grasp_side=None),
-    "lego_hold_v_east_near_2x2": LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (13, 0, 14, 1), grasp_side=None),
-    "lego_hold_v_west_far_2x6": LegoPlacement("lego_white_2x6", "white 2x6", (2, 6, 7, 7), grasp_side="long"),
-    "lego_hold_v_east_far_2x4": LegoPlacement("lego_green_2x4", "green 2x4", (2, 0, 5, 1), grasp_side="long"),
-    # Group 3: Off-center starts & 90-deg wrist rotation
-    "lego_hold_off_further_left": LegoPlacement("lego_white_2x2", "white 2x2", (1, 2, 2, 3), grasp_side=None),
-    "lego_hold_off_back_right": LegoPlacement("lego_white_2x2", "white 2x2", (11, 4, 12, 5), grasp_side=None),
-    "lego_hold_rot_left_2x4": LegoPlacement("lego_tan_2x4", "tan 2x4", (9, 4, 10, 7), grasp_side="long"),
-    "lego_hold_rot_right_2x4": LegoPlacement("lego_tan_2x4", "tan 2x4", (4, 0, 5, 3), grasp_side="long"),
-    # Group 4: Stacking 'on top of' (2nd layer) -- disambiguated Left vs Right
+    # Group 1 (reserve): Horizontal board (yaw = +90), matched Left (west) vs Right (east) from center
+    "lego_hold_h_left_2x2": LegoPlacement("lego_white_2x2", "white 2x2", (12, 4, 13, 5), grasp_side=None),
+    "lego_hold_h_right_2x2": LegoPlacement("lego_white_2x2", "white 2x2", (2, 4, 3, 5), grasp_side=None),
+    "lego_hold_h_left_near_2x4": LegoPlacement("lego_brown_2x4", "brown 2x4", (11, 1, 14, 2), grasp_side="narrow"),
+    "lego_hold_h_right_far_2x4": LegoPlacement("lego_brown_2x4", "brown 2x4", (1, 6, 4, 7), grasp_side="narrow"),
+    # Group 2: Horizontal board (yaw = +90), Near (north) / Far (south) + West (left) / East (right)
+    "lego_hold_v_west_near_2x2": LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (13, 1, 14, 2), grasp_side=None),
+    "lego_hold_v_east_near_2x2": LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (2, 1, 3, 2), grasp_side=None),
+    "lego_hold_v_west_far_2x6": LegoPlacement("lego_white_2x6", "white 2x6", (9, 6, 14, 7), grasp_side="narrow"),
+    "lego_hold_v_east_far_2x4": LegoPlacement("lego_green_2x4", "green 2x4", (1, 6, 4, 7), grasp_side="narrow"),
+    # Group 3: Off-center starts & 90-deg wrist rotation (east-west hold -> north-south target)
+    "lego_hold_off_further_left": LegoPlacement("lego_white_2x2", "white 2x2", (13, 4, 14, 5), grasp_side=None),
+    "lego_hold_off_back_right": LegoPlacement("lego_white_2x2", "white 2x2", (2, 4, 3, 5), grasp_side=None),
+    "lego_hold_rot_left_2x4": LegoPlacement("lego_tan_2x4", "tan 2x4", (12, 3, 13, 6), grasp_side="narrow"),
+    "lego_hold_rot_right_2x4": LegoPlacement("lego_tan_2x4", "tan 2x4", (2, 3, 3, 6), grasp_side="narrow"),
+    # Group 4: 2nd-layer stacking ('stacked to ... from <corner> corner of [<pos> ]<support_piece>') -- West vs East
     "lego_hold_top_color_left": LegoPlacement(
-        "lego_light_blue_2x2", "light blue 2x2", (2, 3, 3, 4), layer=2, on_top_of="white 2x2", grasp_side=None
+        "lego_light_blue_2x2", "light blue 2x2", (12, 3, 13, 4),
+        layer=2, on_top_of="white 2x2", support_span=(12, 3, 13, 4), ref_corner="southwest", grasp_side=None,
     ),
     "lego_hold_top_color_right": LegoPlacement(
-        "lego_light_blue_2x2", "light blue 2x2", (12, 3, 13, 4), layer=2, on_top_of="brown 2x2", grasp_side=None
+        "lego_light_blue_2x2", "light blue 2x2", (2, 3, 3, 4),
+        layer=2, on_top_of="brown 2x2", support_span=(2, 3, 3, 4), ref_corner="southeast", grasp_side=None,
     ),
     "lego_hold_top_same_left": LegoPlacement(
-        "lego_green_2x4", "green 2x4", (2, 2, 5, 3), layer=2, on_top_of="white 2x6", grasp_side="long"
+        "lego_green_2x4", "green 2x4", (10, 3, 13, 4),
+        layer=2, on_top_of="west white 2x6", support_span=(9, 3, 14, 4), ref_corner="southwest", grasp_side="narrow",
     ),
     "lego_hold_top_same_right": LegoPlacement(
-        "lego_green_2x4", "green 2x4", (10, 2, 13, 3), layer=2, on_top_of="white 2x6", grasp_side="long"
+        "lego_green_2x4", "green 2x4", (2, 3, 5, 4),
+        layer=2, on_top_of="east white 2x6", support_span=(1, 3, 6, 4), ref_corner="southeast", grasp_side="narrow",
     ),
 }
 TASKS.update({name: _lego_hold_task(p) for name, p in _LEGO_HOLD_PLACEMENTS.items()})
 LEGO_HOLD_LAYOUTS = tuple(_LEGO_HOLD_PLACEMENTS)
 
-# 20-scene core LEGO eval set (2026-12-19, 360 sim-s/pass = 2,880 sim-s at 8 seeds):
-# - 10 pick-and-place scenes: 4 full park (30s) + 2 non-duplicated lateral near (20s) + 4 wrist-turned (20s) = 240 sim-s
-#   (the 4 trivial 27 mm 'ontop' near starts and 2 base-duplicated near starts were retired in favour of directional pairs)
-# - 10 challenging directional held-brick scenes: 5 matched Left/Right counterfactual pairs (12s each) = 120 sim-s
+# 16-scene core LEGO eval set (2026-12-25, 292 sim-s/pass = 2,336 sim-s at 8 seeds; lego_near & lego_turned retired):
+# - 6 full pick-and-place scenes from park: 4 single-piece (22s each = 88s) + 2 multi-piece/stacking/clutter (42s + 62s = 104s) = 192 sim-s
+# - 10 directional held-brick scenes with 2.0 s synthetic lift pre-roll history: 5 matched Left/Right pairs (10s each) = 100 sim-s
 LEGO_LAYOUTS = (
-    "lego_2x6_across", "lego_2x6_across_turned",
-    "lego_2x4_blue", "lego_2x4_blue_turned",
-    "lego_2x2_east", "lego_2x2_west_near", "lego_2x2_east_turned",
-    "lego_special_corner", "lego_special_2x3_near", "lego_special_corner_turned",
+    "lego_2x6_across",
+    "lego_2x4_blue",
+    "lego_2x2_east",
+    "lego_special_corner",
+    "lego_2x6_stack",
+    "lego_2x4_clutter",
     "lego_hold_v_west_far_2x6", "lego_hold_v_east_far_2x4",
     "lego_hold_off_further_left", "lego_hold_off_back_right",
     "lego_hold_rot_left_2x4", "lego_hold_rot_right_2x4",

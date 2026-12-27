@@ -174,3 +174,43 @@ def test_list_of_offsets_gives_a_frame_axis_and_one_validity_per_window():
     assert result["future_visual_valid"].tolist() == [True, True, False]
     assert result[f"future.{KEY}"].shape == (3, 2, 3, 2, 2)
     assert result[f"future.{KEY}"][:, :, 0, 0, 0].tolist() == [[1, 3], [5, 7], [5, 5]]
+
+
+def test_require_valid_future_images_and_omit_next_state():
+    from lerobot.rl.buffer import concatenate_variable_dim_batch_transitions
+    from lerobot.utils.constants import OBS_STATE
+
+    replay = ReplayBuffer(
+        24,
+        "cpu",
+        [KEY, OBS_STATE],
+        use_drq=False,
+        optimize_memory=True,
+        history_offsets={KEY: [2, 1], OBS_STATE: [2, 1]},
+    )
+    img = torch.randint(0, 256, (1, 3, 4, 4), dtype=torch.uint8)
+    for ep_end in (9, 19):
+        start = 0 if ep_end == 9 else 10
+        for row in range(start, ep_end + 1):
+            replay.add(
+                state={KEY: img, OBS_STATE: torch.ones(1, 7) * row},
+                action=torch.zeros(1, 7),
+                reward=0.0,
+                next_state=None,
+                done=(row == ep_end),
+                truncated=(row == ep_end),
+            )
+    replay.configure_future_images([1, 3, 5], [KEY], require_valid=True)
+    replay.include_next_state = False
+
+    b1 = replay.sample(16, action_chunk_size=4)
+    b2 = replay.sample(16, action_chunk_size=4)
+    assert b1["complementary_info"]["future_visual_valid"].all()
+    assert b2["complementary_info"]["future_visual_valid"].all()
+    assert b1["next_state"] == {} and b2["next_state"] == {}
+
+    merged = concatenate_variable_dim_batch_transitions(b1, b2)
+    assert merged["state"][KEY].shape[0] == 32
+    assert merged["next_state"] == {}
+    assert merged["complementary_info"]["future_visual_valid"].shape == (32,)
+    assert merged["complementary_info"]["future_visual_valid"].all()

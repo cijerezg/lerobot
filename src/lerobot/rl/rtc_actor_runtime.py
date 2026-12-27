@@ -1528,6 +1528,40 @@ def rtc_env_worker(
                 last_action = None
                 episode_log_buffer = []
 
+                # Seed short-term memory + velocity/torque buffers when the sim scene executed a pre-roll trajectory
+                # (e.g. 2.0 s synthetic table-lift -> carry history on lego_hold scenes).
+                sim_robot = getattr(online_env, "robot", None)
+                preroll_obs = getattr(sim_robot, "preroll_observations", None)
+                if preroll_obs:
+                    preroll_acts = getattr(sim_robot, "preroll_actions_deg", None) or []
+                    for pre_idx, pre_raw in enumerate(preroll_obs):
+                        if GRIPPER_TORQUE_KEY in pre_raw:
+                            shared_state.push_gripper_torque(float(pre_raw[GRIPPER_TORQUE_KEY]))
+                        pre_vel = [float(v) for k, v in pre_raw.items() if isinstance(k, str) and k.endswith(VELOCITY_SUFFIX)]
+                        if pre_vel:
+                            shared_state.push_velocity(pre_vel)
+                        pre_trq = [float(v) for k, v in pre_raw.items() if isinstance(k, str) and k.endswith(".torque")]
+                        if pre_trq:
+                            shared_state.push_torque(pre_trq)
+                        if shared_state.history_offsets is not None:
+                            pre_tr = create_transition(observation=pre_raw, info={})
+                            pre_tr[TransitionKey.COMPLEMENTARY_DATA] = {"subtask": [""]}
+                            pre_tr = env_processor(pre_tr)
+                            pre_fmt = convert_env_obs_to_policy_format(pre_tr[TransitionKey.OBSERVATION])
+                            entry = {}
+                            for hk in shared_state.history_offsets:
+                                if hk == ACTION:
+                                    if pre_idx < len(preroll_acts):
+                                        entry[hk] = torch.as_tensor(preroll_acts[pre_idx][:action_dim], dtype=torch.float32).reshape(1, -1)
+                                    else:
+                                        entry[hk] = torch.zeros((1, action_dim), dtype=torch.float32)
+                                elif hk.startswith("depth."):
+                                    entry[hk] = pre_tr[TransitionKey.OBSERVATION][hk.removeprefix("depth.")].unsqueeze(0)
+                                else:
+                                    entry[hk] = pre_fmt[hk]
+                            shared_state.push_history(entry)
+                    env_processor.reset()
+
                 raw_obs = obs
                 transition = create_transition(observation=obs, info=info)
                 transition[TransitionKey.COMPLEMENTARY_DATA] = {"subtask": [""] * (len(obs) if isinstance(obs, list) else 1)}

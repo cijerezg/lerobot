@@ -1,6 +1,6 @@
 """Structural and Lego-coordinate validator for a single window's labels.json (annotation_rubric.md section 2.1).
 
-    uv run python -m lerobot.annotation.rebot.validate_window_labels <work>/<window> [--lego]
+    uv run python -m lerobot.annotation.rebot.validate_window_labels <work>/<window> [--no-lego] [--legacy-coords]
 
 Exits 0 with "OK <window>" if valid, or exits 1 printing every violation so an annotating agent can fix labels.json.
 """
@@ -15,6 +15,8 @@ from pathlib import Path
 
 VALID_CLASSES = {"approach", "grasp", "move", "release", "adjust", "push in", "reposition", "return home"}
 VALID_MISTAKES = {"failed_close", "ejected", "slip", "drop", "knock", "other"}
+
+# Kept exported for build_counterfactual_roots.py and --legacy-coords passes (2026-12-19 rubric).
 MOVE_RE = re.compile(
     r"^move (?P<piece>.+?) to \((?P<x1>-?\d+),\s*(?P<y1>-?\d+)\)-\((?P<x2>-?\d+),\s*(?P<y2>-?\d+)\)"
     r"(?: open \((?P<xo>-?\d+),\s*(?P<yo>-?\d+)\))?"
@@ -22,9 +24,181 @@ MOVE_RE = re.compile(
 )
 DIM_RE = re.compile(r"\b(\d+)x(\d+)\b")
 HYPHEN_COMPASS_RE = re.compile(r"\b(?:north|south)-(?:east|west)\b")
+COMPASS_WORD_RE = re.compile(r"\b(?:northwest|northeast|southwest|southeast|north|south|east|west)\b")
+FORBIDDEN_DIR_RE = re.compile(r"\b(?:top-left|top-right|bottom-left|bottom-right|left|right|up|down)\b")
+LAYER_ORDINAL_RE = re.compile(r"\b(?:first|second|third|fourth|fifth|sixth|\d+(?:st|nd|rd|th))\s+(?:layer|level)\b")
+
+# 2026-12-25 Option 1 visibility-first explicit-reference coordinate grammar for move / adjust / release:
+# - Layer 1: <verb> <piece>[ <orient>] <to|at> <d_ns> <south|north>, <d_ew> <west|east> from <corner> corner of the green board
+# - Stacked: <verb> <piece>[ <orient>] stacked <to|at> <d_ns> <south|north>, <d_ew> <west|east> from <corner> corner of [<pos> ]<support_piece>
+POS_MOD_PAT = r"(?:(?:west|east|north|south|middle|center|northwest|northeast|southwest|southeast|top) )?"
+PIECE_PAT = r"(?:light blue|[a-z]+) \d+x\d+(?: corner)?"
+
+REL_PLACE_RE = re.compile(
+    r"^(?P<verb>move|adjust|release) "
+    rf"(?P<piece>{PIECE_PAT})"
+    r"(?: (?P<orient>oriented (?:east-west|north-south)|open (?:northwest|northeast|southwest|southeast)))?"
+    r"(?: (?P<stacked>stacked))? "
+    r"(?P<prep>to|at) "
+    r"(?P<d_ns>\d+) (?P<dir_ns>south|north), (?P<d_ew>\d+) (?P<dir_ew>west|east) "
+    r"from (?P<corner>northwest|northeast|southwest|southeast) corner of "
+    rf"(?P<ref>the green board|{POS_MOD_PAT}(?P<ref_piece>{PIECE_PAT}))$"
+)
+
+SUB_EP_TARGET_RE = re.compile(
+    r"^(?:(?P<orient>oriented (?:east-west|north-south)|open (?:northwest|northeast|southwest|southeast)) )?"
+    r"(?:(?P<stacked>stacked) )?"
+    r"at (?P<d_ns>\d+) (?P<dir_ns>south|north), (?P<d_ew>\d+) (?P<dir_ew>west|east) "
+    r"from (?P<corner>northwest|northeast|southwest|southeast) corner of "
+    rf"(?P<ref>the green board|{POS_MOD_PAT}(?P<ref_piece>{PIECE_PAT}))$"
+)
+
+CORNER_DIRS = {
+    "northeast": ("south", "west"),
+    "northwest": ("south", "east"),
+    "southeast": ("north", "west"),
+    "southwest": ("north", "east"),
+}
 
 
-def validate_window(win_dir: Path, lego: bool = True) -> list[str]:
+def _check_ref_and_offsets(
+    label: str,
+    prefix: str,
+    span_ns: int,
+    span_ew: int,
+    is_stacked: bool,
+    corner: str,
+    d_ns: int,
+    dir_ns: str,
+    d_ew: int,
+    dir_ew: str,
+    ref: str,
+    ref_piece: str | None,
+) -> list[str]:
+    errs: list[str] = []
+    exp_ns, exp_ew = CORNER_DIRS[corner]
+
+    if d_ns == 0 and dir_ns != exp_ns:
+        errs.append(f"{prefix} ({label!r}): 0 offset from '{corner} corner' must use inward direction '{exp_ns}', got '0 {dir_ns}'")
+    if d_ew == 0 and dir_ew != exp_ew:
+        errs.append(f"{prefix} ({label!r}): 0 offset from '{corner} corner' must use inward direction '{exp_ew}', got '0 {dir_ew}'")
+
+    # Signed inward offset (+ moves inward into <ref>, - overhangs outward past <corner> of <ref>)
+    inward_ns = d_ns if dir_ns == exp_ns else -d_ns
+    inward_ew = d_ew if dir_ew == exp_ew else -d_ew
+
+    if ref == "the green board":
+        if is_stacked:
+            errs.append(
+                f"{prefix} ({label!r}): stacked placements must reference the support brick ('stacked ... from <corner> corner of [<pos> ]<support_piece>'), not 'of the green board'"
+            )
+        fits_landscape = (
+            (-2 <= inward_ns <= 8 - span_ns + 2)
+            and (-2 <= inward_ew <= 16 - span_ew + 2)
+            and (inward_ns + span_ns >= 1)
+            and (inward_ew + span_ew >= 1)
+            and (inward_ns <= 7)
+            and (inward_ew <= 15)
+        )
+        fits_portrait = (
+            (-2 <= inward_ns <= 16 - span_ns + 2)
+            and (-2 <= inward_ew <= 8 - span_ew + 2)
+            and (inward_ns + span_ns >= 1)
+            and (inward_ew + span_ew >= 1)
+            and (inward_ns <= 15)
+            and (inward_ew <= 7)
+        )
+        if not (fits_landscape or fits_portrait):
+            errs.append(
+                f"{prefix} ({label!r}): stud offsets ({inward_ns}, {inward_ew}) with footprint ({span_ns}x{span_ew}) exceed 8x16 green board bounds!"
+            )
+    else:
+        if not is_stacked:
+            errs.append(
+                f"{prefix} ({label!r}): placement referencing support brick {ref!r} must include 'stacked' before 'to'/'at'"
+            )
+        assert ref_piece is not None
+        rdm = DIM_RE.search(ref_piece)
+        assert rdm is not None
+        rw, rl = int(rdm.group(1)), int(rdm.group(2))
+        if rw > rl:
+            errs.append(f"{prefix} ({label!r}): reference piece {ref_piece!r} must have W <= L")
+        max_ref_span = max(rw, rl)
+        # Local offset on a support brick must overlap at least 1 stud of the support brick (never global board coordinates!)
+        if not (-(span_ns - 1) <= inward_ns <= max_ref_span - 1 and -(span_ew - 1) <= inward_ew <= max_ref_span - 1):
+            errs.append(
+                f"{prefix} ({label!r}): local offsets ({d_ns} {dir_ns}, {d_ew} {dir_ew}) do not overlap support brick {ref_piece!r} (max span {max_ref_span}); count local studs on {ref_piece!r}, not from the green board!"
+            )
+    return errs
+
+
+def _validate_rel_placement(sub: str, cls: str, seg_idx: int) -> list[str]:
+    errs: list[str] = []
+    if LAYER_ORDINAL_RE.search(sub):
+        errs.append(f"Segment {seg_idx} ({sub!r}): do not use ordinal layer/level numbers; use 'stacked to/at ... of [<pos> ]<support_piece>'")
+    if FORBIDDEN_DIR_RE.search(sub):
+        errs.append(
+            f"Segment {seg_idx} ({sub!r}): use fixed top-view compass words (north/south/east/west, northeast/northwest/southeast/southwest), never up/down/left/right"
+        )
+    m = REL_PLACE_RE.match(sub)
+    if not m:
+        expected_prep = "to" if cls == "move" else "at"
+        errs.append(
+            f"Segment {seg_idx} {cls} subtask {sub!r} must match "
+            f"'{cls} <color WxL>[ oriented east-west | oriented north-south | open <corner>][ stacked] {expected_prep} <d_ns> <south|north>, <d_ew> <west|east> from <nw|ne|sw|se> corner of <the green board | [pos ]color WxL>'"
+        )
+        return errs
+
+    expected_prep = "to" if cls == "move" else "at"
+    if m.group("prep") != expected_prep:
+        errs.append(f"Segment {seg_idx} ({sub!r}): '{cls}' must use preposition '{expected_prep}', got {m.group('prep')!r}")
+
+    piece = m.group("piece")
+    orient = m.group("orient")
+    is_corner = piece.endswith(" corner")
+    dm = DIM_RE.search(piece)
+    assert dm is not None
+    w_dim, l_dim = int(dm.group(1)), int(dm.group(2))
+    if w_dim > l_dim:
+        errs.append(f"Segment {seg_idx} ({sub!r}): piece dimensions must have W <= L, got {w_dim}x{l_dim}")
+
+    if is_corner:
+        if not (orient and orient.startswith("open ")):
+            errs.append(f"Segment {seg_idx} ({sub!r}): corner piece must specify 'open <northwest|northeast|southwest|southeast>'")
+        span_ns, span_ew = w_dim, l_dim
+    elif w_dim != l_dim:
+        if orient not in ("oriented east-west", "oriented north-south"):
+            errs.append(f"Segment {seg_idx} ({sub!r}): rectangular {w_dim}x{l_dim} piece must specify 'oriented east-west' or 'oriented north-south'")
+            span_ns, span_ew = w_dim, l_dim
+        elif orient == "oriented east-west":
+            span_ns, span_ew = w_dim, l_dim
+        else:
+            span_ns, span_ew = l_dim, w_dim
+    else:
+        if orient is not None:
+            errs.append(f"Segment {seg_idx} ({sub!r}): symmetric {w_dim}x{l_dim} square must omit 'oriented ...', got {orient!r}")
+        span_ns, span_ew = w_dim, l_dim
+
+    errs.extend(
+        _check_ref_and_offsets(
+            label=sub,
+            prefix=f"Segment {seg_idx}",
+            span_ns=span_ns,
+            span_ew=span_ew,
+            is_stacked=bool(m.group("stacked")),
+            corner=m.group("corner"),
+            d_ns=int(m.group("d_ns")),
+            dir_ns=m.group("dir_ns"),
+            d_ew=int(m.group("d_ew")),
+            dir_ew=m.group("dir_ew"),
+            ref=m.group("ref"),
+            ref_piece=m.group("ref_piece"),
+        )
+    )
+    return errs
+
+
+def validate_window(win_dir: Path, lego: bool = True, legacy_coords: bool = False) -> list[str]:
     errors: list[str] = []
     w_path = win_dir / "window.json"
     l_path = win_dir / "labels.json"
@@ -68,7 +242,22 @@ def validate_window(win_dir: Path, lego: bool = True) -> list[str]:
         if not str(s.get("evidence", "")).strip():
             errors.append(f"Segment {i} ({sub!r}) must have non-empty 'evidence'")
 
-        if lego:
+        if lego and legacy_coords:
+            if cls in ("approach", "grasp"):
+                if not sub.startswith(f"{cls} "):
+                    errors.append(f"Segment {i} subtask {sub!r} must start with '{cls} '")
+                if HYPHEN_COMPASS_RE.search(sub):
+                    errors.append(f"Segment {i} ({sub!r}): use single-word compass directions")
+            elif cls == "move":
+                if not MOVE_RE.match(sub):
+                    errors.append(f"Segment {i} legacy move {sub!r} invalid")
+            elif cls in ("release", "adjust", "push in", "reposition"):
+                if not sub.startswith(f"{cls} "):
+                    errors.append(f"Segment {i} subtask {sub!r} must start with '{cls} '")
+            elif cls == "return home" and sub != "return home":
+                errors.append(f"Segment {i} return home subtask must be exact 'return home'")
+
+        elif lego:
             if cls in ("approach", "grasp"):
                 if not sub.startswith(f"{cls} "):
                     errors.append(f"Segment {i} subtask {sub!r} must start with '{cls} '")
@@ -76,52 +265,45 @@ def validate_window(win_dir: Path, lego: bool = True) -> list[str]:
                     errors.append(
                         f"Segment {i} ({sub!r}): use single-word compass directions (northwest, northeast, southwest, southeast)"
                     )
-                dm = DIM_RE.search(sub)
-                if dm:
-                    w_dim, l_dim = int(dm.group(1)), int(dm.group(2))
-                    is_corner = "corner" in sub
-                    has_side = sub.endswith(" along long side") or sub.endswith(" along short side")
-                    if w_dim != l_dim and not is_corner and not has_side:
-                        errors.append(
-                            f"Segment {i} ({sub!r}): rectangular {w_dim}x{l_dim} piece must end with 'along long side' or 'along short side'"
-                        )
-                    if (w_dim == l_dim or is_corner) and has_side:
-                        errors.append(
-                            f"Segment {i} ({sub!r}): square/corner {w_dim}x{l_dim} piece should NOT have 'along long/short side'"
-                        )
-            elif cls == "move":
-                m = MOVE_RE.match(sub)
-                if not m:
+                if "along long side" in sub or "along short side" in sub:
                     errors.append(
-                        f"Segment {i} move subtask {sub!r} must match 'move <piece> to (x1, y1)-(x2, y2)[ open (xo, yo)][ on top of <piece> | second..sixth layer]'"
+                        f"Segment {i} ({sub!r}): replace 'along long/short side' with 'with narrow grip' or 'with wide grip'"
                     )
+                if FORBIDDEN_DIR_RE.search(sub):
+                    errors.append(
+                        f"Segment {i} ({sub!r}): use compass directions (north/south/east/west), not left/right/up/down"
+                    )
+                if "green board" not in sub or not COMPASS_WORD_RE.search(sub):
+                    errors.append(
+                        f"Segment {i} ({sub!r}): approach/grasp must always include compass location relative to 'the green board' (e.g. 'north of the green board' or 'on northeast of the green board')"
+                    )
+                dm = DIM_RE.search(sub)
+                if not dm:
+                    errors.append(f"Segment {i} ({sub!r}): missing piece dimensions <WxL>")
                 else:
-                    x1, y1, x2, y2 = (int(m.group(k)) for k in ("x1", "y1", "x2", "y2"))
-                    overlaps_board = x1 <= x2 and y1 <= y2 and x2 >= 0 and x1 <= 15 and y2 >= 0 and y1 <= 7
-                    within_overhang = -2 <= x1 <= x2 <= 17 and -2 <= y1 <= y2 <= 9
-                    if not (overlaps_board and within_overhang):
+                    w_dim, l_dim = int(dm.group(1)), int(dm.group(2))
+                    if w_dim > l_dim:
+                        errors.append(f"Segment {i} ({sub!r}): piece dimensions must use W <= L, got {w_dim}x{l_dim}")
+                    target_is_corner = bool(re.match(rf"^{cls} (?:light blue|[a-z]+) \d+x\d+ corner\b", sub))
+                    has_grip = sub.endswith(" with narrow grip") or sub.endswith(" with wide grip")
+                    if w_dim != l_dim and not target_is_corner and not has_grip:
                         errors.append(
-                            f"Segment {i} ({sub!r}): coordinates ({x1}, {y1})-({x2}, {y2}) out of bounds (must overlap 0..15 x 0..7 with at most 2-stud overhang)"
+                            f"Segment {i} ({sub!r}): rectangular {w_dim}x{l_dim} piece must end with 'with narrow grip' or 'with wide grip'"
                         )
-                    piece = m.group("piece")
-                    dm = DIM_RE.search(piece)
-                    if dm:
-                        pw, pl = sorted((int(dm.group(1)), int(dm.group(2))))
-                        sw, sl = sorted((x2 - x1 + 1, y2 - y1 + 1))
-                        if (pw, pl) != (sw, sl):
-                            errors.append(
-                                f"Segment {i} ({sub!r}): piece {piece!r} is {pw}x{pl}, but ({x1}, {y1})-({x2}, {y2}) spans {x2-x1+1}x{y2-y1+1} studs!"
-                            )
-                    if "corner" in piece:
-                        if m.group("xo") is None:
-                            errors.append(f"Segment {i} ({sub!r}): corner piece move must include 'open (xo, yo)'")
-                        else:
-                            xo, yo = int(m.group("xo")), int(m.group("yo"))
-                            if (xo, yo) not in {(x1, y1), (x1, y2), (x2, y1), (x2, y2)}:
-                                errors.append(f"Segment {i} ({sub!r}): open ({xo}, {yo}) must be one of the 4 corners of ({x1}, {y1})-({x2}, {y2})")
-            elif cls in ("release", "adjust", "push in", "reposition"):
-                if not sub.startswith(f"{cls} "):
-                    errors.append(f"Segment {i} subtask {sub!r} must start with '{cls} '")
+                    if (w_dim == l_dim or target_is_corner) and has_grip:
+                        errors.append(
+                            f"Segment {i} ({sub!r}): square/corner {w_dim}x{l_dim} piece must NOT have 'with narrow/wide grip'"
+                        )
+            elif cls in ("move", "adjust", "release"):
+                errors.extend(_validate_rel_placement(sub, cls, i))
+            elif cls == "push in":
+                if not re.match(r"^push in (?:light blue|[a-z]+) \d+x\d+(?: corner)?$", sub):
+                    errors.append(f"Segment {i} push in subtask {sub!r} must match 'push in <color WxL>'")
+            elif cls == "reposition":
+                if not sub.startswith("reposition ") or "green board" not in sub or not COMPASS_WORD_RE.search(sub):
+                    errors.append(
+                        f"Segment {i} reposition subtask {sub!r} must match 'reposition <piece> ... <compass> of the green board'"
+                    )
             elif cls == "return home":
                 if sub != "return home":
                     errors.append(f"Segment {i} return home subtask must be exact 'return home', got {sub!r}")
@@ -145,7 +327,6 @@ def validate_window(win_dir: Path, lego: bool = True) -> list[str]:
             non_home = [s for s in segs if s.get("class") != "return home"]
             if non_home:
                 nh_start, nh_end = non_home[0]["start"], non_home[-1]["end"]
-                # Verify return home is only at the very end if present
                 home_segs = [s for s in segs if s.get("class") == "return home"]
                 if home_segs and (len(home_segs) > 1 or segs[-1].get("class") != "return home"):
                     errors.append("'return home' may only appear as the final segment of an episode")
@@ -167,8 +348,39 @@ def validate_window(win_dir: Path, lego: bool = True) -> list[str]:
                             errors.append(f"Sub-episode {k} outcome must be 'success' or 'mistake', got {u.get('outcome')!r}")
                         if not str(u.get("piece", "")).strip():
                             errors.append(f"Sub-episode {k} missing 'piece'")
-                        if u.get("outcome") == "success" and not u.get("continues_prev") and not str(u.get("target_coords", "")).strip():
+                        tc = str(u.get("target_coords", "")).strip()
+                        if u.get("outcome") == "success" and not u.get("continues_prev") and not tc:
                             errors.append(f"Sub-episode {k} has outcome='success' but empty 'target_coords'")
+                        if not legacy_coords and tc:
+                            tm = SUB_EP_TARGET_RE.match(tc)
+                            if not tm:
+                                errors.append(
+                                    f"Sub-episode {k} target_coords {tc!r} must match '[oriented east-west|north-south | open <corner> ][stacked ]at <d_ns> <south|north>, <d_ew> <west|east> from <corner> corner of <the green board | [pos ]color WxL>'"
+                                )
+                            else:
+                                pdm = DIM_RE.search(str(u.get("piece", "")))
+                                p_w, p_l = (int(pdm.group(1)), int(pdm.group(2))) if pdm else (2, 2)
+                                t_orient = tm.group("orient")
+                                if t_orient == "oriented north-south":
+                                    s_ns, s_ew = p_l, p_w
+                                else:
+                                    s_ns, s_ew = p_w, p_l
+                                errors.extend(
+                                    _check_ref_and_offsets(
+                                        label=tc,
+                                        prefix=f"Sub-episode {k} target_coords",
+                                        span_ns=s_ns,
+                                        span_ew=s_ew,
+                                        is_stacked=bool(tm.group("stacked")),
+                                        corner=tm.group("corner"),
+                                        d_ns=int(tm.group("d_ns")),
+                                        dir_ns=tm.group("dir_ns"),
+                                        d_ew=int(tm.group("d_ew")),
+                                        dir_ew=tm.group("dir_ew"),
+                                        ref=tm.group("ref"),
+                                        ref_piece=tm.group("ref_piece"),
+                                    )
+                                )
 
     return errors
 
@@ -177,9 +389,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("window_dir")
     parser.add_argument("--no-lego", action="store_true")
+    parser.add_argument("--legacy-coords", action="store_true")
     args = parser.parse_args()
     win_dir = Path(args.window_dir)
-    errs = validate_window(win_dir, lego=not args.no_lego)
+    errs = validate_window(win_dir, lego=not args.no_lego, legacy_coords=args.legacy_coords)
     if errs:
         print(f"FAIL {win_dir.name} ({len(errs)} issues):")
         for e in errs:

@@ -395,31 +395,33 @@ def test_gripper_stroke_and_wrist_camera_calibration():
 
 
 def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
-    from lerobot.annotation.rebot.validate_window_labels import DIM_RE, MOVE_RE
-    from lerobot.robots.rebot_b601_sim.lego_task import BOARD_H, BRICK_H, HOLD_S, LegoPlacement, board_stud_xy, lego_board_scorer
+    from lerobot.annotation.rebot.validate_window_labels import DIM_RE, REL_PLACE_RE, _validate_rel_placement
+    from lerobot.robots.rebot_b601_sim.lego_task import HOLD_S, LegoPlacement, board_stud_xy, lego_board_scorer
 
     assert not set(tasks.LEGO_ALL_LAYOUTS) & set(LAYOUTS)
     assert not set(tasks.LEGO_HOLD_LAYOUTS) & set(LAYOUTS)
     assert set(tasks.LEGO_FULL_LAYOUTS) <= set(tasks.LEGO_ALL_LAYOUTS)
-    assert set(tasks.LEGO_LAYOUTS) <= (set(tasks.LEGO_FULL_LAYOUTS) | set(tasks.LEGO_HOLD_LAYOUTS))
-    assert len(tasks.LEGO_LAYOUTS) == 20
+    assert set(tasks.LEGO_LAYOUTS) <= (set(tasks.LEGO_ALL_LAYOUTS) | set(tasks.LEGO_HOLD_LAYOUTS))
+    assert not any(n.endswith(("_near", "_turned")) for n in tasks.LEGO_LAYOUTS + tasks.LEGO_FULL_LAYOUTS + tasks.LEGO_ALL_LAYOUTS)
+    assert len(tasks.LEGO_LAYOUTS) == 16
     assert len(tasks.LEGO_HOLD_LAYOUTS) == 16
-    assert len(tasks.LEGO_FULL_LAYOUTS) == 36
-    assert len(tasks.LEGO_ALL_LAYOUTS) == 48
-    assert sum(TASKS[n].time_s for n in tasks.LEGO_LAYOUTS) == pytest.approx(360.0)
+    assert len(tasks.LEGO_FULL_LAYOUTS) == 12
+    assert len(tasks.LEGO_ALL_LAYOUTS) == 16
+    assert sum(TASKS[n].time_s for n in tasks.LEGO_LAYOUTS) == pytest.approx(292.0)
 
     for name in tasks.LEGO_HOLD_LAYOUTS:
         t = TASKS[name]
-        assert t.tier == "lego_hold" and t.time_s == 12.0
+        assert t.tier == "lego_hold" and t.time_s == 10.0
         assert t.task == "build on the green board"
         assert len(t.eval_subtasks) == 1
-        assert MOVE_RE.match(t.eval_subtasks[0]) is not None, f"Invalid rubric move subtask in {name}: {t.eval_subtasks[0]!r}"
+        errs = _validate_rel_placement(t.eval_subtasks[0], "move", 0)
+        assert not errs and REL_PLACE_RE.match(t.eval_subtasks[0]) is not None, f"Invalid rubric move subtask in {name}: {errs}"
 
     # Yellow L-corner (0, 0) is at (+X_local, +Y_local); x in 0..15 runs along -X_local, y in 0..7 along -Y_local
     assert board_stud_xy(0, 0) == pytest.approx((0.060, 0.028))
     assert board_stud_xy(15, 7) == pytest.approx((-0.060, -0.028))
 
-    # Every registered LEGO task must obey annotation_rubric.md section 2.1 & validate_window_labels.py grammar
+    # Every registered LEGO task must obey 2026-12-25 annotation_rubric.md section 2.1 & validate_window_labels.py grammar
     for name in tasks.LEGO_ALL_LAYOUTS:
         t = TASKS[name]
         assert t.task == "build on the green board"
@@ -429,34 +431,27 @@ def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
         for i in range(0, len(non_home), 5):
             app, grp, mov, rel, psh = non_home[i : i + 5]
             assert app.startswith("approach ") and grp.startswith("grasp ")
-            assert rel.startswith("release ") and psh.startswith("push in ")
+            assert psh.startswith("push in ")
             for step in (app, grp):
                 dm = DIM_RE.search(step)
                 assert dm is not None
                 w_dim, l_dim = int(dm.group(1)), int(dm.group(2))
                 is_corner = "corner" in step
-                has_side = step.endswith(" along long side") or step.endswith(" along short side")
-                assert has_side == (w_dim != l_dim and not is_corner)
-            m = MOVE_RE.match(mov)
-            assert m is not None, f"Invalid rubric move subtask in {name}: {mov!r}"
-            x1, y1, x2, y2 = (int(m.group(k)) for k in ("x1", "y1", "x2", "y2"))
-            assert 0 <= x1 <= x2 <= 15 and 0 <= y1 <= y2 <= 7
-            piece = m.group("piece")
-            dm = DIM_RE.search(piece)
-            assert sorted((int(dm.group(1)), int(dm.group(2)))) == sorted((x2 - x1 + 1, y2 - y1 + 1))
-            if "corner" in piece:
-                assert m.group("xo") is not None
+                has_grip = step.endswith(" with narrow grip") or step.endswith(" with wide grip")
+                assert "green board" in step
+                assert has_grip == (w_dim != l_dim and not is_corner), f"{name}: bad grip clause in {step!r}"
+            assert not _validate_rel_placement(mov, "move", i + 2), f"{name}: invalid move {mov!r}"
+            assert not _validate_rel_placement(rel, "release", i + 3), f"{name}: invalid release {rel!r}"
 
-    # Check time budgets and CLI overrides
+    # Check time budgets and CLI overrides (legacy _near / _turned still resolve in TASKS for old sim_summary folders)
     park_task = task_for("lego_2x6_across_p1")
     near_task = task_for("lego_2x6_across_near_p1")
     turned_task = task_for("lego_2x6_across_turned_p1")
     stack_park = task_for("lego_2x6_stack_p1")
-    stack_near = task_for("lego_2x6_stack_near_p1")
-    assert park_task.tier == "lego" and park_task.time_s == 30.0
-    assert near_task.tier == "lego_near" and near_task.time_s == 20.0
-    assert turned_task.tier == "lego_turned" and turned_task.time_s == 20.0
-    assert stack_park.time_s == 60.0 and stack_near.time_s == 50.0
+    clutter_park = task_for("lego_2x4_clutter_p1")
+    assert park_task.tier == "lego" and park_task.time_s == 22.0
+    assert near_task.tier == "lego_near" and turned_task.tier == "lego_turned"
+    assert stack_park.time_s == 42.0 and clutter_park.time_s == 62.0
     assert "--policy.task=build on the green board" in park_task.overrides()
 
     sim_cfg = tmp_path / "sim_lego.yaml"

@@ -716,14 +716,18 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
                         with torch.no_grad():
                             for s_val in seeds:
                                 policy_cfg.inference_seed = int(s_val)
-                                action_noise, video_noise = None, None
-                                if hasattr(adapter, "flow_noise_like") and hasattr(adapter, "_split_noise"):
+                                action_noise, video_noise, torque_noise = None, None, None
+                                if hasattr(adapter, "flow_noise_like"):
                                     combined = adapter.flow_noise_like(1, int(s_val))
-                                    action_noise, video_noise = adapter._split_noise(combined)
+                                    if hasattr(adapter, "_split_noise_all"):
+                                        action_noise, video_noise, torque_noise = adapter._split_noise_all(combined)
+                                    elif hasattr(adapter, "_split_noise"):
+                                        action_noise, video_noise = adapter._split_noise(combined)
                                 norm_actions = policy.predict_action_chunk(
                                     preprocessor(dict(batch)),
                                     noise=action_noise,
                                     video_noise=video_noise,
+                                    torque_noise=torque_noise,
                                 )
                                 unnorm = postprocessor(norm_actions)[0].float().cpu().numpy()
                                 pred_chunks.append(

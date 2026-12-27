@@ -31,8 +31,9 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
@@ -52,9 +53,11 @@ from lerobot.policies.flux3.f3 import (
     batched_prc_vid,
     build_action_dit,
     calibrate_depth_head_modulation,
+    calibrate_torque_head_modulation,
     fresh_depth_head_state_dict,
     fresh_head_state_dict,
     fresh_module_names,
+    fresh_torque_head_state_dict,
     load_text_encoder,
     load_video_vae,
     packing,
@@ -66,6 +69,7 @@ from lerobot.policies.flux3.f3 import (
     unused_content_key,
 )
 from lerobot.policies.flux3.processor_flux3 import PAST_ACTIONS
+from lerobot.policies.flux3.torque_head import FUTURE_TORQUE, pack_torque_samples
 from lerobot.policies.flux3.wrist_depth import (
     WRIST_DEPTH_FRAMES,
     WRIST_DEPTH_GRID,
@@ -166,6 +170,10 @@ class Flux3Policy(PreTrainedPolicy):
         self._compiled_dit: Callable[..., dict[str, Tensor]] | None = None
         self._backbone_frozen: bool = False
         self._permanently_frozen_dit_params: set[str] = set()
+        self._prestem_ctx_cache: bool = False
+        self._text_stem_offloaded: bool = False
+        self._training_compiled: bool = False
+        self.last_predicted_torque_norm: Tensor | None = None
         self.apply_freeze()
         self.reset()
 
@@ -195,6 +203,7 @@ class Flux3Policy(PreTrainedPolicy):
             conditioning_channels=self.packer.conditioning_channels(config),
             depth_cond_in_dim=config.wrist_depth_in_dim,
             depth_cond_mode=config.wrist_depth_mode,
+            torque_in_dim=config.torque_in_dim,
             split_cond_groups=config.split_state_groups,
         )
 
@@ -229,7 +238,32 @@ class Flux3Policy(PreTrainedPolicy):
         self.frozen._apply(fn)
         self._ctx_cache.clear()
         self._compiled_dit = None  # a moved model is compiled afresh on its next prediction
+        self._prestem_ctx_cache = False
+        self._text_stem_offloaded = False
+        self._training_compiled = False
+        self.dit.clear_compiled_blocks()
         return self
+
+    def enable_training_compile(self) -> None:
+        """Compile VideoVAE encoder (static shapes, no decoder) and per-block DiT forwards for CUDA training."""
+        if not self.config.compile_training or self._training_compiled:
+            return
+        if "TORCHINDUCTOR_COMPILE_THREADS" not in os.environ:
+            os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "4"
+            try:
+                import torch._inductor.config as inductor_cfg
+
+                inductor_cfg.compile_threads = min(int(inductor_cfg.compile_threads), 4)
+            except Exception:
+                pass
+        vae_mod = getattr(self.frozen.video_vae, "module", None)
+        if vae_mod is not None and hasattr(vae_mod, "apply_compile") and not self.config.compile_model:
+            vae_mod.params.use_compile = True
+            vae_mod.params.compile_decoder = False
+            vae_mod.params.compile_config = {"dynamic_compile": False}
+            vae_mod.apply_compile()
+        self.dit.compile_blocks()
+        self._training_compiled = True
 
     def _inference_dit(self) -> Callable[..., dict[str, Tensor]]:
         """The DiT forward used by sampling: ``torch.compile``d once, lazily, when ``compile_model`` is set.
@@ -245,7 +279,11 @@ class Flux3Policy(PreTrainedPolicy):
 
     # ------------------------------------------------------------------ lerobot contract
     def _head_names(self) -> list[str]:
-        return fresh_module_names(self.modality, has_depth_head=bool(self.config.use_wrist_depth))
+        return fresh_module_names(
+            self.modality,
+            has_depth_head=bool(self.config.use_wrist_depth),
+            has_torque_head=bool(self.config.predict_torque),
+        )
 
     def get_optim_params(self) -> list[dict[str, Any]]:
         """Two groups: the trunk (and LoRA adapters), and the fresh embodiment heads at their own rate."""
@@ -314,13 +352,80 @@ class Flux3Policy(PreTrainedPolicy):
         self._permanently_frozen_dit_params = frozen_names
         return frozen_names
 
-    def offload_text_encoder(self) -> None:
-        """Move the frozen Qwen3-VL text encoder to CPU; the warmed context cache (CPU RAM) is kept."""
-        if self.frozen.text_encoder_offloaded:
+    def _text_blocks_have_hooks(self) -> bool:
+        return any(b._forward_hooks or b._forward_pre_hooks for b in self.dit.txt_mode_blocks)
+
+    def _can_prestem_text(self) -> bool:
+        cfg = self.config
+        if not (cfg.offload_text_encoder and cfg.freeze_text_stem and cfg.freeze_conditioning_heads):
+            return False
+        if self.dit.hidden_size == self.dit.params.context_in_dim or self._text_blocks_have_hooks():
+            return False
+        stem_mods = (
+            self.dit.txt_in,
+            self.dit.txt_mode_blocks,
+            self.dit.early_stream_modulations["txt"],
+            self.dit.time_in,
+            self.dit.vector_in,
+        )
+        return not any(p.requires_grad for mod in stem_mods for p in mod.parameters())
+
+    def warm_text_contexts(
+        self,
+        captions: Iterable[str],
+        device: torch.device | str,
+        *,
+        batch_size: int = 32,
+    ) -> None:
+        """Warm ``_ctx_cache`` on ``device``, running the frozen 3,072-wide text stem in batches when eligible."""
+        target_dev = torch.device(device)
+        ordered = list(captions)
+        if not self._can_prestem_text():
+            for cap in ordered:
+                self._context(cap, target_dev)
             return
-        self.frozen.text_encoder.to("cpu")
-        self.frozen.text_encoder_offloaded = True
-        if torch.cuda.is_available():
+        self._prestem_ctx_cache = True
+        # Upgrade any 20,480-wide entries cached before warm_text_contexts was called.
+        raw_by_len: dict[int, list[tuple[str, Tensor, Tensor]]] = defaultdict(list)
+        for cap, (cached_ctx, cached_ids) in list(self._ctx_cache.items()):
+            if cached_ctx.shape[-1] == self.dit.params.context_in_dim:
+                raw_by_len[int(cached_ctx.shape[1])].append((cap, cached_ctx, cached_ids))
+        for cap in ordered:
+            hit = self._ctx_cache.get(cap)
+            if hit is not None and hit[0].shape[-1] == self.dit.hidden_size:
+                continue
+            if hit is None:
+                ctx = text_context(
+                    self.frozen.text_encoder, cap, "cpu", fixed_length=self.config.text_fixed_length
+                )
+                c_ids = packing.pack_text(ctx, VEC_DIM)["ctx_ids"]
+                raw_by_len[int(ctx.shape[1])].append((cap, ctx.to(self.dtype_), c_ids))
+        with torch.no_grad():
+            for items in raw_by_len.values():
+                for s in range(0, len(items), max(1, int(batch_size))):
+                    chunk = items[s : s + max(1, int(batch_size))]
+                    batch_ctx = torch.cat([it[1] for it in chunk], dim=0).to(target_dev)
+                    batch_ids = torch.cat([it[2] for it in chunk], dim=0).to(target_dev)
+                    stemmed = self.dit.encode_text_stem(batch_ctx, batch_ids).to(self.dtype_).cpu()
+                    for row_i, (cap, _, c_ids) in enumerate(chunk):
+                        if len(self._ctx_cache) >= 16384 and cap not in self._ctx_cache:
+                            self._ctx_cache.pop(next(iter(self._ctx_cache)))
+                        self._ctx_cache[cap] = (stemmed[row_i : row_i + 1].clone(), c_ids.cpu())
+
+    def offload_text_encoder(self) -> None:
+        """Move the frozen Qwen3-VL text encoder (and frozen DiT text stem when pre-stemmed) to CPU."""
+        moved = False
+        if not self.frozen.text_encoder_offloaded:
+            self.frozen.text_encoder.to("cpu")
+            self.frozen.text_encoder_offloaded = True
+            moved = True
+        if self._prestem_ctx_cache and not self._text_stem_offloaded:
+            self.dit.txt_in.to("cpu")
+            self.dit.txt_mode_blocks.to("cpu")
+            self.dit.early_stream_modulations["txt"].to("cpu")
+            self._text_stem_offloaded = True
+            moved = True
+        if moved and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def set_backbone_frozen(self, frozen: bool) -> None:
@@ -369,6 +474,7 @@ class Flux3Policy(PreTrainedPolicy):
         """Strict restore after stream filtering; ``strict=False`` permits fresh embodiment heads only."""
         expected = model.state_dict()
         has_depth = model.dit.depth_head is not None
+        has_torque = model.dit.torque_head is not None
         head_prefixes = tuple(f"dit.{n}." for n in model._head_names())
         built = set(model.dit.in_channels)
         state: dict[str, Tensor] = {}
@@ -376,7 +482,11 @@ class Flux3Policy(PreTrainedPolicy):
         foreign: list[str] = []
         # Stage checkpoints on CPU to avoid a second full copy in accelerator memory during restore.
         for key, tensor in checkpoint.tensors(device="cpu"):
-            if unused_content_key(key, built) or (not has_depth and key.startswith("dit.depth_head.")):
+            if (
+                unused_content_key(key, built)
+                or (not has_depth and key.startswith("dit.depth_head."))
+                or (not has_torque and key.startswith("dit.torque_head."))
+            ):
                 foreign.append(key)
                 continue
             if key in expected and tuple(expected[key].shape) != tuple(tensor.shape):
@@ -410,6 +520,7 @@ class Flux3Policy(PreTrainedPolicy):
             )
         fresh_missing = expected.keys() - state.keys()
         depth_mod_was_fresh = "dit.depth_head.mod" in fresh_missing
+        torque_mod_was_fresh = "dit.torque_head.single_mod.lin.weight" in fresh_missing
         if fresh_missing:
             emb = model.dit.emb_in[model.modality].weight
             emb_cond_mod = model.dit.emb_in[f"{model.modality}_cond"]
@@ -433,10 +544,21 @@ class Flux3Policy(PreTrainedPolicy):
                         seed=model.config.head_init_seed + 1,
                     )
                 )
+            if has_torque and model.dit.torque_head is not None:
+                fresh.update(
+                    fresh_torque_head_state_dict(
+                        model.dit.torque_head.in_dim,
+                        emb.shape[0],
+                        num_heads=model.dit.params.num_heads,
+                        seed=model.config.head_init_seed + 2,
+                    )
+                )
             state.update({k: fresh[k.removeprefix("dit.")] for k in fresh_missing})
         model.load_state_dict(state, strict=True)
         if depth_mod_was_fresh:
             calibrate_depth_head_modulation(model.dit)
+        if torque_mod_was_fresh:
+            calibrate_torque_head_modulation(model.dit, model.modality)
         return model.to(map_location)
 
     # ------------------------------------------------------------------ batch helpers
@@ -449,14 +571,14 @@ class Flux3Policy(PreTrainedPolicy):
         x[..., dims] = 1.0 - x[..., dims]
         return x
 
-    def _cameras(self, batch: dict[str, Any]) -> Tensor:
-        """Stack the configured cameras: ``(B, n_cams, T, 3, H, W)`` (``T = 1`` for single frames)."""
+    def _camera_views(self, batch: dict[str, Any], *, pop: bool = False) -> list[Tensor]:
+        """Extract configured camera tensors as a list of ``(B, T, 3, H, W)`` without an extra stack copy."""
         cams = []
         for key in self.config.camera_order:
             if key not in batch:
                 have = sorted(k for k in batch if isinstance(k, str) and k.startswith("observation.image"))
                 raise KeyError(f"batch lacks camera {key!r}; image keys present: {have}")
-            img = batch[key]
+            img = batch.pop(key) if pop else batch[key]
             if img.ndim == 4:
                 img = img[:, None]
             if img.ndim != 5:
@@ -467,7 +589,11 @@ class Flux3Policy(PreTrainedPolicy):
                 f"cameras must share (T, C, H, W), got {[tuple(c.shape) for c in cams]}; "
                 "apply the saved preprocessor before calling the policy"
             )
-        return torch.stack(cams, dim=1)
+        return cams
+
+    def _cameras(self, batch: dict[str, Any]) -> Tensor:
+        """Stack the configured cameras: ``(B, n_cams, T, 3, H, W)`` (``T = 1`` for single frames)."""
+        return torch.stack(self._camera_views(batch, pop=False), dim=1)
 
     def _conditioning_inputs(self, batch: dict[str, Any]) -> tuple[Tensor, Tensor | None]:
         """Validate the processor contract and return state/past-action tensors as (B, H, D)."""
@@ -522,18 +648,37 @@ class Flux3Policy(PreTrainedPolicy):
     def _context(self, caption: str, device: torch.device) -> tuple[Tensor, Tensor]:
         """Text context ``(1, L, ctx_dim)`` in the DiT dtype plus its position ids, cached per caption.
 
-        The cache lives in CPU RAM and each call copies the entry to ``device`` (a context is 64 x 20480 bf16 =
-        2.6 MB): Lego subtask texts carry stud coordinates, so a run warms ~5k captions, which on the GPU took
-        ~11 GB and OOMed batch 32 (2026-12-13).
+        The cache lives in CPU RAM and each call copies the entry to ``device`` (a raw context is 96 x 20480 bf16 =
+        3.9 MB, or 96 x 3072 bf16 = 0.59 MB when pre-stemmed through the frozen DiT text stem).
         """
+        hooks_active = self._text_blocks_have_hooks()
+        if hooks_active:
+            # Probe hooks on txt_mode_blocks require a raw 20,480-wide context and on-device stem modules.
+            if self._text_stem_offloaded:
+                self.dit.txt_in.to(device)
+                self.dit.txt_mode_blocks.to(device)
+                self.dit.early_stream_modulations["txt"].to(device)
+                self._text_stem_offloaded = False
+            ctx = text_context(
+                self.frozen.text_encoder, caption, "cpu", fixed_length=self.config.text_fixed_length
+            )
+            c_ids = packing.pack_text(ctx, VEC_DIM)["ctx_ids"]
+            return ctx.to(device=device, dtype=self.dtype_, non_blocking=True), c_ids.to(device, non_blocking=True)
+
         hit = self._ctx_cache.get(caption)
+        if hit is not None and self._prestem_ctx_cache and hit[0].shape[-1] != self.dit.hidden_size:
+            hit = None
         if hit is None:
             if len(self._ctx_cache) >= 16384:
                 self._ctx_cache.pop(next(iter(self._ctx_cache)))
             ctx = text_context(
                 self.frozen.text_encoder, caption, "cpu", fixed_length=self.config.text_fixed_length
             )
-            hit = (ctx.to(self.dtype_), packing.pack_text(ctx, VEC_DIM)["ctx_ids"])
+            c_ids = packing.pack_text(ctx, VEC_DIM)["ctx_ids"]
+            ctx_typed = ctx.to(self.dtype_)
+            if self._prestem_ctx_cache:
+                ctx_typed = self.dit.encode_text_stem(ctx_typed, c_ids).to(self.dtype_).cpu()
+            hit = (ctx_typed, c_ids.cpu())
             self._ctx_cache[caption] = hit
         return hit[0].to(device, non_blocking=True), hit[1].to(device, non_blocking=True)
 
@@ -631,10 +776,10 @@ class Flux3Policy(PreTrainedPolicy):
         return out
 
     # ------------------------------------------------------------------ training
-    def forward(self, batch: dict[str, Any]) -> tuple[Tensor, dict[str, Any]]:
+    def forward(self, batch: dict[str, Any], *, release_cameras: bool = False) -> tuple[Tensor, dict[str, Any]]:
         cfg = self.config
-        cams = self._cameras(batch)  # (B, n_cams, T, 3, H, W)
-        b, _, t = cams.shape[:3]
+        cam_views = self._camera_views(batch, pop=release_cameras)  # n_cams x (B, T, 3, H, W)
+        b, t = cam_views[0].shape[:2]
         # fork: the caller may pass only the frames that are used (image observations + every future_video_stride-th future frame)
         used_frames = cfg.n_image_obs_steps + len(range(0, cfg.chunk_size, cfg.future_video_stride))
         if t not in (cfg.window_frames, used_frames):
@@ -642,7 +787,9 @@ class Flux3Policy(PreTrainedPolicy):
                 f"training needs {cfg.window_frames} frames per camera (from observation_delta_indices) "
                 f"or the {used_frames} used ones, got {t}"
             )
-        device = cams.device
+        device = cam_views[0].device
+        if self.training and cfg.compile_training and device.type == "cuda" and not self._training_compiled:
+            self.enable_training_compile()
         state, past_actions = self._conditioning_inputs(batch)
         state = state.to(device)
         if past_actions is not None:
@@ -652,6 +799,15 @@ class Flux3Policy(PreTrainedPolicy):
             raise ValueError(
                 f"actions must be (B, {cfg.chunk_size}, {cfg.action_dim}), got {tuple(actions.shape)}"
             )
+        torques: Tensor | None = None
+        if cfg.predict_torque:
+            if FUTURE_TORQUE not in batch:
+                raise KeyError(f"predict_torque=True requires {FUTURE_TORQUE!r} in training batch")
+            torques = batch[FUTURE_TORQUE].float().to(device)
+            if torques.shape[1:] != (cfg.chunk_size, cfg.action_dim):
+                raise ValueError(
+                    f"future torques must be (B, {cfg.chunk_size}, {cfg.action_dim}), got {tuple(torques.shape)}"
+                )
         keep = self._valid_windows(batch, b, device)
         captions = self._captions(batch, b, training=self.training)
         if self.training and cfg.caption_dropout > 0:
@@ -660,8 +816,12 @@ class Flux3Policy(PreTrainedPolicy):
         # Caption grouping needs Python indices; transfer the combined flags once for the whole batch.
         idx_keep = [i for i, valid in enumerate(keep.tolist()) if valid]
         if not idx_keep:
+            del cam_views
             zero = next(p for p in self.parameters() if p.requires_grad).sum() * 0.0
-            return zero, {"video_mse": 0.0, "action_mse": 0.0, "n_valid_windows": 0}
+            empty_metrics: dict[str, Any] = {"video_mse": 0.0, "action_mse": 0.0, "n_valid_windows": 0}
+            if cfg.predict_torque:
+                empty_metrics["torque_mse"] = 0.0
+            return zero, empty_metrics
         ctxs = {i: self._context(captions[i], device)[0] for i in idx_keep}
         groups: dict[int, list[int]] = defaultdict(
             list
@@ -671,31 +831,31 @@ class Flux3Policy(PreTrainedPolicy):
 
         total = len(idx_keep)
         loss: Tensor | float = 0.0
-        mse = torch.zeros(2, device=device)
+        mse = torch.zeros(3 if cfg.predict_torque else 2, device=device)
         augment = self.training and cfg.augment
-        camera_hw = tuple(cams.shape[-2:])
+        camera_hw = tuple(cam_views[0].shape[-2:])
         group_list = list(groups.values())
+        full_order = list(range(b))
         for group_idx, idxs in enumerate(group_list):
             nb = len(idxs)
-            videos = torch.stack(
-                [
-                    packing.materialize_video(
-                        cams[i],
-                        packing.sample_augmentation(camera_hw=camera_hw) if augment else None,
-                        device,
-                        layout=cfg.camera_layout,
-                        canvas_hw=cfg.canvas_hw,
-                    )
-                    for i in idxs
-                ]
-            )  # (nb, 3, T, Hc, Wc)
+            group_views = cam_views if idxs == full_order else [v[idxs] for v in cam_views]
             if group_idx == len(group_list) - 1:
-                del cams
+                del cam_views
+            augs = [packing.sample_augmentation(camera_hw=camera_hw) for _ in range(nb)] if augment else None
+            videos = packing.materialize_videos(
+                group_views,
+                augs,
+                device,
+                layout=cfg.camera_layout,
+                canvas_hw=cfg.canvas_hw,
+            )  # (nb, 3, T, Hc, Wc)
+            del group_views
             video = self.packer.pack_video(cfg, self.frozen.video_vae, videos, targets=True)
             del videos
             action = self.packer.pack_actions(
                 cfg, state[idxs], past_actions[idxs] if past_actions is not None else None, actions[idxs]
             )
+            torque_packed = packing.pack_torque_targets(cfg, torques[idxs]) if torques is not None else None
             text = packing.pack_text(torch.cat([ctxs[i] for i in idxs]), VEC_DIM)
             timesteps = packing.sample_timesteps(
                 nb, width=cfg.train_timestep_width, shift=cfg.train_timestep_shift
@@ -711,6 +871,7 @@ class Flux3Policy(PreTrainedPolicy):
                 self.modality,
                 action_timesteps=action_timesteps,
                 conditioning_noise_max=cfg.conditioning_noise_max if self.training else 0.0,
+                torque=torque_packed,
             )
             kwargs.update(self._depth_conditioning(batch, idxs, device, apply_dropout=True))
             pred = self.dit(**self._cast_inputs(kwargs))
@@ -722,10 +883,23 @@ class Flux3Policy(PreTrainedPolicy):
                 cfg.video_loss_weight,
                 reduction=cfg.loss_reduction,
                 channel_weights=cfg.action_channel_weights,
+                torque_weight=cfg.torque_loss_weight,
+                torque_channel_weights=cfg.torque_channel_weights,
             )
             w = nb / total
             loss = loss + losses["loss"] * w
-            mse += torch.stack((losses["video_mse"], losses["action_mse"])).detach() * w
+            if cfg.predict_torque:
+                mse += torch.stack((losses["video_mse"], losses["action_mse"], losses["torque_mse"])).detach() * w
+            else:
+                mse += torch.stack((losses["video_mse"], losses["action_mse"])).detach() * w
+        if cfg.predict_torque:
+            video_mse, action_mse, torque_mse = mse.tolist()
+            return loss, {
+                "video_mse": video_mse,
+                "action_mse": action_mse,
+                "torque_mse": torque_mse,
+                "n_valid_windows": total,
+            }
         video_mse, action_mse = mse.tolist()
         return loss, {"video_mse": video_mse, "action_mse": action_mse, "n_valid_windows": total}
 
@@ -739,16 +913,20 @@ class Flux3Policy(PreTrainedPolicy):
         *,
         action_noise: Tensor | None = None,
         video_noise: Tensor | None = None,
+        torque_noise: Tensor | None = None,
     ) -> Tensor:
-        """Joint video + action denoising from pure noise -> ``(chunk, D)`` in model units / action_scale."""
+        """Joint video + action (+ optional torque) denoising from pure noise -> ``(chunk, D)``."""
         cfg, m, mdt = self.config, self.modality, self.dtype_
         ak, ck = f"x_{m}", f"x_{m}_cond"
         device = cond["x_video_cond"].device
         n_pred = self.packer.predicted_latent_frames(cfg)
         rng = torch.Generator().manual_seed(seed)
-        # Draw both samples in their usual order, so passing one of them leaves the other unchanged.
+        # Draw samples in canonical order so passing any subset leaves the remaining draws unchanged.
         drawn_video = torch.randn(1, packing.LATENT_CHANNELS, n_pred, *cfg.future_latent_hw, generator=rng)
         drawn_action = torch.randn(1, cfg.action_dim, cfg.chunk_size, generator=rng)
+        drawn_torque = (
+            torch.randn(1, cfg.action_dim, cfg.chunk_size, generator=rng) if cfg.predict_torque else None
+        )
         if video_noise is None:
             video_noise = drawn_video
         else:
@@ -781,10 +959,21 @@ class Flux3Policy(PreTrainedPolicy):
         if "x_depth_cond" in cond:
             fixed["x_depth_cond"] = cond["x_depth_cond"].to(device, mdt)
             fixed["x_depth_cond_ids"] = cond["x_depth_cond_ids"].to(device)
+        act_guidance = cfg.guidance_scale if cfg.guidance_scale_action is None else cfg.guidance_scale_action
         guidance = {
             "x_video": cfg.guidance_scale,
-            ak: cfg.guidance_scale if cfg.guidance_scale_action is None else cfg.guidance_scale_action,
+            ak: act_guidance,
         }
+        if cfg.predict_torque:
+            t_noise = (
+                drawn_torque.to(device=device, dtype=torch.float32)
+                if torque_noise is None and drawn_torque is not None
+                else torque_noise.to(device=device, dtype=torch.float32)
+            )
+            x_torque, x_torque_ids = pack_torque_samples(t_noise, cfg)
+            flow["x_torque"] = x_torque.to(device)
+            fixed["x_torque_ids"] = x_torque_ids.to(device)
+            guidance["x_torque"] = act_guidance
         ctx_c = self._context(caption, device)
         ctx_uc = self._context("", device) if any(g != 1.0 for g in guidance.values()) else None
         dit = self._inference_dit()
@@ -802,6 +991,9 @@ class Flux3Policy(PreTrainedPolicy):
                 "x_video_timesteps": torch.full((1, samples["x_video"].shape[1]), t_vid, device=device),
                 f"{ak}_timesteps": torch.full((1, cfg.chunk_size), t_act, device=device),
             }
+            if "x_torque" in samples:
+                t_trq = _tick_to_float(t["x_torque"]) if isinstance(t, dict) else t_act
+                timesteps["x_torque_timesteps"] = torch.full((1, cfg.chunk_size), t_trq, device=device)
             model_in = {k: v.to(mdt) for k, v in samples.items()}
             if ctx_uc is None:  # guidance 1.0 on every stream: a single conditional pass
                 ctx, ctx_ids = ctx_c
@@ -819,15 +1011,20 @@ class Flux3Policy(PreTrainedPolicy):
             return {k: v.float() for k, v in pred.items()}
 
         shift_act = cfg.sampler_shift if cfg.sampler_shift_action is None else cfg.sampler_shift_action
-        shift_arg: float | dict[str, float] = (
-            cfg.sampler_shift if shift_act == cfg.sampler_shift else {"x_video": cfg.sampler_shift, ak: shift_act}
-        )
+        if shift_act == cfg.sampler_shift:
+            shift_arg: float | dict[str, float] = cfg.sampler_shift
+        else:
+            shift_arg = {"x_video": cfg.sampler_shift, ak: shift_act}
+            if "x_torque" in flow:
+                shift_arg["x_torque"] = shift_act
         if cfg.sampler == "cosmos_unipc":
             out = sampling.cosmos_unipc_order2(
                 flow, predict, n_steps=cfg.num_inference_steps, shift=shift_arg
             )
         else:
             out = sampling.euler(flow, predict, n_steps=cfg.num_inference_steps, alpha=shift_arg)
+        if "x_torque" in out:
+            self._last_sample_torque_norm = out["x_torque"][0].float() / cfg.action_scale
         return out[ak][0].float() / cfg.action_scale
 
     @torch.no_grad()
@@ -837,6 +1034,7 @@ class Flux3Policy(PreTrainedPolicy):
         *,
         noise: Tensor | None = None,
         video_noise: Tensor | None = None,
+        torque_noise: Tensor | None = None,
         **kwargs: Any,
     ) -> Tensor:
         """Observation batch -> ``(B, chunk_size, action_dim)`` in the (normalized) action space of the dataset.
@@ -857,6 +1055,7 @@ class Flux3Policy(PreTrainedPolicy):
         states, past = self._conditioning_inputs(batch)
         captions = self._captions(batch, states.shape[0])
         chunks = []
+        torque_chunks = []
         for i, caption in enumerate(captions):
             canvas = packing.materialize_video(
                 cams[i], None, states.device, layout=cfg.camera_layout, canvas_hw=cfg.canvas_hw
@@ -870,6 +1069,7 @@ class Flux3Policy(PreTrainedPolicy):
             )
             cond.update(action)
             cond.update(self._depth_conditioning(batch, [i], states.device, apply_dropout=False))
+            self._last_sample_torque_norm = None
             chunks.append(
                 self._sample(
                     cond,
@@ -877,8 +1077,12 @@ class Flux3Policy(PreTrainedPolicy):
                     cfg.inference_seed,
                     action_noise=noise[i : i + 1] if noise is not None else None,
                     video_noise=video_noise[i : i + 1] if video_noise is not None else None,
+                    torque_noise=torque_noise[i : i + 1] if torque_noise is not None else None,
                 )
             )
+            if self._last_sample_torque_norm is not None:
+                torque_chunks.append(self._last_sample_torque_norm)
+        self.last_predicted_torque_norm = torch.stack(torque_chunks) if torque_chunks else None
         return self._flip(torch.stack(chunks)).float()
 
     @torch.no_grad()

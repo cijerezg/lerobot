@@ -3,27 +3,27 @@
  "tier": "lego",
  "task": "build on the green board",
  "eval_subtasks": [
-  "approach white 2x6 along long side",
-  "grasp white 2x6 along long side",
-  "move white 2x6 to (4, 2)-(9, 3)",
-  "release white 2x6",
+  "approach white 2x6 west of the green board with narrow grip",
+  "grasp white 2x6 west of the green board with narrow grip",
+  "move white 2x6 oriented east-west to 2 north, 5 east from southwest corner of the green board",
+  "release white 2x6 oriented east-west at 2 north, 5 east from southwest corner of the green board",
   "push in white 2x6",
-  "approach light blue 2x4 along long side",
-  "grasp light blue 2x4 along long side",
-  "move light blue 2x4 to (5, 2)-(8, 3) on top of white 2x6",
-  "release light blue 2x4",
+  "approach light blue 2x4 east of the green board with narrow grip",
+  "grasp light blue 2x4 east of the green board with narrow grip",
+  "move light blue 2x4 oriented east-west stacked to 0 north, 1 west from southeast corner of white 2x6",
+  "release light blue 2x4 oriented east-west stacked at 0 north, 1 west from southeast corner of white 2x6",
   "push in light blue 2x4",
   "return home"
  ],
- "note": "white 2x6 -> (4, 2)-(9, 3), then light blue 2x4 stacked -> (5, 2)-(8, 3) on top of white 2x6",
+ "note": "white 2x6 -> (5, 4)-(10, 5), then light blue 2x4 stacked -> (6, 4)-(9, 5) on top of white 2x6",
  "generator": "scripts/sim_builders/lego/build_lego_layouts.py",
  "objects": {
   "lego_board": {
    "xy": [
-    0.37,
+    0.38,
     0.0
    ],
-   "yaw_deg": 0
+   "yaw_deg": 90
   },
   "lego_white_2x6": {
    "xy": [
@@ -45,31 +45,31 @@
    "body": "lego_white_2x6",
    "piece": "white 2x6",
    "span": [
+    5,
     4,
-    2,
-    9,
-    3
+    10,
+    5
    ],
    "open_xy": null,
    "layer": 1,
    "on_top_of": null,
-   "location": null,
-   "grasp_side": "long"
+   "location": "west of the green board",
+   "grasp_side": "narrow"
   },
   {
    "body": "lego_light_blue_2x4",
    "piece": "light blue 2x4",
    "span": [
-    5,
-    2,
-    8,
-    3
+    6,
+    4,
+    9,
+    5
    ],
    "open_xy": null,
    "layer": 2,
    "on_top_of": "white 2x6",
-   "location": null,
-   "grasp_side": "long"
+   "location": "east of the green board",
+   "grasp_side": "narrow"
   }
  ],
  "checks": {
@@ -92,22 +92,22 @@
     "body": "lego_white_2x6",
     "piece": "white 2x6",
     "span": [
+     5,
      4,
-     2,
-     9,
-     3
+     10,
+     5
     ],
     "layer": 1,
     "lift_mm": 68.3,
     "hold_force_N": 10.0,
     "rel_mm": [
-     7.65,
-     8.01,
+     0.0,
+     -7.65,
      8.0
     ],
     "goal_mm": [
-     8.0,
-     8.0,
+     0.0,
+     -8.0,
      8.0
     ],
     "seat_z_mm": -0.0,
@@ -118,26 +118,26 @@
     "body": "lego_light_blue_2x4",
     "piece": "light blue 2x4",
     "span": [
-     5,
-     2,
-     8,
-     3
+     6,
+     4,
+     9,
+     5
     ],
     "layer": 2,
     "lift_mm": 68.4,
     "hold_force_N": 10.0,
     "rel_mm": [
-     7.93,
-     7.93,
+     -0.09,
+     -7.83,
      17.6
     ],
     "goal_mm": [
-     8.0,
-     8.0,
+     0.0,
+     -8.0,
      17.6
     ],
     "seat_z_mm": -0.0,
-    "grid_err_mm": 0.1,
+    "grid_err_mm": 0.19,
     "board_moved_mm": 0.0
    }
   ],
@@ -258,14 +258,14 @@
      "why": "stage lego_light_blue_2x4_lifted"
     },
     {
-     "t": 17.31,
+     "t": 17.34,
      "cursor": 7,
      "stage": "lego_light_blue_2x4_at_target",
      "reward": 0.8,
      "why": "reached lego_light_blue_2x4_at_target"
     },
     {
-     "t": 17.31,
+     "t": 17.34,
      "cursor": 8,
      "stage": "lego_light_blue_2x4_at_target",
      "reward": 0.8,
@@ -304,10 +304,10 @@
    "objects": {
     "lego_white_2x6": {
      "span": [
+      5,
       4,
-      2,
-      9,
-      3
+      10,
+      5
      ],
      "layer": 1,
      "carried_time_s": 3.3,
@@ -321,9 +321,9 @@
       "contact": false,
       "pinched": false,
       "lift_m": 0.0032,
-      "xy_err_mm": 0.34,
+      "xy_err_mm": 0.35,
       "seat_dz_mm": -0.0,
-      "yaw_err_deg": 0.0,
+      "yaw_err_deg": 0.5,
       "upright": 1.0,
       "on_studs": true,
       "currently_seated": true,
@@ -332,15 +332,15 @@
       "drop": null,
       "off_desk": false,
       "board_moved_m": 0.0,
-      "displaced_m": 0.138
+      "displaced_m": 0.1302
      }
     },
     "lego_light_blue_2x4": {
      "span": [
-      5,
-      2,
-      8,
-      3
+      6,
+      4,
+      9,
+      5
      ],
      "layer": 2,
      "carried_time_s": 4.0,
@@ -350,13 +350,13 @@
      "currently_seated": true,
      "raw": {
       "level": 6,
-      "d_finger_surface_m": 0.0898,
+      "d_finger_surface_m": 0.0897,
       "contact": false,
       "pinched": false,
       "lift_m": 0.0128,
-      "xy_err_mm": 0.1,
+      "xy_err_mm": 0.19,
       "seat_dz_mm": -0.0,
-      "yaw_err_deg": 0.2,
+      "yaw_err_deg": 0.0,
       "upright": 1.0,
       "on_studs": true,
       "currently_seated": true,
@@ -365,7 +365,7 @@
       "drop": null,
       "off_desk": false,
       "board_moved_m": 0.0,
-      "displaced_m": 0.1221
+      "displaced_m": 0.1303
      }
     }
    },
@@ -373,20 +373,20 @@
    "drops": 0
   },
   "rl": {
-   "ret": 9.8847,
-   "return_per_obj": 4.9424,
-   "rate_per_s": 0.4316,
+   "ret": 9.8085,
+   "return_per_obj": 4.9042,
+   "rate_per_s": 0.4283,
    "time": 0.0,
-   "reach": -2.2118,
-   "bonus": 12.0966,
+   "reach": -2.2768,
+   "bonus": 12.0853,
    "contact": 1.83,
    "lift": 3.395,
-   "move": 2.8716,
+   "move": 2.8603,
    "place": 4.0,
-   "progress": 9.8847,
-   "progress_per_obj": 4.9424,
-   "cost": -2.2118,
-   "cost_per_s": -0.0966,
+   "progress": 9.8085,
+   "progress_per_obj": 4.9042,
+   "cost": -2.2768,
+   "cost_per_s": -0.0994,
    "torque": 0.0,
    "table": 0.0,
    "drop": 0.0,
@@ -400,7 +400,7 @@
    "off_desk": false,
    "seconds": 22.9,
    "min_d_tip_cm": 0.15,
-   "mean_d_tip_cm": 4.43,
+   "mean_d_tip_cm": 4.56,
    "end_d_tip_cm": 2.84,
    "contact_s": 10.9,
    "lifted_s": 8.23,

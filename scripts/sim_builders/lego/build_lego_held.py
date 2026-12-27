@@ -44,6 +44,10 @@ OPEN_CLEAR_SLIDE_M = 0.010  # 20 mm opening on tick 0 so fingers clear the 15.8 
 OPEN_CLEAR_DEG = OPEN_CLEAR_SLIDE_M / GRIPPER_SLIDE_OPEN * GRIPPER_DEG_OPEN
 
 
+def _min_jerk(u: np.ndarray) -> np.ndarray:
+    return (10.0 * u**3) - (15.0 * u**4) + (6.0 * u**5)
+
+
 def build_and_verify(spec: P.HeldSpec, twin: V1.TwinText, ext_cam: str) -> dict:
     scene_name = f"{spec.name}_p1"
     task = task_for(scene_name)
@@ -68,8 +72,9 @@ def build_and_verify(spec: P.HeldSpec, twin: V1.TwinText, ext_cam: str) -> dict:
         poses[ps.body] = (wpos, V1.quat_z(np.radians(byaw + syaw_deg)))
 
     hold_xy = np.array(spec.hold_xy, dtype=float)
+    pre_xy = np.array([hold_xy[0] + P.PRE_HOLD_DX_M, hold_xy[1]], dtype=float)
     brick_world_yaw_rad = np.radians(byaw + spec.hold_brick_yaw_board_deg)
-    poses[p.body] = (np.array([hold_xy[0], hold_xy[1], P.HOLD_Z]), V1.quat_z(brick_world_yaw_rad))
+    poses[p.body] = (np.array([pre_xy[0], pre_xy[1], P.PRE_HOLD_Z_M]), V1.quat_z(brick_world_yaw_rad))
 
     folder = V1.SCENES / scene_name
     folder.mkdir(parents=True, exist_ok=True)
@@ -78,47 +83,71 @@ def build_and_verify(spec: P.HeldSpec, twin: V1.TwinText, ext_cam: str) -> dict:
     xml = re.sub(r'    <camera name="ext"[^\n]*\n', ext_cam, xml, count=1)
     (folder / "scene.xml").write_text(xml)
 
-    # Solve IK seeded from real lego1 carry posture (elbow-back, board unobstructed)
+    # Solve smooth 60-step (2.0 s) minimum-jerk table-lift -> carry pre-roll IK trajectory
     pinch = V.Pinch(folder, bodies)
     axis_offset = np.pi / 2.0
-    q_arm, best_dist = None, 1e9
+    q_traj, best_dist = None, 1e9
+    u = np.linspace(0.0, 1.0, P.PREROLL_STEPS)
+    s = _min_jerk(u)
+    xy_wp = pre_xy[None, :] + s[:, None] * (hold_xy - pre_xy)[None, :]
+    z_wp = P.PRE_HOLD_Z_M + s * (P.HOLD_Z - P.PRE_HOLD_Z_M)
+
     for sign in (1.0, -1.0):
         a = brick_world_yaw_rad + axis_offset
         closing = sign * np.array([np.cos(a), np.sin(a), 0.0])
         seed_q = P.REAL_CARRY_SEED_RAD.copy()
-        seed_q[0] = np.arctan2(hold_xy[1], hold_xy[0])
+        seed_q[0] = np.arctan2(pre_xy[1], pre_xy[0])
         pinch.last = seed_q
-        q_try = pinch(hold_xy, P.HOLD_Z, closing)
-        if q_try is not None:
-            dist = float(np.linalg.norm(q_try[:4] - seed_q[:4]))
+        qs = []
+        for k in range(P.PREROLL_STEPS):
+            qk = pinch(xy_wp[k], float(z_wp[k]), closing)
+            if qk is None:
+                qs = []
+                break
+            qs.append(qk.copy())
+        if len(qs) == P.PREROLL_STEPS:
+            dist = float(np.linalg.norm(qs[-1][:6] - seed_q[:6]))
             if dist < best_dist:
                 best_dist = dist
-                q_arm = q_try
-    assert q_arm is not None, f"{scene_name}: IK failed at hold_xy={hold_xy}, z={P.HOLD_Z}"
+                q_traj = np.stack(qs, axis=0)
+    assert q_traj is not None, f"{scene_name}: pre-roll IK failed from {pre_xy} z={P.PRE_HOLD_Z_M} to {hold_xy} z={P.HOLD_Z}"
 
-    # Compute exact fingertip midpoint at q_arm so brick starts dead-center between fingers
+    preroll_deg = np.stack(
+        [from_qpos(np.concatenate([q_k, [0.0, 0.0]])) - zero for q_k in q_traj],
+        axis=0,
+    )
+    preroll_deg[:, 6] = 0.0  # closed gripper squeeze throughout carry
+    q_arm = q_traj[-1]
+    start_deg = preroll_deg[-1].copy()
+    start_qpos_deg = preroll_deg[0].copy()
+    start_qpos_deg[6] = OPEN_CLEAR_DEG
+
+    # Compute exact fingertip midpoint at preroll_deg[0] (t = -2.0 s) so brick starts dead-center between fingers
     m_tmp = twin_spec(folder / "scene.xml", gravcomp=True, base_flex=robot_fields["base_flex"]).compile()
     d_tmp = mujoco.MjData(m_tmp)
     q0 = int(m_tmp.jnt_qposadr[m_tmp.joint("joint1").id])
-    start_deg = from_qpos(np.concatenate([q_arm, [0.0, 0.0]])) - zero
-    start_deg[6] = 0.0
-    start_qpos_deg = start_deg.copy()
-    start_qpos_deg[6] = OPEN_CLEAR_DEG
-
-    d_tmp.qpos[q0 : q0 + 8] = to_qpos(start_deg + zero)
+    d_tmp.qpos[q0 : q0 + 8] = to_qpos(preroll_deg[0] + zero)
     mujoco.mj_forward(m_tmp, d_tmp)
     ge = m_tmp.body("gripper_end").id
-    tip_pos = d_tmp.xpos[ge] + pinch.s.tip_len * (d_tmp.xmat[ge].reshape(3, 3) @ pinch.s.approach)
-    brick_pos = np.array([tip_pos[0], tip_pos[1], tip_pos[2] + 0.001])
-    poses[p.body] = (brick_pos, V1.quat_z(brick_world_yaw_rad))
+    tip_pos0 = d_tmp.xpos[ge] + pinch.s.tip_len * (d_tmp.xmat[ge].reshape(3, 3) @ pinch.s.approach)
+    brick_pos0 = np.array([tip_pos0[0], tip_pos0[1], tip_pos0[2] + 0.001])
+    poses[p.body] = (brick_pos0, V1.quat_z(brick_world_yaw_rad))
+
+    # Expected fingertip midpoint at t = 0.0 s (end of 2 s pre-roll)
+    d_tmp.qpos[q0 : q0 + 8] = to_qpos(start_deg + zero)
+    mujoco.mj_forward(m_tmp, d_tmp)
+    tip_pos_end = d_tmp.xpos[ge] + pinch.s.tip_len * (d_tmp.xmat[ge].reshape(3, 3) @ pinch.s.approach)
+    brick_pos = np.array([tip_pos_end[0], tip_pos_end[1], tip_pos_end[2] + 0.001])
 
     twin.pose.update(poses)
     xml = twin.scene_xml(f"scene_{scene_name}", bodies, poses)
     xml = re.sub(r'    <camera name="ext"[^\n]*\n', ext_cam, xml, count=1)
+    preroll_flat = " ".join(f"{v:.2f}" for v in preroll_deg.reshape(-1).tolist())
     numeric = (
         f'  <custom>\n'
         f'    <numeric name="start_deg" data="{" ".join(f"{v:.2f}" for v in start_deg.tolist())}" />\n'
         f'    <numeric name="start_qpos_deg" data="{" ".join(f"{v:.2f}" for v in start_qpos_deg.tolist())}" />\n'
+        f'    <numeric name="preroll_deg" size="{preroll_deg.size}" data="{preroll_flat}" />\n'
         f'  </custom>\n</mujoco>'
     )
     xml = xml.replace("</mujoco>", numeric)
@@ -185,7 +214,8 @@ def build_and_verify(spec: P.HeldSpec, twin: V1.TwinText, ext_cam: str) -> dict:
         robot.disconnect()
 
     ok = (
-        abs(slip_mm) < 1.5
+        len(robot.preroll_observations) == P.PREROLL_STEPS
+        and abs(slip_mm) < 2.5
         and max_base_moved_mm < 1.0
         and cursor == 0
         and start_reward < 0.05

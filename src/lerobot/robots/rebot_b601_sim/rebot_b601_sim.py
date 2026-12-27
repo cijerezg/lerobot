@@ -129,6 +129,9 @@ class RebotB601Sim(Robot):
         self._start_deg: np.ndarray | None = None
         self._start_qpos_deg: np.ndarray | None = None
         self._start_vel: np.ndarray | None = None
+        self._preroll_deg: np.ndarray | None = None
+        self.preroll_observations: list[dict] = []
+        self.preroll_actions_deg: list[np.ndarray] = []
         self._backgrounds: dict[str, np.ndarray] = {}
 
     @property
@@ -181,6 +184,14 @@ class RebotB601Sim(Robot):
         # scripts/sim_builders/small_objects/build_small_starts.py): the episode starts with the arm moving through the start pose.
         vel = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_NUMERIC, "start_vel")
         self._start_vel = None if vel < 0 else self.model.numeric_data[self.model.numeric_adr[vel] :][: len(self.motor_names)].copy()
+        preroll = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_NUMERIC, "preroll_deg")
+        if preroll >= 0:
+            n_mot = len(self.motor_names)
+            n_floats = int(self.model.numeric_size[preroll])
+            raw_pre = self.model.numeric_data[self.model.numeric_adr[preroll] : self.model.numeric_adr[preroll] + n_floats].copy()
+            self._preroll_deg = raw_pre.reshape(-1, n_mot)
+        else:
+            self._preroll_deg = None
         for cam, config in self.config.cameras.items():
             if config.background is not None:
                 background = scene.parent / config.background  # absolute paths pass through the join unchanged
@@ -210,12 +221,18 @@ class RebotB601Sim(Robot):
     def _reset_scene(self) -> None:
         """Objects back to their MJCF poses, arm at qpos0 (the park pose) or at the scene's start pose, targets holding it.
         With a start velocity the arm settles START_RUN_IN_S of that velocity before the start pose and its targets then run
-        to the start pose at that velocity, so the episode's first observation has the arm moving."""
+        to the start pose at that velocity, so the episode's first observation has the arm moving.
+        With ``preroll_deg`` (T x 7), the arm settles holding the object at ``preroll_deg[0]`` and steps the T-tick synthetic
+        trajectory into ``self.preroll_observations`` so episode start has a full causal 2 s history window."""
         mujoco.mj_resetData(self.model, self.data)
+        self.preroll_observations = []
+        self.preroll_actions_deg = []
         self._ctrl_deg = from_qpos(self._qpos_robot())  # qpos0 read as follower degrees: the park pose
-        if self._start_deg is not None:
+        if self._preroll_deg is not None:
+            self._ctrl_deg = self._preroll_deg[0].copy()
+        elif self._start_deg is not None:
             self._ctrl_deg = self._start_deg.copy()
-        if self._start_vel is not None:
+        if self._start_vel is not None and self._preroll_deg is None:
             self._ctrl_deg = self._start_deg - self._start_vel * START_RUN_IN_S
         self._qpos_robot()[:] = to_qpos((self._start_qpos_deg if self._start_qpos_deg is not None else self._ctrl_deg) + self._zero_deg)
         self.data.ctrl[:] = to_qpos(self._ctrl_deg + self._zero_deg)
@@ -225,7 +242,16 @@ class RebotB601Sim(Robot):
         # poses are taken: the composite renders a clutter body only once it has moved from here
         for _ in range(int(0.5 / self.model.opt.timestep)):
             mujoco.mj_step(self.model, self.data)
-        if self._start_vel is not None:
+        if self._preroll_deg is not None:
+            total_pre = len(self._preroll_deg)
+            for idx, cmd_deg in enumerate(self._preroll_deg):
+                lookback = total_pre - idx  # 60 .. 1
+                self.send_action({f"{name}.pos": float(v) for name, v in zip(self.motor_names, cmd_deg, strict=True)})
+                # Render RGB/depth on every 15-tick (0.5 s) history boundary + first/last frame; reuse cached frames between
+                self.skip_render = bool(self._frames) and (lookback % 15 != 0) and (idx not in (0, total_pre - 1))
+                self.preroll_observations.append(self.get_observation())
+                self.preroll_actions_deg.append(cmd_deg.copy())
+        elif self._start_vel is not None:
             ticks = round(START_RUN_IN_S * self.config.fps)
             for _ in range(ticks):
                 before = self._present_deg()

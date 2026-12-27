@@ -3,9 +3,9 @@
  "tier": "lego_hold",
  "task": "build on the green board",
  "eval_subtasks": [
-  "move brown 2x4 to (11, 0)-(14, 1)"
+  "move brown 2x4 oriented east-west to 0 north, 1 west from southeast corner of the green board"
  ],
- "note": "RIGHT (east) + FAR  [counterfactual to #3]",
+ "note": "EAST (right) + SOUTH (far)  [counterfactual to #3]",
  "generator": "scripts/sim_builders/lego/build_lego_held.py",
  "objects": {
   "lego_board": {
@@ -17,43 +17,43 @@
   },
   "lego_brown_2x4": {
    "xy": [
-    0.275,
-    0.0
+    0.245,
+    -0.0
    ],
-   "z": 0.053
+   "z": 0.023
   }
  },
  "start": {
   "hold_xy": [
-   0.275,
+   0.29,
    0.0
   ],
-  "hold_z_m": 0.052,
+  "hold_z_m": 0.054,
   "start_deg": [
    -0.0,
-   -92.12,
-   -61.96,
-   56.4,
-   -0.0,
-   90.0,
+   -95.1,
+   -65.84,
+   57.31,
+   0.0,
+   -90.0,
    0.0
   ],
   "start_qpos_deg": [
-   -0.0,
-   -92.12,
-   -61.96,
-   56.4,
-   -0.0,
-   90.0,
+   0.0,
+   -88.75,
+   -50.68,
+   48.5,
+   0.0,
+   -90.0,
    -81.82
   ],
-  "slip_mm": 0.25,
+  "slip_mm": 0.29,
   "max_base_moved_mm": 0.0,
-  "start_xy_err_mm": 144.6
+  "start_xy_err_mm": 130.0
  },
  "scripted_check": {
   "end_reward": 1.0,
-  "min_xy_err_mm": 0.0,
+  "min_xy_err_mm": 0.1,
   "dropped": false
  }
 }

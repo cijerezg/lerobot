@@ -1380,5 +1380,227 @@ def test_runtime_policy_deduplicates_vae_and_chunks_large_stacked_batches(monkey
         assert torch.allclose(stacked_out[idx], single_out[0], atol=1e-4, rtol=1e-4)
 
 
+def test_prestemmed_text_cache_offload_probe_hooks_and_checkpoint_roundtrip(tmp_path, monkeypatch):
+    from lerobot.policies.flux3 import Flux3Policy
+    from lerobot.policies.flux3.f3 import packing
+    from tests.policies.flux3.helpers import FakeVideoVAE, MockTextEncoder
+
+    class HistoryFakeVAE(FakeVideoVAE):
+        def encode_task(self, video):
+            return super().encode(video[:, :, : 1 + 4 * ((video.shape[2] - 1) // 4)])
+
+    monkeypatch.setattr(Flux3Policy, "_build_video_vae", lambda self, cfg: HistoryFakeVAE())
+    monkeypatch.setattr(
+        Flux3Policy,
+        "_build_text_encoder",
+        lambda self, cfg: MockTextEncoder(self.dit_params.context_in_dim),
+    )
+
+    # Verify batched materialize_videos is bit-exact against per-sample materialize_video.
+    cams_u8 = [torch.randint(0, 256, (3, 4, 3, 64, 64), dtype=torch.uint8) for _ in range(2)]
+    stacked_u8 = torch.stack(cams_u8, dim=1)
+    ref_canvas = torch.stack(
+        [packing.materialize_video(stacked_u8[i], None, "cpu", layout="side_by_side", canvas_hw=(64, 128)) for i in range(3)]
+    )
+    batched_canvas = packing.materialize_videos(cams_u8, None, "cpu", layout="side_by_side", canvas_hw=(64, 128))
+    assert torch.equal(ref_canvas, batched_canvas)
+
+    stats = {
+        "state": {"q01": [-1.0] * 21, "q99": [1.0] * 21},
+        "action": {"q01": [[-1.0] * 7 for _ in range(18)], "q99": [[1.0] * 7 for _ in range(18)]},
+    }
+    base_feats = runtime_config().input_features
+    cfg = runtime_config(
+        dtype=torch.float32,
+        action_representation="anchor",
+        canvas_hw=(64, 128),
+        chunk_size=18,
+        n_action_steps=18,
+        future_video_stride=1,
+        text_fixed_length=16,
+        caption_dropout=0.0,
+        conditioning_noise_max=0.0,
+        freeze_text_stem=True,
+        freeze_conditioning_heads=True,
+        offload_text_encoder=True,
+        task="build on the green board",
+        eval_subtasks=["push in brown 2x4"],
+        eval_home_subtask="return home",
+        normalization_stats=stats,
+        dit_config={
+            "context_in_dim": 128,
+            "hidden_size": 64,
+            "num_heads": 2,
+            "axes_dim": [8, 8, 8, 8],
+            "depth": 2,
+            "depth_single_blocks": 2,
+            "depth_late_blocks": 0,
+        },
+        input_features={
+            CAMERA: base_feats[CAMERA].__class__(type=base_feats[CAMERA].type, shape=(3, 64, 64)),
+            "observation.images.wrist": base_feats[CAMERA].__class__(
+                type=base_feats[CAMERA].type, shape=(3, 64, 64)
+            ),
+            OBS_STATE: base_feats[OBS_STATE],
+        },
+    )
+    policy = Flux3Policy(cfg)
+    with torch.no_grad():
+        for p in policy.dit.final_layer[policy.modality].parameters():
+            p.uniform_(-0.05, 0.05)
+    trainer = Flux3Trainer()
+    trainer.freeze_model(policy, SimpleNamespace(policy=cfg))
+
+    used_t = cfg.n_obs_steps + cfg.chunk_size
+    cap_a = "The task is to build on the green board. The current step is push in brown 2x4. No mistakes are made. The speed is fast."
+    cap_b = "The task is to build on the green board. The current step is return home. No mistakes are made. The speed is fast."
+    base_batch = {
+        CAMERA: torch.rand(2, used_t, 3, 64, 64),
+        "observation.images.wrist": torch.rand(2, used_t, 3, 64, 64),
+        OBS_STATE: torch.randn(2, cfg.n_obs_steps, 21),
+        ACTION: torch.randn(2, cfg.chunk_size, 7),
+        "task": [cap_a, cap_b],
+    }
+
+    # 1. Baseline pass before pre-stemming (raw 128-wide contexts).
+    policy.train()
+    torch.manual_seed(1234)
+    loss_raw, _ = policy({k: v.clone() if isinstance(v, torch.Tensor) else list(v) for k, v in base_batch.items()})
+    loss_raw.backward()
+    grads_raw = {n: p.grad.detach().clone() for n, p in policy.dit.named_parameters() if p.requires_grad and p.grad is not None}
+
+    # 2. Warm & offload 64-wide pre-stemmed text cache and run with release_cameras=True.
+    fake_dataset = SimpleNamespace(
+        meta=SimpleNamespace(
+            tasks=pd.DataFrame({"task_index": [0]}, index=["build on the green board"]),
+            subtasks=pd.DataFrame({"subtask_index": [0, 1]}, index=["push in brown 2x4", "return home"]),
+        )
+    )
+    trainer.warm_training_policy(policy, fake_dataset, "cpu", SimpleNamespace(policy=cfg), offload_now=True)
+    assert policy._prestem_ctx_cache and policy._text_stem_offloaded
+    assert policy._ctx_cache[cap_a][0].shape == (1, 16, 64)
+
+    policy.zero_grad()
+    mut_batch = {k: v.clone() if isinstance(v, torch.Tensor) else list(v) for k, v in base_batch.items()}
+    torch.manual_seed(1234)
+    loss_stem, _ = policy(mut_batch, release_cameras=True)
+    assert CAMERA not in mut_batch and "observation.images.wrist" not in mut_batch
+    loss_stem.backward()
+
+    assert torch.allclose(loss_raw, loss_stem, atol=1e-5, rtol=1e-5)
+    for n, g_ref in grads_raw.items():
+        g_new = dict(policy.dit.named_parameters())[n].grad
+        assert g_new is not None and torch.allclose(g_ref, g_new, atol=1e-5, rtol=1e-4), f"grad mismatch on {n}"
+
+    # 3. Probe forward hook attached to txt_mode_blocks must still fire!
+    hook_hits = []
+    handle = policy.dit.txt_mode_blocks[0].register_forward_hook(lambda m, i, o: hook_hits.append(o.shape))
+    try:
+        policy.eval()
+        obs_only = {
+            CAMERA: base_batch[CAMERA][:1, : cfg.n_obs_steps],
+            "observation.images.wrist": base_batch["observation.images.wrist"][:1, : cfg.n_obs_steps],
+            OBS_STATE: base_batch[OBS_STATE][:1],
+            "observation.command_history": torch.zeros(1, cfg.n_obs_steps, 7),
+            "task": [cap_a],
+        }
+        _ = policy.predict_action_chunk(obs_only)
+    finally:
+        handle.remove()
+    assert len(hook_hits) >= 1 and hook_hits[0] == (1, 16, 64)
+
+    # 4. Checkpoint save & reload round-trip preserves all offloaded text-stem weights.
+    policy.save_pretrained(tmp_path)
+    restored = Flux3Policy.from_pretrained(tmp_path)
+    for key, val in policy.state_dict().items():
+        assert torch.equal(val.cpu(), restored.state_dict()[key].cpu()), f"checkpoint mismatch on {key}"
+
+
+def test_compiled_blocks_match_eager_with_checkpointing_and_hook_bypass(monkeypatch):
+    import os
+    from lerobot.policies.flux3.f3 import JointSingleSeq, JointSingleSeqParams
+
+    monkeypatch.setenv("TORCHINDUCTOR_COMPILE_THREADS", "2")
+    params = JointSingleSeqParams(
+        in_channels={"video": 8, "video_cond": 8, "action": 4, "action_cond": 4},
+        sequence={
+            "x_video": "video",
+            "x_video_cond": "video_cond",
+            "x_action": "action",
+            "x_action_cond": "action_cond",
+        },
+        context_in_dim=32,
+        hidden_size=64,
+        num_heads=2,
+        depth=1,
+        depth_single_blocks=2,
+        axes_dim=[8, 8, 8, 8],
+        dtype=torch.float32,
+    ) if "dtype" in JointSingleSeqParams.__dataclass_fields__ else JointSingleSeqParams(
+        in_channels={"video": 8, "video_cond": 8, "action": 4, "action_cond": 4},
+        sequence={
+            "x_video": "video",
+            "x_video_cond": "video_cond",
+            "x_action": "action",
+            "x_action_cond": "action_cond",
+        },
+        context_in_dim=32,
+        hidden_size=64,
+        num_heads=2,
+        depth=1,
+        depth_single_blocks=2,
+        axes_dim=[8, 8, 8, 8],
+    )
+    torch.manual_seed(0)
+    dit = JointSingleSeq(params).train()
+    dit.gradient_checkpointing = True
+    for p in dit.final_layer["action"].parameters():
+        p.data.uniform_(-0.05, 0.05)
+
+    kw = {
+        "ctx": torch.randn(2, 6, 32),
+        "ctx_ids": torch.zeros(2, 6, 4, dtype=torch.int64),
+        "timesteps_ctx": torch.zeros(2, 6),
+        "vector": torch.zeros(2, 768),
+        "x_video": torch.randn(2, 4, 8),
+        "x_video_ids": torch.zeros(2, 4, 4, dtype=torch.int64),
+        "x_video_timesteps": torch.full((2, 4), 0.5),
+        "x_video_cond": torch.randn(2, 4, 8),
+        "x_video_cond_ids": torch.zeros(2, 4, 4, dtype=torch.int64),
+        "x_video_cond_timesteps": torch.zeros(2, 4),
+        "x_action": torch.randn(2, 5, 4),
+        "x_action_ids": torch.zeros(2, 5, 4, dtype=torch.int64),
+        "x_action_timesteps": torch.full((2, 5), 0.5),
+        "x_action_cond": torch.randn(2, 2, 4),
+        "x_action_cond_ids": torch.zeros(2, 2, 4, dtype=torch.int64),
+        "x_action_cond_timesteps": torch.zeros(2, 2),
+    }
+
+    out_eager = dit(**kw)
+    (out_eager["x_video"].sum() + out_eager["x_action"].sum()).backward()
+    grads_eager = {n: p.grad.detach().clone() for n, p in dit.named_parameters() if p.grad is not None}
+
+    dit.zero_grad()
+    dit.compile_blocks()
+    out_comp = dit(**kw)
+    (out_comp["x_video"].sum() + out_comp["x_action"].sum()).backward()
+
+    assert torch.allclose(out_eager["x_video"], out_comp["x_video"], atol=1e-4, rtol=1e-4)
+    assert torch.allclose(out_eager["x_action"], out_comp["x_action"], atol=1e-4, rtol=1e-4)
+    for n, g_e in grads_eager.items():
+        g_c = dict(dit.named_parameters())[n].grad
+        assert g_c is not None and torch.allclose(g_e, g_c, atol=1e-4, rtol=1e-3), f"compiled grad mismatch on {n}"
+
+    hook_fired = []
+    h = dit.single_blocks[0].register_forward_hook(lambda m, i, o: hook_fired.append(o[1].shape))
+    try:
+        with torch.no_grad():
+            _ = dit(**kw)
+    finally:
+        h.remove()
+    assert hook_fired == [torch.Size([2, 15, 64])]
+
+
+
 
 

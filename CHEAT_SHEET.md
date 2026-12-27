@@ -346,3 +346,46 @@ Follower chain order, base first (dead tail = cable upstream of first dead motor
     7  gripper           7    23
 
 Leader (102HD, ttyUSB0): ids 0-6 same order, id 7 = button board.
+
+## Lego board & subtask reference
+
+All compass directions, corners, and brick orientations are defined in the **fixed `top` camera view** (`build on the green board`, 2026-12-25 rubric). Never use `up/down/left/right` in subtasks.
+
+    top camera view  (8 studs N-S x 16 studs E-W green baseplate)
+
+                        NORTH  (toward robot base, -X)
+                        [ robot arm enters from here ]
+
+           NW corner                     NE corner (glued yellow 2x2 L)
+               +---------------------------------+
+               | . . . . . . . . . . . . . . Y Y |  row 0 (north edge)
+               | . . . . . . . . . . . . . . . Y |  row 1 (yellow L open SW)
+    WEST       | . . . . . . . . . . . . . . . . |       EAST
+    (left in   | . . . . . . . . . . . . . . . . |       (right in top view;
+     top view; | . . . . . . . . . . . . . . . . |        robot's LEFT, +Y;
+     robot's   | . . . . . . . . . . . . . . . . |        yellow-piece side)
+     RIGHT,-Y) | . . . . . . . . . . . . . . . . |
+               | . . . . . . . . . . . . . . . . |  row 7 (south edge)
+               +---------------------------------+
+           SW corner                     SE corner
+
+                        SOUTH  (away from robot / toward front top camera, +X)
+
+- **Glued yellow `2x2` L-corner landmark (`Y`):** Sits at the **`northeast` (`NE`)** corner of the green board (top-right in `top` view; closest to the robot base on the robot's left when standing behind the arm). Its 3 yellow studs occupy `(0 south, 0 west)`, `(0 south, 1 west)`, and `(1 south, 0 west)`, open toward `southwest`. Board offsets from `northeast corner of the green board` still count from the outer green border.
+- **`wrist` camera (`wrist_roll ≈ 0°`):** Rotated **180°** relative to `top` (`north` = bottom of `wrist` toward jaws, `south` = top, `west` = right, `east` = left).
+- **3D `motion` oracle keys (robot base frame, opposite `top`):** `w` (`forward`, `+X`) = **`south`**; `s` (`backward`, `-X`) = **`north`** (toward yellow-piece edge); `a` (`left`, `+Y`) = **`east`** (toward yellow-piece side); `d` (`right`, `-Y`) = **`west`**; `q`/`e` = `up`/`down`; `z`/`x`/`c` = axis neutral; `v` = all neutral.
+
+Inward stud offsets (`<d_ns>` first, `<d_ew>` second; `0` = flush with edge, measured from `<corner>` of reference to matching `<corner>` of placed brick):
+
+- `from southwest corner of <ref>` -> `<d> north, <d> east`  *(preferred at `wrist_roll ≈ 0°` or `+90°`)*
+- `from southeast corner of <ref>` -> `<d> north, <d> west`  *(preferred at `wrist_roll ≈ 0°` or `-90°`; south corner on yellow-L side)*
+- `from northwest corner of <ref>` -> `<d> south, <d> east`
+- `from northeast corner of <ref>` -> `<d> south, <d> west`  *(yellow-L corner)*
+
+Subtask templates (`<pose>` = `oriented east-west` | `oriented north-south` for `W < L`, omitted on `2x2`, `open <nw|ne|sw|se>` on `2x2 corner`; grip = `with narrow grip` | `with wide grip` for `W < L`, omitted on `2x2` / `2x2 corner`):
+
+- **Pickup (table):** `approach <piece> <compass> of the green board[ with narrow|wide grip]` -> `grasp ...` (disambiguate duplicates with `next to <piece>`, `between <A> and <B>`, or `near the green board`).
+- **Pickup (board):** `approach <piece> on <compass> of the green board[ with narrow|wide grip]` -> `grasp ...`
+- **Place on board (Layer 1):** `move <piece>[ <pose>] to <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner of the green board` -> (`adjust ... at ...`) -> `release ... at ...`  *(check: `d_south + span_ns + d_north = 8`, `d_east + span_ew + d_west = 16`)*.
+- **Stack (Layer 2+):** `move <piece>[ <pose>] stacked to <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner of [<pos> ]<support_piece>` -> (`adjust ... stacked at ...`) -> `release ... stacked at ...`
+- **Seat / finish:** `push in <piece>` (top-down press with closed jaws), `return home`.

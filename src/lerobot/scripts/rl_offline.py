@@ -43,6 +43,8 @@ import sys
 import tempfile
 import time
 import traceback
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import warnings
 from datetime import timedelta
 from pathlib import Path
@@ -1140,6 +1142,14 @@ def run_offline_training(
 
     # Held-out validation loss at log_freq. Only rank 0 owns its packed CPU cache.
     val_loss_frames = int(getattr(cfg, "val_loss_frames", 0) or 0)
+    if hasattr(trainer, "warm_training_policy"):
+        trainer.warm_training_policy(
+            raw_policy,
+            offline_dataset,
+            device,
+            cfg,
+            offload_now=not (runtime.is_main_process and val_loss_frames > 0),
+        )
     val_loss = None
     if runtime.is_main_process and val_loss_frames > 0:
         if cfg.policy.type == "molmoact2_rl":
@@ -1152,6 +1162,8 @@ def run_offline_training(
             val_loss = Flux3ValLoss(
                 val_dataset, raw_policy, preprocessor, cfg, device, n_frames=val_loss_frames
             )
+    if getattr(cfg.policy, "offload_text_encoder", False) and hasattr(raw_policy, "offload_text_encoder"):
+        raw_policy.offload_text_encoder()
     runtime.wait_for_everyone()
 
     if val_on_start:

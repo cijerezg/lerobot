@@ -33,6 +33,7 @@ import torch.nn.functional as F  # noqa: N812
 from lerobot.configs.types import PipelineFeatureType, PolicyFeature
 from lerobot.types import TransitionKey
 from lerobot.policies.flux3.configuration_flux3 import Flux3Config
+from lerobot.policies.flux3.torque_head import FUTURE_TORQUE
 from lerobot.processor.converters import (
     batch_to_transition,
     policy_action_to_transition,
@@ -310,6 +311,16 @@ class _HistoryQuantiles(ProcessorStep):
             return (value + 1) * span / 2 + lo
         return (2 * (value - lo) / span - 1).clamp(-self.normalization_clip, self.normalization_clip)
 
+    def scale_torque(self, value, *, inverse=False):
+        """Normalize or unnormalize ``(..., action_dim)`` motor torque using the torque slice of ``state``."""
+        self.validate_statistics()
+        lo = self._quantiles["state.q01"][-self.action_dim :].to(value)
+        hi = self._quantiles["state.q99"][-self.action_dim :].to(value)
+        span = torch.where(hi - lo > 1e-6, hi - lo, torch.ones_like(lo))
+        if inverse:
+            return (value + 1) * span / 2 + lo
+        return (2 * (value - lo) / span - 1).clamp(-self.normalization_clip, self.normalization_clip)
+
     def _normalize_action(self, value, *, inverse=False):
         return self.scale(value, "action", inverse=inverse)
 
@@ -469,6 +480,8 @@ class ObservationHistoryNormalizerProcessorStep(_HistoryQuantiles, ObservationPr
                 past = self._past(commands, self.state_anchor)
                 self.output_anchor = commands[:, -1].clone()
         obs[OBS_STATE] = self.scale(state, "state")
+        if FUTURE_TORQUE in obs:
+            obs[FUTURE_TORQUE] = self.scale_torque(obs[FUTURE_TORQUE].float())
         if self.condition_on_past_actions:
             obs[PAST_ACTIONS] = past
         obs.pop("observation.command_history", None)

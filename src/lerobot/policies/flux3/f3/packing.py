@@ -203,6 +203,57 @@ def materialize_video(
     return compose_canvas(x.reshape(n_cams, t, c, h, w), layout, canvas_hw)
 
 
+def materialize_videos(
+    cameras_by_view: Sequence[Tensor],
+    augmentations: Sequence[dict | None] | None,
+    device: torch.device | str,
+    *,
+    layout: str,
+    canvas_hw: tuple[int, int],
+) -> Tensor:
+    """Batched ``cameras_by_view`` (each ``(B, T, 3, H, W)``) -> ``(B, 3, T, Hc, Wc)`` in ``[-1, 1]``."""
+    n_cams = len(cameras_by_view)
+    b, t, c, h, w = cameras_by_view[0].shape
+    ch, cw = canvas_hw
+    no_aug = augmentations is None or all(a is None for a in augmentations)
+    if no_aug and layout == "side_by_side":
+        if n_cams != 2 or cw % 2:
+            raise ValueError("side_by_side requires two cameras and an even canvas width")
+        halves = []
+        for cam in cameras_by_view:
+            x = cam.to(device=device, non_blocking=True).reshape(b * t, c, h, w)
+            x = x.float().div_(255.0) if cam.dtype == torch.uint8 else x.float()
+            halves.append(
+                F.interpolate(x, size=(ch, cw // 2), mode="bilinear", align_corners=False, antialias=True).reshape(
+                    b, t, c, ch, cw // 2
+                )
+            )
+        canvas = torch.cat(halves, dim=-1)
+        return canvas.permute(0, 2, 1, 3, 4).contiguous().mul_(2.0).sub_(1.0)
+    if no_aug and layout == "single":
+        if n_cams != 1:
+            raise ValueError(f"single layout needs exactly one camera, got {n_cams}")
+        cam = cameras_by_view[0]
+        x = cam.to(device=device, non_blocking=True).reshape(b * t, c, h, w)
+        x = x.float().div_(255.0) if cam.dtype == torch.uint8 else x.float()
+        canvas = F.interpolate(x, size=(ch, cw), mode="bilinear", align_corners=False, antialias=True).reshape(
+            b, t, c, ch, cw
+        )
+        return canvas.permute(0, 2, 1, 3, 4).contiguous().mul_(2.0).sub_(1.0)
+    return torch.stack(
+        [
+            materialize_video(
+                torch.stack([cam[i] for cam in cameras_by_view], dim=0),
+                None if augmentations is None else augmentations[i],
+                device,
+                layout=layout,
+                canvas_hw=canvas_hw,
+            )
+            for i in range(b)
+        ]
+    )
+
+
 # ---- 2. video VAE ---------------------------------------------------------------------------
 @torch.no_grad()
 def encode_video(
@@ -353,13 +404,14 @@ def build_forward_kwargs(
     *,
     action_timesteps: Tensor | None = None,
     conditioning_noise_max: float,
+    torque: dict[str, Tensor] | None = None,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
     """Assemble one training call: ``(forward_kwargs, flow_targets)``.
 
     Conditioning streams (``x_video_cond``, ``x_<modality>_cond``) stay clean at timestep 0. Predicted
-    streams (``x_video``, ``x_<modality>``) get the same ``t`` (or ``action_timesteps`` for the action
-    stream), rounded to the latent dtype by :func:`add_noise`; the timesteps handed to the model are fp32
-    tensors holding that rounded value.
+    streams (``x_video``, ``x_<modality>``, and optional ``x_torque``) get the same ``t`` (or
+    ``action_timesteps`` for the action/torque streams), rounded to the latent dtype by :func:`add_noise`;
+    the timesteps handed to the model are fp32 tensors holding that rounded value.
     """
     ak = f"x_{modality}"
     t_action = t if action_timesteps is None else action_timesteps
@@ -389,6 +441,13 @@ def build_forward_kwargs(
         cond_tt = cond_t.to(device=dev, dtype=kw["x_video_cond"].dtype).float()
         kw["x_video_cond_timesteps"] = cond_tt[:, None].expand(video["x_video_cond"].shape[:2])
     targets = {"x_video": tv, ak: ta}
+    if torque is not None and "x_torque" in torque:
+        x_trq, t_trq = add_noise(torque["x_torque"], t_action, generator)
+        tt_trq = t_action.to(device=dev, dtype=x_trq.dtype).float()
+        kw["x_torque"] = x_trq
+        kw["x_torque_ids"] = torque["x_torque_ids"].to(dev)
+        kw["x_torque_timesteps"] = tt_trq[:, None] * torch.ones(x_trq.shape[:2], device=dev)
+        targets["x_torque"] = t_trq
     return kw, targets
 
 
@@ -401,6 +460,8 @@ def flow_loss(
     *,
     reduction: str,
     channel_weights: list[float] | None = None,
+    torque_weight: float = 0.0,
+    torque_channel_weights: list[float] | None = None,
 ) -> dict[str, Tensor]:
     """Configured joint-token or per-modality mean, with per-modality MSEs returned for logging.
 
@@ -416,15 +477,45 @@ def flow_loss(
         weights = torch.tensor(channel_weights, device=action.device, dtype=torch.float32)
         weights = weights.square() / weights.square().mean()
         weighted_action = (squared_error * weights).mean(-1)
+
+    has_torque = "x_torque" in targets and "x_torque" in pred
+    torque = None
+    weighted_torque = None
+    if has_torque:
+        torque_sq = (pred["x_torque"].float() - targets["x_torque"].float()).square()
+        torque = torque_sq.mean(-1)  # (B, Nt)
+        weighted_torque = torque
+        if torque_channel_weights is not None:
+            t_weights = torch.tensor(torque_channel_weights, device=torque.device, dtype=torch.float32)
+            t_weights = t_weights.square() / t_weights.square().mean()
+            weighted_torque = (torque_sq * t_weights).mean(-1)
+
     if reduction == "modalities":
         total = video_weight * video.mean() + action_weight * weighted_action.mean()
+        if weighted_torque is not None:
+            total = total + torque_weight * weighted_torque.mean()
     elif reduction == "joint_tokens":
-        total = (video_weight * video.sum() + action_weight * weighted_action.sum()) / (
-            video.numel() + action.numel()
-        )
+        num = video_weight * video.sum() + action_weight * weighted_action.sum()
+        den = video.numel() + action.numel()
+        if weighted_torque is not None and torque is not None:
+            num = num + torque_weight * weighted_torque.sum()
+            den = den + torque.numel()
+        total = num / den
     else:
         raise ValueError(f"unknown loss reduction {reduction}")
-    return {"loss": total, "video_mse": video.mean().detach(), "action_mse": action.mean().detach()}
+    out = {"loss": total, "video_mse": video.mean().detach(), "action_mse": action.mean().detach()}
+    if torque is not None:
+        out["torque_mse"] = torque.mean().detach()
+    return out
+
+
+def pack_torque_targets(config: Flux3Config, torques: Tensor) -> dict[str, Tensor]:
+    """Pack normalized future torque ``(B, K, D)`` into ``x_torque`` + ``x_torque_ids`` scaled by ``action_scale``."""
+    from ..torque_head import pack_torque_samples
+
+    scaled = (torques * config.action_scale).transpose(1, 2)
+    tok, ids = pack_torque_samples(scaled, config)
+    return {"x_torque": tok.float(), "x_torque_ids": ids}
 
 
 def token_budget(chunk: int, latent_hw: tuple[int, int], text_tokens: int) -> dict[str, int]:

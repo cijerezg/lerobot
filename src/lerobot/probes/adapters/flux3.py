@@ -31,6 +31,7 @@ from lerobot.datasets.diverse_actor_selection import CAMERA_ROLE_MAP
 from lerobot.policies.flux3 import make_flux3_pre_post_processors
 from lerobot.policies.flux3.f3 import VEC_DIM, packing
 from lerobot.policies.flux3.processor_flux3 import ObservationHistoryNormalizerProcessorStep
+from lerobot.policies.flux3.torque_head import FUTURE_TORQUE
 from lerobot.policies.flux3.wrist_depth import wrist_depth_observation_key
 from lerobot.probes.base import AttentionCaptureResult, ProbablePolicy
 from lerobot.probes.utils import COMMAND_HISTORY_KEY, MOTION_INDEX_KEY, MOTOR_TORQUE_KEY, split_probe_complementary
@@ -41,6 +42,7 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.motor_velocity import VELOCITY_KEY
 
 _WINDOWS: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+_FUTURE_TORQUES: dict[tuple, np.ndarray] = {}
 
 
 def frame_windows(dataset, policy_cfg, global_idx: int) -> tuple[Tensor, Tensor]:
@@ -165,20 +167,44 @@ class Flux3Adapter(ProbablePolicy):
         n_pred = self._policy.packer.predicted_latent_frames(cfg)
         return (cfg.action_dim, cfg.chunk_size), (packing.LATENT_CHANNELS, n_pred, *cfg.future_latent_hw)
 
+    def _torque_noise_shape(self) -> tuple[int, ...] | None:
+        cfg = self._cfg.policy
+        return (cfg.action_dim, cfg.chunk_size) if getattr(cfg, "predict_torque", False) else None
+
     def flow_noise_like(self, n: int, seed: int, device: torch.device | None = None) -> Tensor:
-        """The start noise the policy draws from ``seed``, as one row [action, future video], on ``n`` rows."""
+        """The start noise the policy draws from ``seed``, as one row [action, future video (, torque)], on ``n`` rows."""
         action_shape, video_shape = self._noise_shapes()
+        torque_shape = self._torque_noise_shape()
         rng = torch.Generator().manual_seed(int(seed))
-        video = torch.randn(1, *video_shape, generator=rng)  # the policy's order: video first
+        video = torch.randn(1, *video_shape, generator=rng)  # the policy's order: video, action (, torque)
         action = torch.randn(1, *action_shape, generator=rng)
-        return torch.cat([action.flatten(1), video.flatten(1)], dim=1).expand(n, -1).contiguous()
+        parts = [action.flatten(1), video.flatten(1)]
+        if torque_shape is not None:
+            torque = torch.randn(1, *torque_shape, generator=rng)
+            parts.append(torque.flatten(1))
+        return torch.cat(parts, dim=1).expand(n, -1).contiguous()
 
     def _split_noise(self, noise: Tensor | None) -> tuple[Tensor | None, Tensor | None]:
+        action_noise, video_noise, _ = self._split_noise_all(noise)
+        return action_noise, video_noise
+
+    def _split_noise_all(
+        self, noise: Tensor | None
+    ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
         if noise is None:
-            return None, None  # the policy draws from its inference_seed
+            return None, None, None  # the policy draws from its inference_seed
         action_shape, video_shape = self._noise_shapes()
-        n_action = action_shape[0] * action_shape[1]
-        return noise[:, :n_action].reshape(-1, *action_shape), noise[:, n_action:].reshape(-1, *video_shape)
+        torque_shape = self._torque_noise_shape()
+        n_action = int(np.prod(action_shape))
+        n_video = int(np.prod(video_shape))
+        act = noise[:, :n_action].reshape(-1, *action_shape)
+        vid = noise[:, n_action : n_action + n_video].reshape(-1, *video_shape)
+        trq = None
+        if torque_shape is not None and noise.shape[1] >= n_action + n_video + int(np.prod(torque_shape)):
+            trq = noise[:, n_action + n_video : n_action + n_video + int(np.prod(torque_shape))].reshape(
+                -1, *torque_shape
+            )
+        return act, vid, trq
 
     # ── Action prediction ────────────────────────────────────────────────────
 
@@ -186,9 +212,11 @@ class Flux3Adapter(ProbablePolicy):
         if noise is None:
             noise = self.flow_noise_like(len(observations), self._cfg.policy.inference_seed)
         batch = self._preprocessor(self._inputs(observations, task_str, subtasks))
-        action_noise, video_noise = self._split_noise(noise)
+        action_noise, video_noise, torque_noise = self._split_noise_all(noise)
         with torch.no_grad():
-            norm = self._policy.predict_action_chunk(batch, noise=action_noise, video_noise=video_noise)
+            norm = self._policy.predict_action_chunk(
+                batch, noise=action_noise, video_noise=video_noise, torque_noise=torque_noise
+            )
         unnorm = self._postprocessor(norm)
         return unnorm.float().cpu(), norm.float().cpu()
 
@@ -198,7 +226,10 @@ class Flux3Adapter(ProbablePolicy):
         noise = None
         if generator is not None:
             action_shape, video_shape = self._noise_shapes()
+            torque_shape = self._torque_noise_shape()
             size = int(np.prod(action_shape) + np.prod(video_shape))
+            if torque_shape is not None:
+                size += int(np.prod(torque_shape))
             noise = torch.randn(1, size, generator=generator, device=generator.device)
         unnorm, norm = self._predict([obs], task_str, [subtask], noise)
         return unnorm[0], norm[0], None
@@ -247,6 +278,19 @@ class Flux3Adapter(ProbablePolicy):
             for cam in cfg.camera_order
         }
 
+    def _future_torque(self, root: str, global_idx: int) -> Tensor:
+        cfg = self._cfg.policy
+        cache_key = (str(root), int(cfg.chunk_size), int(cfg.action_dim))
+        if cache_key not in _FUTURE_TORQUES:
+            frames = windows.read_frames(root, include_velocity=False)
+            state_arr = windows.states(frames, include_velocity=False)
+            _FUTURE_TORQUES[cache_key] = windows.windows(
+                state_arr[:, -cfg.action_dim :],
+                frames,
+                range(1, cfg.chunk_size + 1),
+            )
+        return torch.as_tensor(_FUTURE_TORQUES[cache_key][int(global_idx)])[None]
+
     @torch.no_grad()
     def training_losses(
         self,
@@ -285,6 +329,12 @@ class Flux3Adapter(ProbablePolicy):
                 else inputs[camera][:, -1:].expand(-1, n_future, -1, -1, -1)
             )
             inputs[camera] = torch.cat([inputs[camera], fut], dim=1)
+        if getattr(cfg, "predict_torque", False):
+            if root:
+                inputs[FUTURE_TORQUE] = self._future_torque(str(root), int(frame["global_idx"]))
+            else:
+                cur_trq = inputs[OBS_STATE][:, -1:, -self.action_dim :]
+                inputs[FUTURE_TORQUE] = cur_trq.expand(-1, self.chunk_size, -1).contiguous()
 
         batch = self._preprocessor(inputs)
         cams = self._policy._cameras(batch)
@@ -299,6 +349,11 @@ class Flux3Adapter(ProbablePolicy):
             state.to(self._device),
             past_actions.to(self._device) if past_actions is not None else None,
             actions_1,
+        )
+        torque_1 = (
+            packing.pack_torque_targets(cfg, batch[FUTURE_TORQUE].float().to(self._device))
+            if getattr(cfg, "predict_torque", False)
+            else None
         )
         caption = self._policy._captions(batch, 1, training=False)[0]
         ctx_1 = self._policy._context(caption, self._device)[0]
@@ -329,6 +384,11 @@ class Flux3Adapter(ProbablePolicy):
 
         video_k = {key: val.expand(k, *val.shape[1:]).contiguous() for key, val in video_1.items()}
         action_k = {key: val.expand(k, *val.shape[1:]).contiguous() for key, val in action_1.items()}
+        torque_k = (
+            {key: val.expand(k, *val.shape[1:]).contiguous() for key, val in torque_1.items()}
+            if torque_1 is not None
+            else None
+        )
         text_k = packing.pack_text(ctx_1.expand(k, *ctx_1.shape[1:]).contiguous(), VEC_DIM)
 
         kwargs, targets = packing.build_forward_kwargs(
@@ -340,6 +400,7 @@ class Flux3Adapter(ProbablePolicy):
             rng,
             action_timesteps=action_t,
             conditioning_noise_max=cfg.conditioning_noise_max if dropout else 0.0,
+            torque=torque_k,
         )
         if getattr(cfg, "use_wrist_depth", False):
             depth_1 = self._policy._depth_conditioning(batch, [0], self._device, apply_dropout=dropout)
@@ -359,16 +420,20 @@ class Flux3Adapter(ProbablePolicy):
             cfg.video_loss_weight,
             reduction=cfg.loss_reduction,
             channel_weights=cfg.action_channel_weights,
+            torque_weight=getattr(cfg, "torque_loss_weight", 0.0),
+            torque_channel_weights=getattr(cfg, "torque_channel_weights", None),
         )
         loss_total = float(losses["loss"].item())
         action_mse = float(sq_err.mean().item())
         video_mse = float(losses["video_mse"].item())
+        torque_mse = float(losses["torque_mse"].item()) if "torque_mse" in losses else None
 
         return {
             "loss_total": loss_total,
             "loss_flow": loss_total,
             "loss_flow_joint": action_mse,
             "loss_video_flow": video_mse,
+            "loss_torque_flow": torque_mse,
             "loss_hand_joint": None,
             "loss_hand_pose": None,
             "loss_hand_fk": None,
@@ -400,6 +465,11 @@ class Flux3Adapter(ProbablePolicy):
         if "x_depth_cond" in kwargs:
             n_d = kwargs["x_depth_cond"].shape[1]
             layout["depth_cond"] = (start, start + n_d)
+            start += n_d
+        if "x_torque" in kwargs:
+            n_t = kwargs["x_torque"].shape[1]
+            layout["torque"] = (start, start + n_t)
+            start += n_t
         return layout
 
     def _run_pass(self, batch: dict, step: int, noise: Tensor, attach) -> None:
@@ -428,10 +498,12 @@ class Flux3Adapter(ProbablePolicy):
 
         hooks.append(dit.register_forward_pre_hook(before, with_kwargs=True))
         hooks.append(dit.register_forward_hook(after, with_kwargs=True))
-        action_noise, video_noise = self._split_noise(noise)
+        action_noise, video_noise, torque_noise = self._split_noise_all(noise)
         try:
             with torch.no_grad():
-                self._policy.predict_action_chunk(batch, noise=action_noise, video_noise=video_noise)
+                self._policy.predict_action_chunk(
+                    batch, noise=action_noise, video_noise=video_noise, torque_noise=torque_noise
+                )
         except _PassDone:
             pass
         finally:
@@ -597,6 +669,8 @@ class Flux3Adapter(ProbablePolicy):
             "future_video": list(range(*spans["video"])),
             "action": list(range(first, last)),
         }
+        if "torque" in spans:
+            columns["future_torque"] = list(range(*spans["torque"]))
         cond_base = spans[f"{modality}_cond"][0]
         if getattr(cfg, "split_state_tokens", False):
             g = cfg.split_state_groups
@@ -636,6 +710,7 @@ class Flux3Adapter(ProbablePolicy):
             "video_cond": "snapshots",
             f"{modality}_cond": "state",
             "depth_cond": "depth",
+            "torque": "future_torque",
         }
         return AttentionCaptureResult(
             cross_attn_by_layer=attention,

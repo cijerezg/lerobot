@@ -3,29 +3,29 @@
  "tier": "lego",
  "task": "build on the green board",
  "eval_subtasks": [
-  "approach white 2x6 along long side",
-  "grasp white 2x6 along long side",
-  "move white 2x6 to (1, 2)-(2, 7)",
-  "release white 2x6",
+  "approach white 2x6 west of the green board with narrow grip",
+  "grasp white 2x6 west of the green board with narrow grip",
+  "move white 2x6 oriented north-south to 1 north, 2 east from southwest corner of the green board",
+  "release white 2x6 oriented north-south at 1 north, 2 east from southwest corner of the green board",
   "push in white 2x6",
   "return home"
  ],
- "note": "white 2x6 west of horizontal green board (yaw -90) -> (1, 2)-(2, 7)",
+ "note": "white 2x6 west of horizontal green board (+90) -> north-south (12, 1)-(13, 6)",
  "generator": "scripts/sim_builders/lego/build_lego_layouts.py",
  "objects": {
   "lego_board": {
    "xy": [
-    0.36,
-    0.04
+    0.38,
+    0.02
    ],
-   "yaw_deg": -90
+   "yaw_deg": 90
   },
   "lego_white_2x6": {
    "xy": [
     0.38,
-    -0.14
+    -0.13
    ],
-   "yaw_deg": 20
+   "yaw_deg": -12
   }
  },
  "placements": [
@@ -33,16 +33,16 @@
    "body": "lego_white_2x6",
    "piece": "white 2x6",
    "span": [
+    12,
     1,
-    2,
-    2,
-    7
+    13,
+    6
    ],
    "open_xy": null,
    "layer": 1,
    "on_top_of": null,
-   "location": null,
-   "grasp_side": "long"
+   "location": "west of the green board",
+   "grasp_side": "narrow"
   }
  ],
  "checks": {
@@ -63,26 +63,26 @@
     "body": "lego_white_2x6",
     "piece": "white 2x6",
     "span": [
+     12,
      1,
-     2,
-     2,
-     7
+     13,
+     6
     ],
     "layer": 1,
-    "lift_mm": 68.2,
+    "lift_mm": 68.3,
     "hold_force_N": 10.0,
     "rel_mm": [
-     47.97,
-     -8.31,
+     -39.95,
+     0.35,
      8.0
     ],
     "goal_mm": [
-     48.0,
-     -8.0,
+     -40.0,
+     0.0,
      8.0
     ],
     "seat_z_mm": -0.0,
-    "grid_err_mm": 0.31,
+    "grid_err_mm": 0.36,
     "board_moved_mm": 0.0
    }
   ],
@@ -105,7 +105,7 @@
      "why": "stage approach"
     },
     {
-     "t": 2.74,
+     "t": 2.8,
      "cursor": 1,
      "stage": "contact",
      "reward": 0.2,
@@ -173,11 +173,11 @@
    "drops": 0,
    "raw": {
     "level": 6,
-    "d_finger_surface_m": 0.0994,
+    "d_finger_surface_m": 0.0993,
     "contact": false,
     "pinched": false,
     "lift_m": 0.0032,
-    "xy_err_mm": 0.31,
+    "xy_err_mm": 0.36,
     "seat_dz_mm": -0.0,
     "yaw_err_deg": 0.0,
     "upright": 1.0,
@@ -188,28 +188,28 @@
     "drop": null,
     "off_desk": false,
     "board_moved_m": 0.0,
-    "displaced_m": 0.135
+    "displaced_m": 0.11
    }
   },
   "rl": {
-   "ret": 4.7092,
-   "return_per_obj": 4.7092,
-   "rate_per_s": 0.3971,
+   "ret": 4.6616,
+   "return_per_obj": 4.6616,
+   "rate_per_s": 0.3931,
    "time": 0.0,
-   "reach": -0.8372,
-   "bonus": 5.5464,
-   "contact": 0.87,
-   "lift": 1.4817,
-   "move": 1.1948,
+   "reach": -0.828,
+   "bonus": 5.4896,
+   "contact": 0.8675,
+   "lift": 1.4583,
+   "move": 1.1638,
    "place": 2.0,
-   "progress": 4.7092,
-   "progress_per_obj": 4.7092,
-   "cost": -0.8372,
-   "cost_per_s": -0.0706,
+   "progress": 4.6616,
+   "progress_per_obj": 4.6616,
+   "cost": -0.828,
+   "cost_per_s": -0.0698,
    "torque": 0.0,
    "table": 0.0,
    "drop": 0.0,
-   "potential0": 0.034,
+   "potential0": 0.0353,
    "end_potential": 2.1,
    "peak_potential": 2.1,
    "n_objects": 1,
@@ -218,16 +218,16 @@
    "drops": 0,
    "off_desk": false,
    "seconds": 11.86,
-   "min_d_tip_cm": 0.24,
-   "mean_d_tip_cm": 3.89,
-   "end_d_tip_cm": 3.21,
-   "contact_s": 5.5,
+   "min_d_tip_cm": 0.25,
+   "mean_d_tip_cm": 3.85,
+   "end_d_tip_cm": 3.03,
+   "contact_s": 5.47,
    "lifted_s": 3.73,
-   "max_lift_cm": 6.98,
+   "max_lift_cm": 6.94,
    "min_d_goal_cm": 0.0,
    "max_table_n": 0.0,
    "table_contact_s": 0,
-   "max_torque_x_threshold": 0.54,
+   "max_torque_x_threshold": 0.6,
    "success": true
   }
  }

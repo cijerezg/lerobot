@@ -41,6 +41,7 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
+from ..torque_head import build_torque_head
 from ..utils import default_dtype
 from ..wrist_depth import build_wrist_depth_module
 from .packing import VEC_DIM
@@ -78,6 +79,7 @@ def action_dit_params(
     conditioning_channels: int | None = None,
     depth_cond_in_dim: int | None = None,
     depth_cond_mode: str = "legacy",
+    torque_in_dim: int | None = None,
     split_cond_groups: int = 1,
 ) -> JointSingleSeqParams:
     """``base`` plus the ``<modality>`` and ``<modality>_cond`` content streams."""
@@ -96,6 +98,7 @@ def action_dit_params(
         sequence=sequence,
         depth_cond_in_dim=depth_cond_in_dim,
         depth_cond_mode=depth_cond_mode,
+        torque_in_dim=torque_in_dim,
         split_cond_groups=split_map,
     )
     if attn_mode is not None:
@@ -139,10 +142,14 @@ def detect_content_streams(ckpt_path: str) -> list[str]:
     return found
 
 
-def fresh_module_names(modality: str, *, has_depth_head: bool = False) -> list[str]:
+def fresh_module_names(
+    modality: str, *, has_depth_head: bool = False, has_torque_head: bool = False
+) -> list[str]:
     names = [f"{kind}.{m}" for kind in HEAD_KINDS for m in (modality, f"{modality}_cond")]
     if has_depth_head:
         names.append("depth_head")
+    if has_torque_head:
+        names.append("torque_head")
     return names
 
 
@@ -241,6 +248,28 @@ def calibrate_depth_head_modulation(model: JointSingleSeq) -> None:
     model.depth_head.mod.copy_(torch.cat(mod0, dim=0).squeeze(1).to(dt))
 
 
+def fresh_torque_head_state_dict(
+    in_dim: int,
+    hidden_size: int,
+    *,
+    num_heads: int = 24,
+    seed: int = 0,
+) -> dict[str, torch.Tensor]:
+    """Fresh state dict for ``torque_head`` (2-block RoPE stem, small-gain output proj, zero final layer)."""
+    head = build_torque_head(in_dim, hidden_size, num_heads=num_heads, seed=seed)
+    return {f"torque_head.{k}": v for k, v in head.state_dict().items()}
+
+
+@torch.no_grad()
+def calibrate_torque_head_modulation(model: JointSingleSeq, modality: str) -> None:
+    """Initialize ``torque_head.single_mod`` from ``single_stream_modulations[modality]`` across flow timesteps."""
+    if model.torque_head is None or modality not in model.single_stream_modulations:
+        return
+    src = model.single_stream_modulations[modality].lin.weight
+    dst = model.torque_head.single_mod.lin.weight
+    dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+
+
 def missing_shared_keys(model: nn.Module, sd: dict[str, torch.Tensor], modality: str) -> list[str]:
     pat = re.compile(rf"^({'|'.join(SHARED_KINDS)})\.({re.escape(modality)}|{re.escape(modality)}_cond)\.")
     return [k for k in model.state_dict() if pat.match(k) and k not in sd]
@@ -263,14 +292,19 @@ def load_action_checkpoint(
     """
     dtype = next(model.parameters()).dtype
     has_depth = model.depth_head is not None
+    has_torque = model.torque_head is not None
     # Filter before materializing tensors, so full checkpoints do not allocate the unused streams.
     with safe_open(ckpt_path, framework="pt", device="cpu") as f:
         sd = {k: f.get_tensor(k) for k in f.keys() if not unused_content_key(k, model.in_channels)}  # noqa: SIM118
     if not has_depth:
         sd = {k: v for k, v in sd.items() if not k.startswith("depth_head.")}
+    if not has_torque:
+        sd = {k: v for k, v in sd.items() if not k.startswith("torque_head.")}
     sd = remap_shared_action_keys(sd, modality)
     expected = model.state_dict()
-    fresh_prefixes = tuple(n + "." for n in fresh_module_names(modality, has_depth_head=has_depth))
+    fresh_prefixes = tuple(
+        n + "." for n in fresh_module_names(modality, has_depth_head=has_depth, has_torque_head=has_torque)
+    )
     if strict_heads:
         missing_heads = [k for k in expected if k.startswith(fresh_prefixes) and k not in sd]
         if missing_heads:
@@ -286,6 +320,7 @@ def load_action_checkpoint(
         raise ValueError(f"checkpoint has unexpected keys, e.g. {sorted(unexpected)[:6]}")
     fresh_missing = [k for k in expected.keys() - sd.keys() if k.startswith(fresh_prefixes)]
     depth_mod_was_fresh = "depth_head.mod" in fresh_missing
+    torque_mod_was_fresh = "torque_head.single_mod.lin.weight" in fresh_missing
     if fresh_missing:
         emb = model.emb_in[modality].weight
         emb_cond_mod = model.emb_in[f"{modality}_cond"]
@@ -304,10 +339,21 @@ def load_action_checkpoint(
                     seed=head_seed + 1,
                 )
             )
+        if has_torque and model.torque_head is not None:
+            fresh.update(
+                fresh_torque_head_state_dict(
+                    model.torque_head.in_dim,
+                    emb.shape[0],
+                    num_heads=model.params.num_heads,
+                    seed=head_seed + 2,
+                )
+            )
         sd.update({k: fresh[k] for k in fresh_missing})
     model.load_state_dict({k: v.to(dtype) for k, v in sd.items()}, strict=True)
     if depth_mod_was_fresh:
         calibrate_depth_head_modulation(model)
+    if torque_mod_was_fresh:
+        calibrate_torque_head_modulation(model, modality)
 
 
 def build_action_dit(
@@ -335,5 +381,9 @@ def build_action_dit(
 
 def head_parameter_names(model: nn.Module, modality: str) -> set[str]:
     """Parameters of the fresh embodiment heads (the 5x learning-rate group)."""
-    prefixes = tuple(n + "." for n in fresh_module_names(modality))
+    has_depth = getattr(model, "depth_head", None) is not None
+    has_torque = getattr(model, "torque_head", None) is not None
+    prefixes = tuple(
+        n + "." for n in fresh_module_names(modality, has_depth_head=has_depth, has_torque_head=has_torque)
+    )
     return {n for n, _ in model.named_parameters() if n.startswith(prefixes)}

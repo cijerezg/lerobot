@@ -3,9 +3,9 @@
  "tier": "lego_hold",
  "task": "build on the green board",
  "eval_subtasks": [
-  "move light blue 2x2 to (12, 3)-(13, 4) on top of brown 2x2"
+  "move light blue 2x2 stacked to 0 north, 0 west from southeast corner of brown 2x2"
  ],
- "note": "RIGHT onto brown 2x2  [counterfactual to #13]",
+ "note": "EAST onto brown 2x2  [counterfactual to #13]",
  "generator": "scripts/sim_builders/lego/build_lego_held.py",
  "objects": {
   "lego_board": {
@@ -17,10 +17,10 @@
   },
   "lego_light_blue_2x2": {
    "xy": [
-    0.275,
-    0.0
+    0.265,
+    -0.0
    ],
-   "z": 0.053
+   "z": 0.023
   },
   "lego_dist_white_2x2": {
    "xy": [
@@ -39,35 +39,35 @@
  },
  "start": {
   "hold_xy": [
-   0.275,
+   0.31,
    0.0
   ],
-  "hold_z_m": 0.052,
+  "hold_z_m": 0.054,
   "start_deg": [
+   0.0,
+   -99.24,
+   -70.84,
+   58.17,
    -0.0,
-   -92.12,
-   -61.96,
-   56.4,
-   -0.0,
-   90.0,
+   0.0,
    0.0
   ],
   "start_qpos_deg": [
    -0.0,
-   -92.12,
-   -61.96,
-   56.4,
-   -0.0,
-   90.0,
+   -92.93,
+   -55.24,
+   48.88,
+   0.0,
+   0.0,
    -81.82
   ],
-  "slip_mm": 0.24,
+  "slip_mm": 0.32,
   "max_base_moved_mm": 0.0,
-  "start_xy_err_mm": 121.7
+  "start_xy_err_mm": 89.1
  },
  "scripted_check": {
   "end_reward": 1.0,
-  "min_xy_err_mm": 0.0,
+  "min_xy_err_mm": 0.1,
   "dropped": false
  }
 }

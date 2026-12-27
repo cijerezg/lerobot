@@ -5,25 +5,25 @@
  "eval_subtasks": [
   "approach white 2x2 west of the green board",
   "grasp white 2x2 west of the green board",
-  "move white 2x2 to (6, 3)-(7, 4)",
-  "release white 2x2",
+  "move white 2x2 to 3 north, 7 east from southwest corner of the green board",
+  "release white 2x2 at 3 north, 7 east from southwest corner of the green board",
   "push in white 2x2",
   "approach white 2x2 east of the green board",
   "grasp white 2x2 east of the green board",
-  "move white 2x2 to (6, 3)-(7, 4) on top of white 2x2",
-  "release white 2x2",
+  "move white 2x2 stacked to 0 north, 0 west from southeast corner of white 2x2",
+  "release white 2x2 stacked at 0 north, 0 west from southeast corner of white 2x2",
   "push in white 2x2",
   "return home"
  ],
- "note": "two duplicate white 2x2 bricks (west then east of green board) stacked at (6, 3)-(7, 4)",
+ "note": "two duplicate white 2x2 bricks (west then east of green board) stacked at (7, 3)-(8, 4)",
  "generator": "scripts/sim_builders/lego/build_lego_layouts.py",
  "objects": {
   "lego_board": {
    "xy": [
-    0.37,
+    0.38,
     0.0
    ],
-   "yaw_deg": 0
+   "yaw_deg": 90
   },
   "lego_white_2x2": {
    "xy": [
@@ -45,9 +45,9 @@
    "body": "lego_white_2x2",
    "piece": "white 2x2",
    "span": [
-    6,
-    3,
     7,
+    3,
+    8,
     4
    ],
    "open_xy": null,
@@ -60,9 +60,9 @@
    "body": "lego_white_2x2_2",
    "piece": "white 2x2",
    "span": [
-    6,
-    3,
     7,
+    3,
+    8,
     4
    ],
    "open_xy": null,
@@ -92,47 +92,47 @@
     "body": "lego_white_2x2",
     "piece": "white 2x2",
     "span": [
-     6,
-     3,
      7,
+     3,
+     8,
      4
     ],
     "layer": 1,
     "lift_mm": 68.3,
     "hold_force_N": 10.0,
     "rel_mm": [
-     7.67,
-     -0.11,
+     0.02,
+     0.22,
      8.0
     ],
     "goal_mm": [
-     8.0,
+     0.0,
      0.0,
      8.0
     ],
     "seat_z_mm": -0.0,
-    "grid_err_mm": 0.35,
+    "grid_err_mm": 0.22,
     "board_moved_mm": 0.0
    },
    {
     "body": "lego_white_2x2_2",
     "piece": "white 2x2",
     "span": [
-     6,
-     3,
      7,
+     3,
+     8,
      4
     ],
     "layer": 2,
-    "lift_mm": 68.4,
+    "lift_mm": 68.3,
     "hold_force_N": 10.0,
     "rel_mm": [
-     7.88,
-     -0.01,
+     -0.11,
+     0.06,
      17.6
     ],
     "goal_mm": [
-     8.0,
+     0.0,
      0.0,
      17.6
     ],
@@ -181,14 +181,14 @@
      "why": "stage lego_white_2x2_lifted"
     },
     {
-     "t": 5.42,
+     "t": 5.38,
      "cursor": 2,
      "stage": "lego_white_2x2_at_target",
      "reward": 0.3,
      "why": "reached lego_white_2x2_at_target"
     },
     {
-     "t": 5.42,
+     "t": 5.38,
      "cursor": 3,
      "stage": "lego_white_2x2_at_target",
      "reward": 0.3,
@@ -304,9 +304,9 @@
    "objects": {
     "lego_white_2x2": {
      "span": [
-      6,
-      3,
       7,
+      3,
+      8,
       4
      ],
      "layer": 1,
@@ -321,9 +321,9 @@
       "contact": false,
       "pinched": false,
       "lift_m": 0.0032,
-      "xy_err_mm": 0.35,
+      "xy_err_mm": 0.22,
       "seat_dz_mm": -0.0,
-      "yaw_err_deg": 0.4,
+      "yaw_err_deg": 0.7,
       "upright": 1.0,
       "on_studs": true,
       "currently_seated": true,
@@ -332,14 +332,14 @@
       "drop": null,
       "off_desk": false,
       "board_moved_m": 0.0,
-      "displaced_m": 0.1199
+      "displaced_m": 0.12
      }
     },
     "lego_white_2x2_2": {
      "span": [
-      6,
-      3,
       7,
+      3,
+      8,
       4
      ],
      "layer": 2,
@@ -356,7 +356,7 @@
       "lift_m": 0.0128,
       "xy_err_mm": 0.12,
       "seat_dz_mm": -0.0,
-      "yaw_err_deg": 0.2,
+      "yaw_err_deg": 0.4,
       "upright": 1.0,
       "on_studs": true,
       "currently_seated": true,
@@ -365,7 +365,7 @@
       "drop": null,
       "off_desk": false,
       "board_moved_m": 0.0,
-      "displaced_m": 0.12
+      "displaced_m": 0.1201
      }
     }
    },
@@ -373,20 +373,20 @@
    "drops": 0
   },
   "rl": {
-   "ret": 9.8279,
-   "return_per_obj": 4.9139,
-   "rate_per_s": 0.4456,
+   "ret": 9.8321,
+   "return_per_obj": 4.9161,
+   "rate_per_s": 0.4458,
    "time": 0.0,
-   "reach": -2.0209,
-   "bonus": 11.8488,
+   "reach": -2.0233,
+   "bonus": 11.8554,
    "contact": 1.7775,
    "lift": 3.3017,
-   "move": 2.7696,
+   "move": 2.7762,
    "place": 4.0,
-   "progress": 9.8279,
-   "progress_per_obj": 4.9139,
-   "cost": -2.0209,
-   "cost_per_s": -0.0916,
+   "progress": 9.8321,
+   "progress_per_obj": 4.9161,
+   "cost": -2.0233,
+   "cost_per_s": -0.0917,
    "torque": 0.0,
    "table": 0.0,
    "drop": 0.0,
@@ -399,8 +399,8 @@
    "drops": 0,
    "off_desk": false,
    "seconds": 22.05,
-   "min_d_tip_cm": 0.15,
-   "mean_d_tip_cm": 4.2,
+   "min_d_tip_cm": 0.16,
+   "mean_d_tip_cm": 4.21,
    "end_d_tip_cm": 2.84,
    "contact_s": 10.9,
    "lifted_s": 8.23,

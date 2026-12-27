@@ -13,6 +13,7 @@ import torchvision.transforms.functional as F_vision
 from torch import nn
 
 from lerobot.policies.flux3 import Flux3Policy, make_flux3_pre_post_processors
+from lerobot.policies.flux3.torque_head import FUTURE_TORQUE
 from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_FRAMES, WRIST_DEPTH_GRID, wrist_depth_observation_key
 from lerobot.rl.flux3 import windows
 from lerobot.rl.flux3.inference import COMMAND_HISTORY, Flux3RuntimePolicy, chunk_postprocessor, state_window
@@ -36,6 +37,7 @@ from lerobot.utils.transition import move_transition_to_device
 # Buffer columns of one frame's training window.
 STATE_WINDOW = "flux3_state_window"  # [n_obs_steps, 14 or 21]
 COMMAND_WINDOW = "flux3_command_window"  # [n_obs_steps + chunk_size, 7], absolute commands
+TORQUE_WINDOW = "flux3_torque_window"  # [chunk_size, 7], future smoothed motor torque (t+1 .. t+chunk_size)
 MISTAKE = "flux3_mistake"
 SPEED = "flux3_speed"
 QUALITY_HIGH = "flux3_quality_high"
@@ -126,9 +128,8 @@ class Flux3Trainer(Trainer):
             raise ValueError(
                 f"{root}: {int((subtask < 0).sum())} frames without a subtask, {int((speed < 0).sum())} without a speed level"
             )
-        state_window_arr = windows.windows(
-            windows.states(frames, include_velocity=inc_vel), frames, policy_cfg.obs_offsets
-        )
+        state_arr = windows.states(frames, include_velocity=inc_vel)
+        state_window_arr = windows.windows(state_arr, frames, policy_cfg.obs_offsets)
         command_window = windows.windows(
             np.stack(frames[ACTION]).astype(np.float32),
             frames,
@@ -137,6 +138,13 @@ class Flux3Trainer(Trainer):
         mistake_arr = windows.mistakes(root, n)
         _install_buffer_column(buffer, STATE_WINDOW, torch.as_tensor(state_window_arr), fill_value=0)
         _install_buffer_column(buffer, COMMAND_WINDOW, torch.as_tensor(command_window), fill_value=0)
+        if getattr(policy_cfg, "predict_torque", False):
+            torque_window_arr = windows.windows(
+                state_arr[:, -policy_cfg.action_dim :],
+                frames,
+                range(1, policy_cfg.chunk_size + 1),
+            )
+            _install_buffer_column(buffer, TORQUE_WINDOW, torch.as_tensor(torque_window_arr), fill_value=0)
         _install_buffer_column(buffer, MISTAKE, torch.as_tensor(mistake_arr), fill_value=False)
         _install_buffer_column(buffer, SPEED, torch.as_tensor(speed))
 
@@ -222,7 +230,11 @@ class Flux3Trainer(Trainer):
                     )
         # the future frames the video target keeps: +1, +1 + stride, ...
         future = [1 + k for k in range(0, policy_cfg.chunk_size, policy_cfg.future_video_stride)]
-        buffer.configure_future_images(future, policy_cfg.camera_order)
+        buffer.configure_future_images(future, policy_cfg.camera_order, require_valid=True)
+        if not getattr(getattr(cfg, "diverse", None), "enabled", False):
+            # Stage async prefetch in CPU RAM without unused next_state frames; update_actor transfers one micro-batch at a time.
+            buffer.device = "cpu"
+            buffer.include_next_state = False
 
     def build_training_batch(
         self, raw_batch: dict, observations: dict, actions, advantage, preprocessor, dataset, cfg
@@ -260,6 +272,8 @@ class Flux3Trainer(Trainer):
             OBS_STATE: info[STATE_WINDOW],
             ACTION: info[COMMAND_WINDOW],
         }
+        if getattr(cfg.policy, "predict_torque", False):
+            batch[FUTURE_TORQUE] = info[TORQUE_WINDOW]
         for camera in cfg.policy.camera_order:
             # the observations oldest first, then the future frames: [B, T, 3, H, W] in [0, 1]
             video = torch.cat(
@@ -288,11 +302,13 @@ class Flux3Trainer(Trainer):
         return batch
 
     def actor_forward(self, policy: nn.Module, batch: dict, advantage, cfg) -> dict[str, Any]:
-        loss, metrics = policy.forward(batch)
+        try:
+            loss, metrics = policy.forward(batch, release_cameras=True)
+        except TypeError:
+            loss, metrics = policy.forward(batch)
         return {"loss_actor": loss, **metrics}
 
-    def _warm_and_offload_text_encoder(self, raw_policy: Flux3Policy, dataset, device, cfg) -> None:
-        target_dev = torch.device(device)
+    def _collect_warm_captions(self, dataset, cfg) -> list[str]:
         tasks = sorted(set(_idx_to_task_name(dataset).values()) | {str(cfg.policy.task)})
         inc_qual = bool(getattr(cfg.policy, "caption_include_quality", False))
         inc_spd = bool(getattr(cfg.policy, "caption_include_speed", True))
@@ -350,11 +366,33 @@ class Flux3Trainer(Trainer):
                                             motion=mo,
                                         )
                                     )
-        for cap in sorted(captions):
-            raw_policy._context(cap, target_dev)
+        return sorted(captions)
+
+    def warm_training_policy(
+        self, raw_policy: Flux3Policy, dataset, device, cfg, *, offload_now: bool = True
+    ) -> None:
+        target_dev = torch.device(device)
+        if getattr(cfg.policy, "compile_training", False) and target_dev.type == "cuda":
+            raw_policy.enable_training_compile()
+        if getattr(cfg.policy, "offload_text_encoder", False) and not raw_policy.frozen.text_encoder_offloaded:
+            captions = self._collect_warm_captions(dataset, cfg)
+            raw_policy.warm_text_contexts(captions, target_dev)
+            if offload_now:
+                raw_policy.offload_text_encoder()
+            stem_note = " (3072-wide frozen text stem)" if raw_policy._prestem_ctx_cache else ""
+            off_note = " and offloaded text encoder/stem to CPU" if offload_now else ""
+            logging.info(
+                f"[FLUX3] Pre-warmed {len(captions)} captions on {target_dev}{stem_note}{off_note}"
+            )
+
+    def _warm_and_offload_text_encoder(self, raw_policy: Flux3Policy, dataset, device, cfg) -> None:
+        target_dev = torch.device(device)
+        captions = self._collect_warm_captions(dataset, cfg)
+        raw_policy.warm_text_contexts(captions, target_dev)
         raw_policy.offload_text_encoder()
+        stem_note = " + frozen text stem" if raw_policy._text_stem_offloaded else ""
         logging.info(
-            f"[FLUX3] Pre-warmed {len(captions)} captions on {target_dev} and offloaded text_encoder to CPU"
+            f"[FLUX3] Pre-warmed {len(captions)} captions on {target_dev} and offloaded text_encoder{stem_note} to CPU"
         )
 
     def update_actor(
@@ -388,7 +426,7 @@ class Flux3Trainer(Trainer):
             runtime.backward(out["loss_actor"] / steps)
             totals["loss_actor"] += out.pop("loss_actor").item() / steps
             for key in out:
-                totals[key] += float(out[key]) / steps
+                totals[key] = totals.get(key, 0.0) + float(out[key]) / steps
         params = [p for p in runtime.unwrap_model(policy).parameters() if p.requires_grad]
         totals["actor_grad_norm"] = runtime.clip_grad_norm_(params, cfg.policy.optimizer_grad_clip_norm).item()
         optimizer.step()
@@ -401,6 +439,8 @@ class Flux3Trainer(Trainer):
         "val_action_mse",
         "video_mse",
         "val_video_mse",
+        "torque_mse",
+        "val_torque_mse",
         "val_swap_image",
         "val_swap_depth",
         "val_swap_state",

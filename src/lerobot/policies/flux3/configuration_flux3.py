@@ -156,6 +156,9 @@ class Flux3Config(PreTrainedConfig):
     conditioning_noise_max: float = 0.2
     loss_reduction: str = "modalities"
     action_channel_weights: list[float] | None = None
+    predict_torque: bool = False
+    torque_loss_weight: float = 0.2
+    torque_channel_weights: list[float] | None = None
     gradient_checkpointing: bool = True
     n_obs_steps: int = 1
     chunk_size: int = 32
@@ -208,6 +211,7 @@ class Flux3Config(PreTrainedConfig):
     pretrained_revision: str | None = None
     trust_remote_code: bool = False
     compile_model: bool = False
+    compile_training: bool = False  # per-block DiT + static VideoVAE encoder torch.compile during CUDA training
 
     # --- sampling ---
     sampler: str = "cosmos_unipc"
@@ -379,10 +383,14 @@ class Flux3Config(PreTrainedConfig):
             or self.camera_snapshot_offsets_frames is not None
             or self.future_cameras is not None
             or self.split_state_tokens
+            or self.predict_torque
         ):
             raise ValueError(
-                "obs_offsets_frames, camera_snapshot_offsets_frames, future_cameras, and split_state_tokens require history conditioning"
+                "obs_offsets_frames, camera_snapshot_offsets_frames, future_cameras, split_state_tokens, "
+                "and predict_torque require history conditioning"
             )
+        if not math.isfinite(self.torque_loss_weight) or self.torque_loss_weight < 0.0:
+            raise ValueError(f"torque_loss_weight must be non-negative and finite, got {self.torque_loss_weight}")
         if self.split_state_tokens and self.condition_on_past_actions:
             raise ValueError("split_state_tokens cannot be combined with condition_on_past_actions")
         if self.conditioning == "frame" and self.n_obs_steps != 1:
@@ -545,6 +553,16 @@ class Flux3Config(PreTrainedConfig):
             or any(not math.isfinite(w) or w <= 0 for w in self.action_channel_weights)
         ):
             raise ValueError("action_channel_weights must contain one positive finite weight per action")
+        if self.torque_channel_weights is not None and (
+            len(self.torque_channel_weights) != self.action_dim
+            or any(not math.isfinite(w) or w <= 0 for w in self.torque_channel_weights)
+        ):
+            raise ValueError("torque_channel_weights must contain one positive finite weight per motor")
+        if self.predict_torque and state_dim < 2 * self.action_dim:
+            raise ValueError(
+                f"predict_torque=True requires state_dim >= 2 * action_dim so state carries motor torque quantiles, "
+                f"got state_dim={state_dim}, action_dim={self.action_dim}"
+            )
         if self.normalization_stats is not None:
             for stream in ("action", "state"):
                 stats = self.normalization_stats.get(stream, {})
@@ -630,6 +648,10 @@ class Flux3Config(PreTrainedConfig):
             if self.use_wrist_depth
             else None
         )
+
+    @property
+    def torque_in_dim(self) -> int | None:
+        return self.action_dim if self.predict_torque else None
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(

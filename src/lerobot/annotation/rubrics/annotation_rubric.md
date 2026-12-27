@@ -60,39 +60,71 @@ every episode (list below; a new object or place gets a new line there).
   episode ends when its last useful step is done.
 - The task string stays the operator's short goal ("tidy up the table", or "build on the green board" for Lego).
 
-### 2.1 Lego board assembly (`build on the green board`, revised 2026-12-19)
+### 2.1 Lego board assembly (`build on the green board`, revised 2026-12-25)
 
-- **Board coordinate system (`8 x 16` green baseplate):**
-  - One yellow `2x2` L-corner piece (3 studs) is glued to a corner of the green board. **`(0, 0)`** is the outermost corner stud *under* that yellow piece, **`x ∈ 0..15`** runs along the **long 16-stud edge** away from `(0, 0)`, and **`y ∈ 0..7`** runs along the **short 8-stud edge** away from `(0, 0)` (so the glued yellow L-piece itself covers `(0, 0)`, `(1, 0)` and `(0, 1)`).
-  - Verify stud coordinates against the piece size: a `WxL` brick placed axis-aligned covers `(x1, y1)-(x2, y2)` with `x1 <= x2`, `y1 <= y2`, and `{x2 - x1 + 1, y2 - y1 + 1} == {W, L}`.
-  - **Edge overhangs:** If a brick lands partially overhanging the baseplate edge by 1–2 studs while overlapping the board, write its true grid coordinates (e.g. `y1 = -1` or `x2 = 16`) so `{x2 - x1 + 1, y2 - y1 + 1} == {W, L}` still holds. Its sub-episode `outcome` is `"success"` if the in-bounds studs interlock and the brick stays seated as part of the build, or `"mistake"` (`drop`) if it fails to interlock or falls off.
-- **Piece naming & location disambiguation:**
-  - Format `<color> <WxL>` with `W <= L`: e.g. `white 2x6`, `white 2x4`, `white 2x3`, `white 2x2`, `white 1x6`, `white 1x4`, `tan 2x4`, `tan 2x3`, `tan 2x2`, `brown 2x4`, `brown 2x2`, `light blue 2x4`, `light blue 2x2`, `green 2x4`, `green 2x2`, `yellow 2x2`, `grey 2x4`, `grey 2x3`, `grey 2x2`, `orange 2x3`, `white 2x2 corner`, `light blue 2x2 corner`, `yellow 2x2 corner`, `grey 2x2 corner`.
-  - On `approach` and `grasp`:
-    - When duplicate loose pieces of the same `<color> <WxL>` sit on the table, disambiguate relative to the green board in the fixed top-camera view using canonical single-word compass directions: `{north, south, east, west, northwest, northeast, southwest, southeast} of the green board` (`north` = upper part of top view, `south` = lower/near-robot part, `west` = left, `east` = right; never hyphenate `northwest`, `southeast`, etc.).
-    - When picking or re-picking a piece that is **already resting on the green board or assembly**, append **`on the green board`** (e.g. `approach brown 2x4 on the green board along long side`).
-    - Once grasped (`move`, `adjust`, `release`, `push in`), omit the location phrase.
-- **Grasp orientation on `approach` and `grasp`:**
-  - For rectangular bricks (`W < L`): append **`along long side`** when the two finger pads contact/run parallel to the long faces (narrow 1- or 2-stud grip span, `grip_angle` during hold typically `-5°..-48°`), or **`along short side`** when the finger pads contact the two short ends (wide 3-, 4- or 6-stud grip span, `grip_angle` during hold typically `-65°..-155°`).
-  - Omit `along ...` on symmetric `2x2` squares and `2x2 corner` pieces.
-- **Lego step sequence (per piece):**
-  1. `approach`: `approach <piece>[ <location>][ along long side | along short side]` (end of previous step to ~2.5 s before hold starts).
-  2. `grasp`: `grasp <piece>[ <location>][ along long side | along short side]` (~2.5 s before hold starts to hold starts).
-  3. `move`: `move <piece> to (x1, y1)-(x2, y2)[ open (xo, yo)][ on top of <color WxL> | second layer | third layer | fourth layer | ...]` — free-space transport from hold start until the brick arrives at its target stud neighborhood:
+All spatial directions, board corners, and brick orientations are defined in the **fixed `top` camera view** (`north` = upper part of `top` view, `south` = lower part, `west` = left, `east` = right; single-word diagonals `northwest`, `northeast`, `southwest`, `southeast`). Never use `up/down/left/right` (which collide with 3D robot-frame `motion`) and never define directions in the rotating `wrist` image frame.
+- *`top` $\leftrightarrow$ `wrist` view correspondence:* At neutral `wrist_roll ≈ 0°`, the `wrist` view is rotated **180°** relative to `top` (`north` in `top` = bottom of `wrist` toward finger bases; `south` = top of `wrist`; `west` = right of `wrist`; `east` = left of `wrist`), rotating with `wrist_roll` when the wrist turns `±90°`. Always cross-check both `top` and `wrist`.
+
+- **Piece naming, relative disambiguation & grip width (`approach` and `grasp`):**
+  - **Piece format:** `<color> <WxL>` with `W <= L`: e.g. `white 2x6`, `white 2x4`, `white 2x3`, `white 2x2`, `white 1x6`, `white 1x4`, `tan 2x4`, `tan 2x3`, `tan 2x2`, `brown 2x4`, `brown 2x2`, `light blue 2x4`, `light blue 2x2`, `green 2x4`, `green 2x2`, `yellow 2x2`, `grey 2x4`, `grey 2x3`, `grey 2x2`, `orange 2x3`, `white 2x2 corner`, `light blue 2x2 corner`, `yellow 2x2 corner`, `grey 2x2 corner`.
+  - **Always include location on `approach` and `grasp` (keep it short, clear, and unambiguous):**
+    - **Loose piece by itself / unique of its `<color> <WxL>` in that sector:** `<piece> <compass> of the green board` (e.g. `approach tan 2x4 north of the green board with narrow grip`, `approach yellow 2x2 east of the green board`).
+    - **Ambiguous / multiple candidate pieces in or near the same sector:** Reduce ambiguity concisely using **relative position to nearby visible pieces/colors** (or board proximity when no distinct neighbor sits nearby): e.g. `approach white 2x6 next to brown 2x2 east of the green board with narrow grip`, `approach tan 2x2 between white 2x4 and green 2x4 north of the green board`, `approach white 2x4 near the green board west of the green board with wide grip`.
+    - **Picking / re-picking a piece already on the green board:** Specify which board region/corner it sits on (and relative neighbor if needed): `on <compass> of the green board` (e.g. `approach brown 2x4 on northeast of the green board with narrow grip`, `approach white 2x2 on southwest of the green board`).
+    - Once grasped (`move`, `adjust`, `release`, `push in`), omit the pickup location phrase.
+  - **Grip width on `approach` and `grasp`:**
+    - For rectangular bricks (`W < L`): append **`with narrow grip`** when finger pads pinch across the narrow 1- or 2-stud width (`grip_angle` during hold typically `-5°..-50°`), or **`with wide grip`** when finger pads span across the wide 3-, 4- or 6-stud ends (`grip_angle` during hold typically `-65°..-155°`).
+    - Omit `with narrow/wide grip` on symmetric `2x2` squares and `2x2 corner` pieces.
+
+- **Dual-view visibility-first relative placement coordinates (`move`, `adjust`, `release`):**
+  - **Uniform explicit-reference rule (`from <corner> corner of <reference>`):**
+    Every placement offset explicitly names **whose** corner is the reference (`of the green board` on Layer 1, or `of [<pos> ]<support_piece>` when stacking on Layer 2+) and measures from `<corner>` of `<reference>` to the **matching `<corner>`** of the brick being placed:
+    - **On the bare baseplate (Layer 1):** `<reference>` is **`the green board`** (`northwest`, `northeast`, `southwest`, or `southeast` outer corner of the `8 x 16` green baseplate, measuring from the green baseplate's outer border even on the corner with the glued yellow `2x2` L-piece):
+      `move <piece><target_pose> to <d_ns> <south|north>, <d_ew> <west|east> from <corner> corner of the green board`
+      (and `adjust ... at ...`, `release ... at ...`). Verify `d_south + span_ns + d_north == 8` and `d_east + span_ew + d_west == 16`.
+    - **When stacking (Layer 2+):** `<reference>` is the **support brick directly underneath** (or, when bridging 2+ bricks, the primary visible support brick underneath), prefixed by **`stacked to`** (`move`) / **`stacked at`** (`adjust`, `release`, `target_coords`), disambiguating duplicate bricks of the same `<color WxL>` on the board (`west`, `middle`, `east`, `north`, `south`, etc.):
+      `move <piece><target_pose> stacked to <d_ns> <south|north>, <d_ew> <west|east> from <corner> corner of [<pos> ]<support_piece>`
+      (and `adjust <piece><target_pose> stacked at ...`, `release <piece><target_pose> stacked at ...`). Never use ordinal level/layer numbers (`second layer`).
+      - *Examples:*
+        - `brown 2x4` centered on `west white 2x6` (`1` white stud exposed at each end, `-90°` roll): `... oriented north-south stacked at 1 north, 0 west from southeast corner of west white 2x6`
+        - `brown 2x4` flush with south end of `west white 2x6` (`-90°` roll): `... oriented north-south stacked at 0 north, 0 west from southeast corner of west white 2x6`
+        - `brown 2x4` flush with north end of `west white 2x6` (`0°` roll, `2` white studs exposed on south): `... oriented north-south stacked at 2 north, 0 east from southwest corner of west white 2x6`
+        - `1-to-1` stack (`white 2x2` on `white 2x2` at `0°` roll): `... stacked at 0 north, 0 west from southeast corner of white 2x2`
+  - **Visibility-first corner choice (depend on approach & wrist pose, NOT blind shortest distance):**
+    - Pick the **closest corner of `<reference>` that remains continuously visible with an unobstructed stud-counting path in `wrist` and `top` during `move` arrival, `adjust`, and `release`** — never anchor to a corner hidden behind the black gripper jaws or covered by the arm shaft! The same target spot on the board or support brick may use different corners on different attempts if approached at different `wrist_roll` angles.
+    - Because the arm enters `top` from **`north`** and the black gripper jaws sit at the bottom of `wrist` blocking whatever lies *behind* the fingertips:
+      - **`wrist_roll ≈ 0°`** (jaws on `north`, camera looking `south`): `northwest`/`northeast` corners of `<reference>` get clipped behind the jaws $\to$ prefer **`southwest corner of <reference>`** or **`southeast corner of <reference>`**.
+      - **`wrist_roll ≈ -90°`** (jaws on `west`, camera on `east` looking `west`): `northwest`/`southwest` corners of `<reference>` are hidden behind the jaws $\to$ prefer **`southeast corner of <reference>`** (or `northeast corner of <reference>` if `top` also keeps `northeast` clear).
+      - **`wrist_roll ≈ +90°`** (jaws on `east`, camera on `west` looking `east`): `northeast`/`southeast` corners of `<reference>` are hidden behind the jaws $\to$ prefer **`southwest corner of <reference>`** (or `northwest corner of <reference>` if `top` keeps `northwest` clear).
+  - **Offset directions from `<corner> corner of <reference>`:**
+    - Measure the stud offset (`north/south` first, `east/west` second) from `<corner>` of `<reference>` to the **matching `<corner>`** of the placed brick. Stepping inward into `<reference>` uses:
+      - `from northeast corner of <reference>` $\to$ `<d_ns> south, <d_ew> west`
+      - `from northwest corner of <reference>` $\to$ `<d_ns> south, <d_ew> east`
+      - `from southeast corner of <reference>` $\to$ `<d_ns> north, <d_ew> west`
+      - `from southwest corner of <reference>` $\to$ `<d_ns> north, <d_ew> east`
+    - `0` means **flush** with that edge of `<reference>` (`0` always uses the inward compass word above, e.g. `0 north, 0 west from southeast corner of ...`).
+    - **Overhangs:** If a brick overhangs *outward* past `<corner>` of `<reference>` by 1–3 studs, step outward using the opposite compass direction with a positive integer (e.g. `0 north, 1 east from southeast corner of white 2x2` when overhanging 1 stud east of `white 2x2`, or `1 south, 3 east from southwest corner of the green board` when overhanging 1 stud south of the board). Its sub-episode `outcome` is `"success"` if in-bounds studs interlock and stay seated, or `"mistake"` (`drop`) if it fails to interlock or falls off.
+  - **Explicit target brick orientation (`move`, `adjust`, `release`):**
+    - Rectangular bricks (`W < L`): write **`oriented east-west`** (long axis horizontal in `top`) or **`oriented north-south`** (long axis vertical in `top`) right after `<piece>`.
+    - `2x2` square bricks: omit `oriented ...`.
+    - `2x2 corner` bricks (3 studs): write **`open <northwest|northeast|southwest|southeast>`** right after `<piece>`, naming which quadrant of its `2x2` footprint is the missing stud.
+
+- **Lego step sequence (per piece) — target coordinate persists across `move`, `adjust`, and `release`:**
+  Let `<target_pose>` denote `[ oriented east-west | oriented north-south | open <corner>]`, `<coords_board>` denote `<d_ns> <south|north>, <d_ew> <west|east> from <corner> corner of the green board`, and `<coords_stack>` denote `<d_ns> <south|north>, <d_ew> <west|east> from <corner> corner of [<pos> ]<support_piece>`:
+  1. `approach`: `approach <piece> <location>[ with narrow grip | with wide grip]` (end of previous step to ~2.5 s before hold starts).
+  2. `grasp`: `grasp <piece> <location>[ with narrow grip | with wide grip]` (~2.5 s before hold starts to hold starts).
+  3. `move`: `move <piece><target_pose> to <coords_board>` (Layer 1) or `move <piece><target_pose> stacked to <coords_stack>` (stacked) — free-space transport from hold start until the brick arrives at its target stud neighborhood:
      - If placed directly without sustained back-and-forth fitting (`< 1.5 s` of settling), `move` ends ~0.5–1 s before the fingers open for `release`.
-     - If the operator spends **`>= 1.5 s` moving/wiggling/sliding the held brick back and forth** at the target studs to align it cleanly, `move` ends when the brick arrives at the target stud neighborhood and `adjust <piece>` begins.
-     - For a `2x2 corner` piece (3 studs), include `open (xo, yo)` naming the empty stud of its `2x2` bounding box.
-     - When stacking above Layer 1, append `on top of <color WxL>` whenever resting cleanly within the footprint of a single brick directly below (at any layer height), or `second layer` / `third layer` / `fourth layer` / `fifth layer` / `sixth layer` when bridging across multiple bricks (or a brick + empty span) at that height.
-  4. `adjust` *(optional, pre-release and/or post-release)*: `adjust <piece>` — in-plane / lateral back-and-forth alignment of a brick **at its target spot on the board** so it fits cleanly onto the studs or flush against neighboring bricks, without lifting and carrying it elsewhere. Covers two cases:
-     - **Pre-release (`move` → `adjust` → `release`):** `>= 1.5 s` of back-and-forth wiggling, sliding, or rubbing against adjacent bricks/studs while still holding the piece at the target coordinates, ending when `grip_command` begins opening for `release`.
-     - **Post-release (`release` or `push in` → `adjust`):** lateral/side/front/back nudging, tapping, or straddling squeezes — whether with **open jaws** straddling the brick *or* with a **closed gripper (`~0°`)** pushing against the brick's front/back/left/right faces to square it up.
-  5. `release`: `release <piece>` (fingers open to leave the piece on the studs — starting ~0.5–1 s before open after a direct `move`, or at open onset after a pre-release `adjust` — until fingers clear or begin post-release `adjust` / closing for `push in`).
-  6. `push in` *(optional)*: `push in <piece>` — **top-down vertical seating**: gripper closes (typically near `0°` as a plunger) and presses **down onto the top surface** of the brick to snap it onto the studs (including multi-spot top presses along a long brick or brief rocking while pressing straight down on top), until the arm lifts away for a side `adjust`, the next `approach`, or `return home`.
-     - *`adjust` vs. `push in` with closed jaws:* Top-surface downward pressing belongs to `push in <piece>`; side/edge lateral nudging to square a crooked brick belongs to `adjust <piece>`. Split them whenever a stretch of `>= 1 s` clearly switches between side-face squaring and top-down vertical pressing; brief `< 1 s` incidental shifts during a top press stay inside `push in`.
-  7. `reposition` *(optional, table only)*: `reposition <piece>` — nudging, flipping, or separating loose piece(s) **on the table** before grasping (never on the board).
+     - If the operator spends **`>= 1.5 s` moving/wiggling/sliding the held brick back and forth** at the target studs to align it cleanly, `move` ends when the brick arrives at the target stud neighborhood and `adjust` begins.
+  4. `adjust` *(optional, pre-release and/or post-release)*: `adjust <piece><target_pose> at <coords_board>` (Layer 1) or `adjust <piece><target_pose> stacked at <coords_stack>` (stacked) — in-plane / lateral back-and-forth alignment of a brick **at its target spot on the board** so it fits cleanly onto the studs or flush against neighboring bricks, without lifting and carrying it elsewhere. Covers both pre-release (`>= 1.5 s` held fitting before `grip_command` opens) and post-release (open-jaw straddling squeezes or closed-gripper `~0°` lateral face nudges).
+  5. `release`: `release <piece><target_pose> at <coords_board>` (Layer 1) or `release <piece><target_pose> stacked at <coords_stack>` (stacked) (fingers open to leave the piece on the studs — starting ~0.5–1 s before open after a direct `move`, or at open onset after a pre-release `adjust` — until fingers clear or begin post-release `adjust` / closing for `push in`).
+  6. `push in` *(optional)*: `push in <piece>` — **top-down vertical seating**: gripper closes (typically near `0°` as a plunger) and presses **down onto the top surface** of the brick to snap it onto the studs, until the arm lifts away for a side `adjust`, the next `approach`, or `return home`.
+     - *`adjust` vs. `push in` with closed jaws:* Top-surface downward pressing belongs to `push in <piece>`; side/edge lateral nudging to square a crooked brick belongs to `adjust <piece>...`. Split them whenever a stretch of `>= 1 s` clearly switches between side-face squaring and top-down vertical pressing; brief `< 1 s` incidental shifts during a top press stay inside `push in`.
+  7. `reposition` *(optional, table only)*: `reposition <piece> <location>` — nudging, flipping, or separating loose piece(s) **on the table** before grasping (never on the board, except sweeping an unseated obstacle brick off the board).
   8. `return home`: `return home` (at episode end when the arm parks).
 - **Sub-episodes (critic units):**
   - Each piece attempt forms one sub-episode (`meta/sub_episodes.parquet`), spanning from the start of `approach` (or `reposition` / retry `grasp`) through the end of the last `push in` / `adjust` / `release` on that piece (or end of a failed attempt when abandoned or dropped before switching pieces / parking).
+  - `target_coords` stores the target placement string `[oriented east-west | oriented north-south | open <corner> ]at <coords_board>` (Layer 1) or `[oriented east-west | oriented north-south | open <corner> ]stacked at <coords_stack>` (stacked), or `""` if abandoned before reaching the board.
   - `outcome` is `"success"` when the piece ends seated on its target studs on the board at the end of the sub-episode, and `"mistake"` when the attempt fails to seat the piece (missed/abandoned grasp, dropped off-target, placed upside down without interlocking, or knocked off). All non-`return home` frames belong to a sub-episode.
 
 ## 3. Speed

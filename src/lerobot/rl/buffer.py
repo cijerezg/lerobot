@@ -210,6 +210,8 @@ class ReplayBuffer:
         self.history_offsets = self._normalize_history_offsets(history_offsets)
         self.future_image_offset = 0
         self.future_image_keys: tuple[str, ...] = ()
+        self.require_valid_future_images = False
+        self.include_next_state = True
         self._lock = threading.Lock()
 
         # Track episode boundaries for memory optimization
@@ -592,11 +594,14 @@ class ReplayBuffer:
             pad[key] = offs.unsqueeze(0) > reach.unsqueeze(1)
         return history, pad
 
-    def configure_future_images(self, offset: int | Sequence[int], keys: list[str]) -> None:
+    def configure_future_images(
+        self, offset: int | Sequence[int], keys: list[str], *, require_valid: bool = False
+    ) -> None:
         """Enable future RGB sampling without changing the cache.
 
         One offset gives ``future.{key}`` as ``(B, C, H, W)``; a list of offsets gives ``(B, T, C, H, W)``, in the
-        order of the list.
+        order of the list. When ``require_valid=True``, ``sample()`` rejects candidate indices whose future window
+        crosses an episode boundary or reaches past buffered frames so every sampled row is valid.
         """
         offsets = [offset] if isinstance(offset, int) else list(offset)
         if not offsets or any(o < 1 or o % self.image_stride for o in offsets):
@@ -608,9 +613,9 @@ class ReplayBuffer:
             raise ValueError("Future visual loss supports default DrQ or use_drq=False, not custom augmentation.")
         self.future_image_offset = int(offset) if isinstance(offset, int) else offsets
         self.future_image_keys = tuple(keys)
+        self.require_valid_future_images = bool(require_valid)
 
-    def _gather_future_images(self, idx: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Mask physical episode boundaries and the circular buffer's newest row."""
+    def _future_images_valid(self, idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, bool]:
         single = isinstance(self.future_image_offset, int)
         offsets = torch.tensor([self.future_image_offset] if single else self.future_image_offset, device=idx.device)
         offset = int(offsets.max())
@@ -622,6 +627,11 @@ class ReplayBuffer:
             else (self.position - 1 - idx) % self.capacity
         )
         valid &= offset <= remaining
+        return valid, offsets, single
+
+    def _gather_future_images(self, idx: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Mask physical episode boundaries and the circular buffer's newest row."""
+        valid, offsets, single = self._future_images_valid(idx)
         # Invalid targets carry the anchor, never a frame from another episode.
         endpoint = torch.where(valid[:, None], (idx[:, None] + offsets[None]) % self.capacity, idx[:, None])
         if single:
@@ -699,6 +709,10 @@ class ReplayBuffer:
                         invalid_mask = chunk_dones.any(dim=1)
                         idx = idx[~invalid_mask]
 
+                    if len(idx) > 0 and self.require_valid_future_images and self.future_image_offset:
+                        fut_valid, _, _ = self._future_images_valid(idx)
+                        idx = idx[fut_valid]
+
                     if len(idx) > 0:
                         valid_indices.append(idx)
                         collected_count += len(idx)
@@ -733,13 +747,14 @@ class ReplayBuffer:
                 state_arr = self.states[key][row]
                 batch_state[key] = state_arr.to(self.device)
 
-                if not self.optimize_memory:
-                    # Standard approach - load next_states directly
-                    batch_next_state[key] = self.next_states[key][row].to(self.device)
-                else:
-                    # Memory-optimized approach - get next_state from the next index
-                    next_row = next_idx // stride if self._is_image_key(key) else next_idx
-                    batch_next_state[key] = self.states[key][next_row].to(self.device)
+                if self.include_next_state:
+                    if not self.optimize_memory:
+                        # Standard approach - load next_states directly
+                        batch_next_state[key] = self.next_states[key][row].to(self.device)
+                    else:
+                        # Memory-optimized approach - get next_state from the next index
+                        next_row = next_idx // stride if self._is_image_key(key) else next_idx
+                        batch_next_state[key] = self.states[key][next_row].to(self.device)
 
             # Short-term memory: lookback windows for the configured keys
             if self.history_offsets is not None:
@@ -748,21 +763,22 @@ class ReplayBuffer:
                     batch_state[f"history.{key}"] = history[key].to(self.device)
                     batch_state[f"history.{key}_is_pad"] = pad[key].to(self.device)
 
-                # The critic target V(s') must see the same observation regime as
-                # V(s). The frozen target is a Polyak copy of a critic that is only
-                # ever *trained* on history-full inputs, so evaluating it on a
-                # history-free next_state puts it off-distribution and biases every
-                # non-terminal TD target (r + gamma * V_target(s')).
-                # next_state is the frame at idx + action_chunk_size -- the same
-                # index math the per-key loop above uses, and stride-aligned because
-                # action_chunk_size is a multiple of image_stride -- so its lookback
-                # is _gather_history at that index. Same reasoning as the
-                # next_depth.{key} columns emitted for complementary_info below.
-                next_hist_idx = next_idx
-                next_history, next_pad = self._gather_history(next_hist_idx)
-                for key in next_history:
-                    batch_next_state[f"history.{key}"] = next_history[key].to(self.device)
-                    batch_next_state[f"history.{key}_is_pad"] = next_pad[key].to(self.device)
+                if self.include_next_state:
+                    # The critic target V(s') must see the same observation regime as
+                    # V(s). The frozen target is a Polyak copy of a critic that is only
+                    # ever *trained* on history-full inputs, so evaluating it on a
+                    # history-free next_state puts it off-distribution and biases every
+                    # non-terminal TD target (r + gamma * V_target(s')).
+                    # next_state is the frame at idx + action_chunk_size -- the same
+                    # index math the per-key loop above uses, and stride-aligned because
+                    # action_chunk_size is a multiple of image_stride -- so its lookback
+                    # is _gather_history at that index. Same reasoning as the
+                    # next_depth.{key} columns emitted for complementary_info below.
+                    next_hist_idx = next_idx
+                    next_history, next_pad = self._gather_history(next_hist_idx)
+                    for key in next_history:
+                        batch_next_state[f"history.{key}"] = next_history[key].to(self.device)
+                        batch_next_state[f"history.{key}_is_pad"] = next_pad[key].to(self.device)
 
             # Sample actions - handle both pre-chunked and single actions
             # Check if actions are already chunked (offline buffer: shape (N, chunk_size, action_dim))
@@ -800,7 +816,7 @@ class ReplayBuffer:
                 # Depth for the critic target V(s'): next_state is derived at sample time
                 # (optimize_memory), so its depth is the same column at the same next_idx.
                 # Emitted as next_depth.{key} so online/offline batches concatenate symmetrically.
-                depth_next_idx = next_idx if self.optimize_memory else None
+                depth_next_idx = (next_idx if self.optimize_memory else None) if self.include_next_state else None
                 for key in self.complementary_info_keys:
                     row = idx // stride if key.startswith("depth.") else idx
                     batch_complementary_info[key] = self.complementary_info[key][row].to(self.device)
@@ -830,16 +846,19 @@ class ReplayBuffer:
             all_images = []
             for key in image_keys:
                 all_images.append(batch_state[key])
-                all_images.append(batch_next_state[key])
+                if self.include_next_state:
+                    all_images.append(batch_next_state[key])
 
             all_images_tensor = torch.cat(all_images, dim=0)
             if not all_images_tensor.is_floating_point():
                 all_images_tensor = all_images_tensor.to(torch.float32) / 255.0
             augmented_images = self.image_augmentation_function(all_images_tensor)
 
+            step_mult = 2 if self.include_next_state else 1
             for i, key in enumerate(image_keys):
-                batch_state[key] = augmented_images[i * 2 * batch_size : (i * 2 + 1) * batch_size]
-                batch_next_state[key] = augmented_images[(i * 2 + 1) * batch_size : (i + 1) * 2 * batch_size]
+                batch_state[key] = augmented_images[i * step_mult * batch_size : (i * step_mult + 1) * batch_size]
+                if self.include_next_state:
+                    batch_next_state[key] = augmented_images[(i * 2 + 1) * batch_size : (i + 1) * 2 * batch_size]
 
         # Apply reward transformation outside the lock (works on local batch tensors).
         # Legacy critic training terminates at semantic boundaries. AWR can instead
@@ -1933,7 +1952,8 @@ def concatenate_variable_dim_batch_transitions(
         history_key = f"history.{OBS_STATE}"
         for batch in (left_batch, right_batch):
             batch["state"][OBS_STATE] = pad_last(batch["state"][OBS_STATE], state_width)
-            batch["next_state"][OBS_STATE] = pad_last(batch["next_state"][OBS_STATE], state_width)
+            if OBS_STATE in batch["next_state"]:
+                batch["next_state"][OBS_STATE] = pad_last(batch["next_state"][OBS_STATE], state_width)
             # The state-history window is as wide as the state, so it needs the same
             # padding -- and it can arrive in any of three places. ReplayBuffer.sample()
             # puts it in "state" (and mirrors it into next_state); an actor-side batch

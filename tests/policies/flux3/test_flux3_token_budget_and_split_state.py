@@ -246,6 +246,7 @@ def test_workspace_flux3_configs_parse_and_align_lookbacks(cfg_name: str):
     assert p.type == "flux3_rl"
     assert p.obs_offsets == [-60, -30, -15, 0]
     assert p.image_obs_offsets == [-60, -30, 0]
+    assert p.use_wrist_depth is False
     assert p.wrist_depth_mode == "rope_stem"
     assert p.wrist_depth_offsets == [-60, -30, 0]
     assert p.n_wrist_depth_steps == 3
@@ -253,13 +254,15 @@ def test_workspace_flux3_configs_parse_and_align_lookbacks(cfg_name: str):
     assert p.include_velocity is False
     assert p.split_state_tokens is True
     assert p.split_state_groups == 2
+    assert p.predict_torque is True
+    assert p.torque_loss_weight == pytest.approx(0.2)
     assert p.text_fixed_length == 96
     assert p.caption_include_quality is True
     assert p.caption_include_speed is True
     assert p.caption_include_motion is True
     assert p.future_video_stride == 6
-    assert p.future_cameras == ["observation.images.wrist"]
-    assert p.future_latent_hw == (13, 13)
+    assert p.future_cameras is None
+    assert p.future_latent_hw == (13, 26)
     assert p.video_loss_weight == pytest.approx(2.0)
     assert p.freeze_video_emb is True
     assert p.freeze_video_stem is False
@@ -397,21 +400,21 @@ def test_val_loss_prepacked_option_a_input_swap(fake_text_encoder, patch_vae, tm
     for key in ("val_swap_image", "val_swap_depth", "val_swap_state", "val_swap_velocity", "val_swap_torque"):
         assert m1[key] > 0.0, f"{key} was zero"
 
-    # Verify workspace config_rl.yaml parses into 16 contrasts (4 per factor across trq/img/dep/state, velocity dropped)
+    # Verify workspace config_rl.yaml parses into 40 contrasts (10 per factor across trq/img/dep/state, velocity dropped)
     repo_root = Path(__file__).resolve().parents[4]
     real_cfg = TrainRLServerPipelineConfig.from_pretrained(str(repo_root / "config_rl.yaml"))
     contrasts = _parse_targeted_swap_pairs(
         real_cfg.probe_parameters.input_swap_pairs,
-        6717,
+        10674,
         1,
         use_wrist_depth=True,
         state_dim=14,
         action_dim=7,
         enabled_factors={"state", "image", "depth", "torque"},
     )
-    assert len(contrasts) == 16
+    assert len(contrasts) == 40
     by_factor = {f: sum(1 for _, _, cf in contrasts if cf == f) for f in ("image", "depth", "state", "torque")}
-    assert by_factor == {"image": 4, "depth": 4, "state": 4, "torque": 4}
+    assert by_factor == {"image": 10, "depth": 10, "state": 10, "torque": 10}
 
 
 def test_new_2192_architecture_pos_torque_and_2block_rope_depth_stem(
@@ -651,3 +654,389 @@ def test_new_2192_architecture_pos_torque_and_2block_rope_depth_stem(
     }
     for k in ("val_swap_image", "val_swap_depth", "val_swap_state", "val_swap_torque"):
         assert metrics[k] > 0.0, f"{k} was zero"
+
+
+def test_parallel_torque_stem_and_2252_token_budget(
+    fake_text_encoder, patch_vae, tmp_path: Path
+):
+    import json
+    from types import SimpleNamespace
+
+    import datasets
+    import numpy as np
+    import pandas as pd
+
+    from lerobot.policies.flux3.f3.wiring import load_action_checkpoint
+    from lerobot.policies.flux3.processor_flux3 import ObservationHistoryNormalizerProcessorStep
+    from lerobot.policies.flux3.torque_head import FUTURE_TORQUE, TorqueRoPEStem, torque_lane_id, torque_times
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+    from lerobot.rl.flux3 import windows
+    from lerobot.rl.flux3.rl_flux3 import Flux3RLConfig
+    from lerobot.rl.flux3.rl_flux3_trainer import COMMAND_WINDOW, MISTAKE, SPEED, STATE_WINDOW, TORQUE_WINDOW, Flux3Trainer
+    from lerobot.rl.flux3.val_loss import ValLoss
+
+    inputs = {
+        "observation.images.top": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
+        "observation.images.wrist": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
+        OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(14,)),
+    }
+    outputs = {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(7,))}
+
+    # 1. Verify exact 2,252-token budget & continuous l=-2 torque timeline for the 2026-12-25 recipe
+    cfg_2252 = _design_config(
+        input_features=inputs,
+        output_features=outputs,
+        canvas_hw=(416, 832),
+        n_obs_steps=4,
+        history_snapshots=3,
+        obs_offsets_frames=[-60, -30, -15, 0],
+        camera_snapshot_offsets_frames={
+            "observation.images.top": [-60, -30, 0],
+            "observation.images.wrist": [-60, -30, 0],
+        },
+        use_wrist_depth=False,
+        future_cameras=None,
+        predict_torque=True,
+        torque_loss_weight=0.2,
+        text_fixed_length=96,
+        normalization_stats={
+            "state": {"q01": [-2.0] * 7 + [-5.0] * 7, "q99": [2.0] * 7 + [5.0] * 7},
+            "action": {"q01": [[-1.0] * 7 for _ in range(60)], "q99": [[1.0] * 7 for _ in range(60)]},
+        },
+    )
+    assert torque_lane_id(cfg_2252) == -2
+    assert cfg_2252.future_latent_hw == (13, 26)
+    vae = TaskVideoVAE()
+    videos = torch.zeros(2, 3, 13, 416, 832)
+    vid_p = packing.history_pack_video(cfg_2252, vae, videos, targets=True)
+    act_p = packing.history_pack_actions(cfg_2252, torch.randn(2, 4, 14), None, torch.randn(2, 60, 7), targets=True)
+    trq_p = packing.pack_torque_targets(cfg_2252, torch.randn(2, 60, 7))
+
+    assert vid_p["x_video_cond"].shape == (2, 1014, 96)
+    assert vid_p["x_video"].shape == (2, 1014, 96)
+    assert act_p["x_action_cond"].shape == (2, 8, 7)
+    assert act_p["x_action"].shape == (2, 60, 7)
+    assert trq_p["x_torque"].shape == (2, 60, 7)
+    # Future torque sits on l=-2 at t=+1/30..+60/30 s (ids 3..200), strictly >0 so no collision with t=0 cond torque
+    assert torch.all(trq_p["x_torque_ids"][:, :, 3] == -2)
+    assert torch.all(trq_p["x_torque_ids"][:, :, 1:3] == 0)
+    assert trq_p["x_torque_ids"][0, 0, 0].item() == 3
+    assert trq_p["x_torque_ids"][0, -1, 0].item() == 200
+    assert torque_times(cfg_2252, 2).shape == (2, 60)
+
+    total_tokens = (
+        vid_p["x_video_cond"].shape[1]
+        + vid_p["x_video"].shape[1]
+        + act_p["x_action_cond"].shape[1]
+        + act_p["x_action"].shape[1]
+        + trq_p["x_torque"].shape[1]
+        + cfg_2252.text_fixed_length
+    )
+    assert total_tokens == 2252
+
+    # 2. Build tiny policy with TorqueRoPEStem, verify heads param group, quantile norm, grad flow & trunk calibration
+    cfg_tiny = Flux3RLConfig(
+        input_features=inputs,
+        output_features=outputs,
+        camera_keys=["observation.images.top", "observation.images.wrist"],
+        camera_layout="side_by_side",
+        canvas_hw=(64, 128),
+        n_obs_steps=4,
+        history_snapshots=3,
+        obs_stride=30,
+        obs_offsets_frames=[-60, -30, -15, 0],
+        camera_snapshot_offsets_frames={
+            "observation.images.top": [-60, -30, 0],
+            "observation.images.wrist": [-60, -30, 0],
+        },
+        split_state_tokens=True,
+        use_wrist_depth=False,
+        future_video_stride=6,
+        future_cameras=None,
+        chunk_size=60,
+        n_action_steps=60,
+        action_representation="anchor",
+        delta_absolute_dims=[-1],
+        predict_torque=True,
+        torque_loss_weight=0.2,
+        action_loss_weight=0.5,
+        video_loss_weight=2.0,
+        text_fixed_length=16,
+        num_inference_steps=2,
+        guidance_scale=1.0,
+        guidance_scale_action=1.0,
+        sampler_shift=5.0,
+        sampler_shift_action=2.0,
+        dit_config=TINY_DIT,
+        dtype=torch.float32,
+        video_vae_id=None,
+        device="cpu",
+        image_storage_size=(64, 64),
+        image_storage_dtype="uint8",
+        rtc_config=RTCConfig(enabled=True, execution_horizon=10, blend_horizon=12),
+        normalization_stats={
+            "state": {"q01": [-2.0] * 7 + [-10.0] * 7, "q99": [2.0] * 7 + [10.0] * 7},
+            "action": {"q01": [[-1.0] * 7 for _ in range(60)], "q99": [[1.0] * 7 for _ in range(60)]},
+        },
+    )
+    policy = Flux3Policy(cfg_tiny)
+    assert policy.dit.depth_head is None
+    assert isinstance(policy.dit.torque_head, TorqueRoPEStem)
+    assert len(policy.dit.torque_head.blocks) == 2
+    assert torch.all(policy.dit.torque_head.final_layer.linear.weight == 0)
+
+    # All torque_head parameters sit in the 4x heads optimizer group
+    groups = policy.get_optim_params()
+    head_ptrs = {p.data_ptr() for p in groups[1]["params"]}
+    for name, p in policy.dit.torque_head.named_parameters():
+        assert p.data_ptr() in head_ptrs, f"torque_head.{name} missing from heads group"
+
+    # Loading a base trunk without torque_head initializes fresh torque_head and calibrates single_mod from action
+    trunk_sd = {
+        k: v.clone()
+        for k, v in policy.dit.state_dict().items()
+        if not k.startswith(("torque_head.", "emb_in.action", "final_layer.action"))
+    }
+    for kind in ("content_mode_blocks", "early_stream_modulations", "single_stream_modulations"):
+        for suffix in ("", "_cond"):
+            prefix = f"{kind}.action{suffix}."
+            for k in list(trunk_sd):
+                if k.startswith(prefix):
+                    trunk_sd[f"{kind}.action_prediction{suffix}." + k[len(prefix) :]] = trunk_sd.pop(k)
+    trunk_file = tmp_path / "fake_base_trunk.safetensors"
+    save_file(trunk_sd, str(trunk_file))
+    load_action_checkpoint(policy.dit, str(trunk_file), policy.modality, strict_heads=False, head_seed=7)
+    assert torch.allclose(
+        policy.dit.torque_head.single_mod.lin.weight,
+        policy.dit.single_stream_modulations[policy.modality].lin.weight,
+    )
+
+    pre, post = make_flux3_pre_post_processors(cfg_tiny)
+    norm_step = next(s for s in pre.steps if isinstance(s, ObservationHistoryNormalizerProcessorStep))
+    raw_trq = torch.linspace(-10.0, 10.0, 2 * 60 * 7).reshape(2, 60, 7)
+    raw_batch = {
+        "task": ["The task is to build. The current step is push in tan 2x4. No mistakes are made. The speed is fast."] * 2,
+        "observation.images.top": torch.rand(2, 13, 3, 64, 64),
+        "observation.images.wrist": torch.rand(2, 13, 3, 64, 64),
+        OBS_STATE: torch.randn(2, 4, 14),
+        ACTION: torch.randn(2, 64, 7),
+        FUTURE_TORQUE: raw_trq.clone(),
+    }
+    proc_batch = pre(dict(raw_batch))
+    assert torch.allclose(proc_batch[FUTURE_TORQUE][0, 0, 0], torch.tensor(-1.0), atol=1e-5)
+    assert torch.allclose(proc_batch[FUTURE_TORQUE][-1, -1, -1], torch.tensor(1.0), atol=1e-5)
+    assert torch.allclose(norm_step.scale_torque(proc_batch[FUTURE_TORQUE], inverse=True), raw_trq, atol=1e-4)
+
+    # Give final_layer.linear non-zero weights so step-0 backward sends gradients through the entire 2-block stem
+    with torch.no_grad():
+        policy.dit.torque_head.final_layer.linear.weight.normal_(0.0, 0.02)
+        policy.dit.final_layer["action"].linear.weight.normal_(0.0, 0.02)
+    policy.set_backbone_frozen(True)
+    loss, train_metrics = policy.forward(proc_batch)
+    loss.backward()
+    assert "torque_mse" in train_metrics and train_metrics["torque_mse"] > 0.0
+    for name, mod in [
+        ("in_proj", policy.dit.torque_head.in_proj),
+        ("early_mod", policy.dit.torque_head.early_mod),
+        ("blocks.0.q_proj", policy.dit.torque_head.blocks[0].q_proj),
+        ("blocks.1.q_proj", policy.dit.torque_head.blocks[1].q_proj),
+        ("out_proj", policy.dit.torque_head.out_proj),
+        ("single_mod.lin", policy.dit.torque_head.single_mod.lin),
+        ("final_layer.linear", policy.dit.torque_head.final_layer.linear),
+    ]:
+        assert mod.weight.grad is not None and float(mod.weight.grad.abs().sum()) > 0.0, f"{name} grad was zero"
+
+    # 3. Save & reload checkpoint + verify Flux3Policy vs Flux3RuntimePolicy parity & RTC guidance
+    policy.set_backbone_frozen(False)
+    policy.eval()
+    ckpt_dir = tmp_path / "torque_ckpt"
+    policy.save_pretrained(ckpt_dir)
+    rt_policy = Flux3RuntimePolicy.from_pretrained(ckpt_dir)
+    rt_policy.eval()
+    assert isinstance(rt_policy.dit.torque_head, TorqueRoPEStem)
+
+    obs_raw = {
+        "task": raw_batch["task"],
+        "observation.images.top": raw_batch["observation.images.top"][:, :3],
+        "observation.images.wrist": raw_batch["observation.images.wrist"][:, :3],
+        OBS_STATE: raw_batch[OBS_STATE],
+        COMMAND_HISTORY: raw_batch[ACTION][:, :4],
+    }
+    obs_proc = pre(obs_raw)
+    noise_a = torch.randn(2, 7, 60)
+    noise_v = torch.randn(2, 96, 3, 2, 4)
+    noise_t = torch.randn(2, 7, 60)
+    out_orig = policy.predict_action_chunk(obs_proc, noise=noise_a, video_noise=noise_v, torque_noise=noise_t)
+    out_rt = rt_policy.predict_action_chunk(obs_proc, noise=noise_a, video_noise=noise_v, torque_noise=noise_t)
+    assert torch.allclose(out_orig, out_rt, atol=1e-5)
+    assert policy.last_predicted_torque_norm is not None and policy.last_predicted_torque_norm.shape == (2, 60, 7)
+    assert rt_policy.last_predicted_torque_norm is not None
+    assert torch.allclose(policy.last_predicted_torque_norm, rt_policy.last_predicted_torque_norm, atol=1e-5)
+
+    # RTC prefix guidance nudges actions while joint torque denoising runs cleanly
+    out_rtc = rt_policy.predict_action_chunk(
+        obs_proc,
+        inference_delay=2,
+        prev_chunk_left_over=torch.zeros(2, 40, 7),
+        execution_horizon=10,
+        noise=noise_a,
+        video_noise=noise_v,
+        torque_noise=noise_t,
+    )
+    assert out_rtc.shape == (2, 60, 7) and not torch.allclose(out_rtc, out_rt)
+    assert post(out_rtc).shape == (2, 60, 7)
+
+    # 4. Trainer batch seam & ValLoss without wrist depth
+    ds_stub = SimpleNamespace(
+        meta=SimpleNamespace(
+            tasks=pd.DataFrame({"task_index": [0]}, index=["build on the green board"]),
+            subtasks=pd.DataFrame({"subtask_index": [0]}, index=["push in tan 2x4"]),
+        )
+    )
+    img_u8 = torch.zeros(2, 10, 3, 64, 64, dtype=torch.uint8)
+    seam_raw = {
+        "complementary_info": {
+            "task_index": torch.tensor([0, 0]),
+            "subtask_index": torch.tensor([0, 0]),
+            MISTAKE: torch.tensor([False, False]),
+            SPEED: torch.tensor([2, 2]),
+            STATE_WINDOW: torch.zeros(2, 4, 14),
+            COMMAND_WINDOW: torch.zeros(2, 64, 7),
+            TORQUE_WINDOW: raw_trq.clone(),
+            "future.observation.images.top": img_u8,
+            "future.observation.images.wrist": img_u8,
+            "future_visual_valid": torch.tensor([True, True]),
+        }
+    }
+    seam_obs = {
+        "history.observation.images.top": torch.zeros(2, 2, 3, 64, 64, dtype=torch.uint8),
+        "observation.images.top": torch.zeros(2, 3, 64, 64, dtype=torch.uint8),
+        "history.observation.images.wrist": torch.zeros(2, 2, 3, 64, 64, dtype=torch.uint8),
+        "observation.images.wrist": torch.zeros(2, 3, 64, 64, dtype=torch.uint8),
+    }
+    seam_batch = Flux3Trainer().build_training_batch(
+        seam_raw, seam_obs, None, None, pre, ds_stub, SimpleNamespace(policy=cfg_tiny)
+    )
+    assert FUTURE_TORQUE in seam_batch and seam_batch[FUTURE_TORQUE].shape == (2, 60, 7)
+
+    n = 80
+    rng_np = np.random.default_rng(31)
+    val_root = tmp_path / "val_no_depth"
+    (val_root / "data" / "chunk-000").mkdir(parents=True)
+    (val_root / "meta").mkdir(parents=True)
+    table = pd.DataFrame(
+        {
+            "index": range(n),
+            "episode_index": [0] * n,
+            "frame_index": range(n),
+            "timestamp": np.arange(n, dtype=np.float32) / 30.0,
+            "task_index": [0] * n,
+            ACTION: list(rng_np.normal(size=(n, 7)).astype(np.float32)),
+            OBS_STATE: list(rng_np.normal(size=(n, 7)).astype(np.float32)),
+            windows.OBS_EFFORT: list(rng_np.normal(size=(n, 7)).astype(np.float32)),
+        }
+    )
+    table.to_parquet(val_root / "data" / "chunk-000" / "file-000.parquet")
+    pd.DataFrame({"from_index": [0], "to_index": [4], "mistake": [True]}).to_parquet(
+        val_root / "meta" / "mistakes.parquet"
+    )
+    pd.DataFrame({"from_index": [0], "to_index": [n], "level": ["fast"]}).to_parquet(
+        val_root / "meta" / "speed_level.parquet"
+    )
+    (val_root / "meta" / "subtask_windows.json").write_text(
+        json.dumps({"episodes": {"0": [{"from_index": 0, "to_index": n, "subtask": "push in tan 2x4"}]}})
+    )
+
+    class FakeValNoDepth:
+        root = val_root
+        hf_dataset = datasets.Dataset.from_pandas(table[["index", "episode_index", "frame_index", "task_index"]])
+        meta = SimpleNamespace(
+            video_keys=[],
+            tasks=pd.DataFrame({"task_index": [0]}, index=["build on the green board"]),
+            subtasks=pd.DataFrame({"subtask_index": [0]}, index=["push in tan 2x4"]),
+        )
+
+        def __len__(self):
+            return n
+
+        def __getitem__(self, idx):
+            gen = torch.Generator().manual_seed(4000 + int(idx))
+            return {
+                "observation.images.top": torch.rand(3, 64, 64, generator=gen),
+                "observation.images.wrist": torch.rand(3, 64, 64, generator=gen),
+            }
+
+    val_cfg = SimpleNamespace(
+        policy=cfg_tiny,
+        batch_size=2,
+        seed=42,
+        probe_parameters=SimpleNamespace(
+            random_seed=42,
+            enable_input_swap=True,
+            input_swap_factors="state,image,depth,torque",
+            input_swap_pairs="torque=3:15,depth=6:18,image=9:18,state=12:18",
+        ),
+        dataset=SimpleNamespace(video_backend="pyav"),
+    )
+    val_loss = ValLoss(FakeValNoDepth(), policy, pre, val_cfg, "cpu", n_frames=3, batch_size=2)
+    val_metrics = val_loss(policy)
+    assert set(val_metrics) == {
+        "val_loss_actor",
+        "val_action_mse",
+        "val_video_mse",
+        "val_torque_mse",
+        "val_swap_image",
+        "val_swap_state",
+        "val_swap_torque",
+    }
+    assert val_metrics["val_torque_mse"] > 0.0
+    for k in ("val_swap_image", "val_swap_state", "val_swap_torque"):
+        assert val_metrics[k] > 0.0, f"{k} was zero"
+
+    # 5. Flux3Adapter probe hooks (attention layout with future_torque, layer representations, training_losses)
+    from lerobot.probes.adapters.flux3 import Flux3Adapter
+    from lerobot.probes.utils import COMMAND_HISTORY_KEY, MOTOR_TORQUE_KEY
+
+    adapter = Flux3Adapter(
+        rt_policy,
+        pre,
+        post,
+        torch.device("cpu"),
+        SimpleNamespace(policy=cfg_tiny, env=SimpleNamespace(fps=30), dataset=SimpleNamespace(video_backend="pyav")),
+    )
+    probe_obs = {
+        "history.observation.images.top": torch.rand(1, 2, 3, 64, 64),
+        "observation.images.top": torch.rand(1, 3, 64, 64),
+        "history.observation.images.wrist": torch.rand(1, 2, 3, 64, 64),
+        "observation.images.wrist": torch.rand(1, 3, 64, 64),
+        f"history.{OBS_STATE}": torch.randn(1, 3, 7),
+        OBS_STATE: torch.randn(1, 7),
+        f"probe_complementary.{MOTOR_TORQUE_KEY}": torch.randn(1, 4, 7),
+        f"probe_complementary.{COMMAND_HISTORY_KEY}": torch.randn(1, 4, 7),
+    }
+    unnorm_1, norm_1, _ = adapter.predict_action_chunk(probe_obs, "build on the green board", subtask="push in tan 2x4")
+    assert unnorm_1.shape == (60, 7) and norm_1.shape == (60, 7)
+
+    attn_res = adapter.capture_attention(probe_obs, "build on the green board", layers=[0], subtask="push in tan 2x4")
+    assert "future_torque" in attn_res.extras["column_segments"]
+    assert len(attn_res.extras["column_segments"]["future_torque"]) == 60
+    assert any(seg_name == "future_torque" for seg_name, _, _ in attn_res.encoder_segments)
+
+    reps = adapter.capture_layer_representations(probe_obs, "build on the green board", subtask="push in tan 2x4")
+    assert "action" in reps["action_expert"] and "state" in reps["encoder"]
+
+    fut_trq = adapter._future_torque(str(val_root), 5)
+    assert fut_trq.shape == (1, 60, 7)
+    obj = adapter.training_losses(
+        {
+            "obs": probe_obs,
+            "task": "build on the green board",
+            "subtask": "push in tan 2x4",
+            "gt_actions": torch.randn(60, 7),
+            "dataset_root": None,
+            "global_idx": 5,
+        },
+        flow_timesteps=torch.tensor([0.25, 0.75]),
+        flow_noise_seed=123,
+    )
+    assert obj["loss_torque_flow"] is not None and obj["loss_torque_flow"] > 0.0

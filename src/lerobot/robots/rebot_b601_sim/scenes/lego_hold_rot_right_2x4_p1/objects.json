@@ -3,14 +3,14 @@
  "tier": "lego_hold",
  "task": "build on the green board",
  "eval_subtasks": [
-  "move tan 2x4 to (4, 0)-(5, 3)"
+  "move tan 2x4 oriented north-south to 1 north, 2 west from southeast corner of the green board"
  ],
- "note": "ROTATE 90 deg + RIGHT (east)  [counterfactual to #11]",
+ "note": "ROTATE 90 deg (north-south) + EAST  [counterfactual to #11]",
  "generator": "scripts/sim_builders/lego/build_lego_held.py",
  "objects": {
   "lego_board": {
    "xy": [
-    0.38,
+    0.39,
     0.0
    ],
    "z": 0.0005
@@ -18,42 +18,42 @@
   "lego_tan_2x4": {
    "xy": [
     0.245,
-    0.0
+    -0.0
    ],
-   "z": 0.053
+   "z": 0.023
   }
  },
  "start": {
   "hold_xy": [
-   0.245,
+   0.29,
    0.0
   ],
-  "hold_z_m": 0.052,
+  "hold_z_m": 0.054,
   "start_deg": [
    -0.0,
-   -85.7,
-   -55.24,
-   56.11,
-   -0.0,
+   -95.1,
+   -65.84,
+   57.31,
    0.0,
+   -90.0,
    0.0
   ],
   "start_qpos_deg": [
-   -0.0,
-   -85.7,
-   -55.24,
-   56.11,
-   -0.0,
    0.0,
+   -88.75,
+   -50.68,
+   48.5,
+   0.0,
+   -90.0,
    -81.82
   ],
-  "slip_mm": 0.25,
+  "slip_mm": 0.29,
   "max_base_moved_mm": 0.0,
-  "start_xy_err_mm": 159.8
+  "start_xy_err_mm": 114.8
  },
  "scripted_check": {
   "end_reward": 1.0,
-  "min_xy_err_mm": 0.1,
+  "min_xy_err_mm": 0.0,
   "dropped": false
  }
 }

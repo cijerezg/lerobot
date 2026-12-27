@@ -10,6 +10,7 @@ from torch import Tensor
 
 from lerobot.policies.flux3 import Flux3Policy
 from lerobot.policies.flux3.f3 import VEC_DIM, batched_prc_audio, batched_prc_vid, packing, sampling, times_to_ids
+from lerobot.policies.flux3.torque_head import pack_torque_samples
 from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 from lerobot.utils.gripper_torque import smooth_gripper_torque
 from lerobot.utils.motor_velocity import smooth_velocity
@@ -50,6 +51,7 @@ class Flux3RuntimePolicy(Flux3Policy):
         generator=None,
         action_noise: Tensor | None = None,
         video_noise: Tensor | None = None,
+        torque_noise: Tensor | None = None,
         inference_delay: int | None = None,
         prev_chunk_left_over: Tensor | None = None,
         execution_horizon: int | None = None,
@@ -68,6 +70,11 @@ class Flux3RuntimePolicy(Flux3Policy):
             action_noise = _draw_randn((cfg.action_dim, cfg.chunk_size), b, gen, device)
         else:
             action_noise = action_noise.to(device=device, dtype=torch.float32)
+        if cfg.predict_torque:
+            if torque_noise is None:
+                torque_noise = _draw_randn((cfg.action_dim, cfg.chunk_size), b, gen, device)
+            else:
+                torque_noise = torque_noise.to(device=device, dtype=torch.float32)
 
         x_video, x_video_ids = batched_prc_vid(video_noise, self.packer.predicted_video_times(cfg, b))
         x_video_ids = packing.future_grid_ids(cfg, x_video_ids)
@@ -88,10 +95,16 @@ class Flux3RuntimePolicy(Flux3Policy):
         if "x_depth_cond" in cond:
             fixed["x_depth_cond"] = cond["x_depth_cond"].to(device, mdt)
             fixed["x_depth_cond_ids"] = cond["x_depth_cond_ids"].to(device)
+        act_guidance = cfg.guidance_scale if cfg.guidance_scale_action is None else cfg.guidance_scale_action
         guidance = {
             "x_video": cfg.guidance_scale,
-            ak: cfg.guidance_scale if cfg.guidance_scale_action is None else cfg.guidance_scale_action,
+            ak: act_guidance,
         }
+        if cfg.predict_torque and torque_noise is not None:
+            x_torque, x_torque_ids = pack_torque_samples(torque_noise, cfg)
+            flow["x_torque"] = x_torque.to(device)
+            fixed["x_torque_ids"] = x_torque_ids.to(device)
+            guidance["x_torque"] = act_guidance
         use_cfg = any(g != 1.0 for g in guidance.values())
         ctxs = [self._context(c, device) for c in captions]
         ctx = torch.cat([c[0] for c in ctxs], dim=0)
@@ -128,6 +141,9 @@ class Flux3RuntimePolicy(Flux3Policy):
                 "x_video_timesteps": torch.full((b, samples["x_video"].shape[1]), t_vid, device=device),
                 f"{ak}_timesteps": torch.full((b, cfg.chunk_size), t_act, device=device),
             }
+            if "x_torque" in samples:
+                t_trq = _tick_to_float(t["x_torque"]) if isinstance(t, dict) else t_act
+                timesteps["x_torque_timesteps"] = torch.full((b, cfg.chunk_size), t_trq, device=device)
             model_in = {k: v.to(mdt) for k, v in samples.items()}
             if ctx_uc is None:
                 pred = dit(
@@ -154,15 +170,21 @@ class Flux3RuntimePolicy(Flux3Policy):
             return out
 
         shift_act = cfg.sampler_shift if cfg.sampler_shift_action is None else cfg.sampler_shift_action
-        shift_arg: float | dict[str, float] = (
-            cfg.sampler_shift if shift_act == cfg.sampler_shift else {"x_video": cfg.sampler_shift, ak: shift_act}
-        )
+        if shift_act == cfg.sampler_shift:
+            shift_arg: float | dict[str, float] = cfg.sampler_shift
+        else:
+            shift_arg = {"x_video": cfg.sampler_shift, ak: shift_act}
+            if "x_torque" in flow:
+                shift_arg["x_torque"] = shift_act
         if cfg.sampler == "cosmos_unipc":
             out = sampling.cosmos_unipc_order2(
                 flow, predict, n_steps=cfg.num_inference_steps, shift=shift_arg
             )
         else:
             out = sampling.euler(flow, predict, n_steps=cfg.num_inference_steps, alpha=shift_arg)
+        self._last_batch_torque_norm = (
+            out["x_torque"].float() / cfg.action_scale if "x_torque" in out else None
+        )
         return out[ak].float() / cfg.action_scale
 
     @torch.no_grad()
@@ -176,6 +198,7 @@ class Flux3RuntimePolicy(Flux3Policy):
         *,
         noise: Tensor | None = None,
         video_noise: Tensor | None = None,
+        torque_noise: Tensor | None = None,
     ):
         if not isinstance(batch, dict):
             return super().predict_action_chunk(batch)
@@ -195,6 +218,11 @@ class Flux3RuntimePolicy(Flux3Policy):
             groups[length].append(i)
 
         out = torch.empty(b, cfg.chunk_size, cfg.action_dim, device=states.device, dtype=torch.float32)
+        trq_out = (
+            torch.empty(b, cfg.chunk_size, cfg.action_dim, device=states.device, dtype=torch.float32)
+            if cfg.predict_torque
+            else None
+        )
         for idxs in groups.values():
             if len(idxs) > 1:
                 unique_cam_idxs: list[int] = []
@@ -272,14 +300,17 @@ class Flux3RuntimePolicy(Flux3Policy):
                 sub_prev = sub_prev[idxs]
             sub_action_noise = noise[idxs] if noise is not None else None
             sub_video_noise = video_noise[idxs] if video_noise is not None else None
+            sub_torque_noise = torque_noise[idxs] if torque_noise is not None else None
             max_dit_batch = 32
             if (
                 len(idxs) > max_dit_batch
                 and sub_action_noise is not None
                 and sub_video_noise is not None
+                and (not cfg.predict_torque or sub_torque_noise is not None)
                 and not isinstance(sub_gen, list | tuple)
             ):
                 chunk_parts = []
+                trq_parts = []
                 for s in range(0, len(idxs), max_dit_batch):
                     e = min(s + max_dit_batch, len(idxs))
                     sub_cond = {k: v[s:e] for k, v in cond.items()}
@@ -295,12 +326,17 @@ class Flux3RuntimePolicy(Flux3Policy):
                             generator=sub_gen,
                             action_noise=sub_action_noise[s:e],
                             video_noise=sub_video_noise[s:e],
+                            torque_noise=sub_torque_noise[s:e] if sub_torque_noise is not None else None,
                             inference_delay=inference_delay,
                             prev_chunk_left_over=part_prev,
                             execution_horizon=execution_horizon,
                         )
                     )
+                    if trq_out is not None and self._last_batch_torque_norm is not None:
+                        trq_parts.append(self._last_batch_torque_norm)
                 chunks = torch.cat(chunk_parts, dim=0)
+                if trq_out is not None and trq_parts:
+                    trq_out[idxs] = torch.cat(trq_parts, dim=0)
             else:
                 chunks = self._sample_batch(
                     cond,
@@ -308,11 +344,15 @@ class Flux3RuntimePolicy(Flux3Policy):
                     generator=sub_gen,
                     action_noise=sub_action_noise,
                     video_noise=sub_video_noise,
+                    torque_noise=sub_torque_noise,
                     inference_delay=inference_delay,
                     prev_chunk_left_over=sub_prev,
                     execution_horizon=execution_horizon,
                 )
+                if trq_out is not None and self._last_batch_torque_norm is not None:
+                    trq_out[idxs] = self._last_batch_torque_norm
             out[idxs] = self._flip(chunks).float()
+        self.last_predicted_torque_norm = trq_out
         return out
 
 

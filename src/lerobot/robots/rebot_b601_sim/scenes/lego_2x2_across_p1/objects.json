@@ -3,29 +3,29 @@
  "tier": "lego",
  "task": "build on the green board",
  "eval_subtasks": [
-  "approach brown 2x2",
-  "grasp brown 2x2",
-  "move brown 2x2 to (4, 2)-(5, 3)",
-  "release brown 2x2",
+  "approach brown 2x2 north of the green board",
+  "grasp brown 2x2 north of the green board",
+  "move brown 2x2 to 3 north, 7 east from southwest corner of the green board",
+  "release brown 2x2 at 3 north, 7 east from southwest corner of the green board",
   "push in brown 2x2",
   "return home"
  ],
- "note": "brown 2x2 east of horizontal green board (yaw -90) -> (4, 2)-(5, 3)",
+ "note": "brown 2x2 north of horizontal green board (+90) -> (7, 3)-(8, 4)",
  "generator": "scripts/sim_builders/lego/build_lego_layouts.py",
  "objects": {
   "lego_board": {
    "xy": [
-    0.36,
-    -0.04
+    0.38,
+    0.0
    ],
-   "yaw_deg": -90
+   "yaw_deg": 90
   },
   "lego_brown_2x2": {
    "xy": [
-    0.38,
-    0.13
+    0.3,
+    0.0
    ],
-   "yaw_deg": 35
+   "yaw_deg": 25
   }
  },
  "placements": [
@@ -33,15 +33,15 @@
    "body": "lego_brown_2x2",
    "piece": "brown 2x2",
    "span": [
-    4,
-    2,
-    5,
-    3
+    7,
+    3,
+    8,
+    4
    ],
    "open_xy": null,
    "layer": 1,
    "on_top_of": null,
-   "location": null,
+   "location": "north of the green board",
    "grasp_side": null
   }
  ],
@@ -63,26 +63,26 @@
     "body": "lego_brown_2x2",
     "piece": "brown 2x2",
     "span": [
-     4,
-     2,
-     5,
-     3
+     7,
+     3,
+     8,
+     4
     ],
     "layer": 1,
-    "lift_mm": 68.3,
+    "lift_mm": 68.2,
     "hold_force_N": 10.0,
     "rel_mm": [
-     23.94,
-     7.78,
+     0.01,
+     0.35,
      8.0
     ],
     "goal_mm": [
-     24.0,
-     8.0,
+     0.0,
+     0.0,
      8.0
     ],
     "seat_z_mm": -0.0,
-    "grid_err_mm": 0.23,
+    "grid_err_mm": 0.35,
     "board_moved_mm": 0.0
    }
   ],
@@ -126,14 +126,14 @@
      "why": "stage lifted"
     },
     {
-     "t": 5.45,
+     "t": 5.35,
      "cursor": 2,
      "stage": "at_target",
      "reward": 0.6,
      "why": "reached at_target"
     },
     {
-     "t": 5.45,
+     "t": 5.35,
      "cursor": 3,
      "stage": "at_target",
      "reward": 0.6,
@@ -168,48 +168,48 @@
      "why": "stage seated"
     }
    ],
-   "carried_time_s": 3.3,
+   "carried_time_s": 3.27,
    "drop": null,
    "drops": 0,
    "raw": {
     "level": 6,
-    "d_finger_surface_m": 0.0993,
+    "d_finger_surface_m": 0.0992,
     "contact": false,
     "pinched": false,
     "lift_m": 0.0032,
-    "xy_err_mm": 0.23,
+    "xy_err_mm": 0.35,
     "seat_dz_mm": -0.0,
-    "yaw_err_deg": 0.4,
+    "yaw_err_deg": 0.1,
     "upright": 1.0,
     "on_studs": true,
     "currently_seated": true,
-    "carried_time_s": 3.3,
+    "carried_time_s": 3.27,
     "drops": 0,
     "drop": null,
     "off_desk": false,
     "board_moved_m": 0.0,
-    "displaced_m": 0.1943
+    "displaced_m": 0.0797
    }
   },
   "rl": {
-   "ret": 4.6893,
-   "return_per_obj": 4.6893,
-   "rate_per_s": 0.4258,
+   "ret": 5.0166,
+   "return_per_obj": 5.0166,
+   "rate_per_s": 0.4556,
    "time": 0.0,
-   "reach": -0.8278,
-   "bonus": 5.5172,
+   "reach": -0.6534,
+   "bonus": 5.6701,
    "contact": 0.87,
-   "lift": 1.47,
-   "move": 1.1772,
+   "lift": 1.5283,
+   "move": 1.2717,
    "place": 2.0,
-   "progress": 4.6893,
-   "progress_per_obj": 4.6893,
-   "cost": -0.8278,
-   "cost_per_s": -0.0752,
+   "progress": 5.0166,
+   "progress_per_obj": 5.0166,
+   "cost": -0.6534,
+   "cost_per_s": -0.0593,
    "torque": 0.0,
    "table": 0.0,
    "drop": 0.0,
-   "potential0": 0.0353,
+   "potential0": 0.0521,
    "end_potential": 2.1,
    "peak_potential": 2.1,
    "n_objects": 1,
@@ -219,15 +219,15 @@
    "off_desk": false,
    "seconds": 11.01,
    "min_d_tip_cm": 0.25,
-   "mean_d_tip_cm": 3.9,
-   "end_d_tip_cm": 2.93,
+   "mean_d_tip_cm": 3.13,
+   "end_d_tip_cm": 2.91,
    "contact_s": 5.47,
-   "lifted_s": 3.73,
-   "max_lift_cm": 6.94,
+   "lifted_s": 3.7,
+   "max_lift_cm": 7.18,
    "min_d_goal_cm": 0.0,
    "max_table_n": 0.0,
    "table_contact_s": 0,
-   "max_torque_x_threshold": 0.51,
+   "max_torque_x_threshold": 0.41,
    "success": true
   }
  }

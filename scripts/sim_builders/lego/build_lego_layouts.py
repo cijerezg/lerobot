@@ -43,132 +43,134 @@ from lerobot.robots.rebot_b601_sim.tasks import task_for  # noqa: E402
 V1 = V.V1
 VT = V.VT
 CARRY_Z = 0.072
-OPEN_DEG = -90.0
+OPEN_NARROW_DEG = -90.0
+OPEN_WIDE_DEG = -180.0
 
 
 def _closer_ext_camera_line() -> str:
-    """Closer gooseneck top camera matching 2026-12-13 lego-v1 framing."""
-    tilt = np.radians(12.0)
+    """Far-desk gooseneck top camera matching real lego2..lego5 & rebot_val framing."""
+    tilt = np.radians(30.5)
     c45, s45 = np.cos(np.pi / 4), np.sin(np.pi / 4)
     ct, st = np.cos(tilt / 2), np.sin(tilt / 2)
     q = (c45 * ct, c45 * st, s45 * st, s45 * ct)
     q_str = " ".join(f"{x:.6f}" for x in q)
-    return f'    <camera name="ext" pos="0.44000 0.0 0.37000" quat="{q_str}" fovy="60.730" />\n'
+    return f'    <camera name="ext" pos="0.56000 0.00000 0.32500" quat="{q_str}" fovy="60.730" />\n'
 
 
-# 16 base layouts = 4 families x 4 configurations (3 single-piece + 1 multi-piece/stacking/clutter per family).
-# World frame: +x away from robot (down in top view), +y robot's left (right/east in top view), -y robot's right (left/west in top view).
+# 16 base layouts = 4 families x 4 configurations on the horizontal +90 deg green board (yellow (0, 0) L-corner at northeast / top-right).
+# World frame: +x away from robot (south/down in top view), -x toward robot (north/up in top view),
+# +y robot's left (east/right in top view), -y robot's right (west/left in top view).
 LAYOUTS: dict[str, dict] = {
     # --- Family 1: 2x6 long bricks + 2nd-layer stacking ---
     "lego_2x6_west_p1": dict(
-        note="white 2x6 west of vertical green board -> (2, 5)-(7, 6)",
-        lego_board=(0.37, 0.03, 0),
+        note="white 2x6 west of horizontal green board (+90) -> (9, 4)-(14, 5)",
+        lego_board=(0.38, 0.02, 90),
         lego_white_2x6=(0.38, -0.13, -12),
     ),
     "lego_2x6_east_p1": dict(
-        note="white 2x6 east of vertical green board -> (5, 1)-(10, 2)",
-        lego_board=(0.37, -0.03, 0),
+        note="white 2x6 east of horizontal green board (+90) -> (1, 4)-(6, 5)",
+        lego_board=(0.38, -0.02, 90),
         lego_white_2x6=(0.38, 0.13, 15),
     ),
     "lego_2x6_across_p1": dict(
-        note="white 2x6 west of horizontal green board (yaw -90) -> (1, 2)-(2, 7)",
-        lego_board=(0.36, 0.04, -90),
-        lego_white_2x6=(0.38, -0.14, 20),
+        note="white 2x6 west of horizontal green board (+90) -> north-south (12, 1)-(13, 6)",
+        lego_board=(0.38, 0.02, 90),
+        lego_white_2x6=(0.38, -0.13, -12),
     ),
     "lego_2x6_stack_p1": dict(
-        note="white 2x6 -> (4, 2)-(9, 3), then light blue 2x4 stacked -> (5, 2)-(8, 3) on top of white 2x6",
-        lego_board=(0.37, 0.00, 0),
+        note="white 2x6 -> (5, 4)-(10, 5), then light blue 2x4 stacked -> (6, 4)-(9, 5) on top of white 2x6",
+        lego_board=(0.38, 0.00, 90),
         lego_white_2x6=(0.38, -0.13, -10),
         lego_light_blue_2x4=(0.38, 0.13, 15),
     ),
     # --- Family 2: coloured & white 2x4 bricks + 3-piece clutter stacking ---
     "lego_2x4_white_p1": dict(
-        note="white 2x4 east of vertical green board -> (3, 2)-(6, 3)",
-        lego_board=(0.37, -0.03, 0),
+        note="white 2x4 east of horizontal green board (+90) -> (2, 3)-(5, 4)",
+        lego_board=(0.38, -0.02, 90),
         lego_white_2x4=(0.38, 0.13, 15),
     ),
     "lego_2x4_blue_p1": dict(
-        note="light blue 2x4 east of vertical green board with coloured distractors -> (2, 2)-(3, 5)",
-        lego_board=(0.37, -0.02, 0),
-        lego_light_blue_2x4=(0.38, 0.13, 35),
-        lego_dist_dark_brown_2x4=(0.34, -0.13, 10),
-        lego_dist_green_2x4=(0.41, -0.13, -20),
-        lego_dist_tan_2x2=(0.30, 0.17, 25),
-        lego_dist_orange_corner=(0.29, -0.09, -15),
+        note="light blue 2x4 east of horizontal green board (+90) with wide grip & coloured distractors -> (2, 2)-(3, 5)",
+        lego_board=(0.38, -0.02, 90),
+        lego_light_blue_2x4=(0.38, 0.12, 10),
+        lego_dist_dark_brown_2x4=(0.34, -0.14, 10),
+        lego_dist_green_2x4=(0.41, -0.14, -20),
+        lego_dist_tan_2x2=(0.30, 0.14, 25),
+        lego_dist_orange_corner=(0.30, -0.08, -15),
     ),
     "lego_2x4_brown_p1": dict(
-        note="brown 2x4 west of horizontal green board (yaw -90) -> (8, 3)-(11, 4)",
-        lego_board=(0.36, 0.04, -90),
-        lego_brown_2x4=(0.38, -0.14, -20),
+        note="brown 2x4 west of horizontal green board (+90) -> (10, 3)-(13, 4)",
+        lego_board=(0.38, 0.02, 90),
+        lego_brown_2x4=(0.38, -0.13, -15),
     ),
     "lego_2x4_clutter_p1": dict(
-        note="white 2x6 -> (2, 5)-(7, 6), brown 2x4 -> (9, 3)-(12, 4), white 2x2 stacked on brown 2x4 in clutter",
-        lego_board=(0.37, 0.01, 0),
+        note="white 2x6 -> (12, 1)-(13, 6), brown 2x4 -> (2, 4)-(5, 5), white 2x2 stacked on brown 2x4 in clutter",
+        lego_board=(0.38, 0.00, 90),
         lego_white_2x6=(0.39, -0.13, -12),
         lego_brown_2x4=(0.35, 0.13, 10),
-        lego_white_2x2=(0.42, 0.11, 30),
-        lego_dist_green_2x4=(0.31, -0.12, 18),
-        lego_dist_grey_2x4=(0.44, -0.09, 65),
+        lego_white_2x2=(0.42, 0.12, 30),
+        lego_dist_green_2x4=(0.31, -0.13, 18),
+        lego_dist_grey_2x4=(0.45, -0.10, 65),
         lego_dist_tan_2x4=(0.29, 0.10, -35),
-        lego_dist_yellow_2x2=(0.33, -0.18, 5),
-        lego_dist_red_tile_2x6=(0.46, 0.01, 88),
+        lego_dist_yellow_2x2=(0.34, -0.19, 5),
+        lego_dist_red_tile_2x6=(0.46, 0.01, 2),
     ),
     # --- Family 3: symmetric 2x2 squares + duplicate-disambiguated 2x2 tower ---
     "lego_2x2_east_p1": dict(
-        note="white 2x2 east of vertical green board -> (4, 3)-(5, 4)",
-        lego_board=(0.37, -0.03, 0),
-        lego_white_2x2=(0.38, 0.12, 30),
+        note="white 2x2 east of horizontal green board (+90) -> (3, 3)-(4, 4)",
+        lego_board=(0.38, -0.02, 90),
+        lego_white_2x2=(0.38, 0.11, 30),
     ),
     "lego_2x2_west_p1": dict(
-        note="light blue 2x2 west of vertical green board with distractors -> (8, 5)-(9, 6)",
-        lego_board=(0.37, 0.03, 0),
+        note="light blue 2x2 west of horizontal green board (+90) with distractors -> (11, 4)-(12, 5)",
+        lego_board=(0.38, 0.02, 90),
         lego_light_blue_2x2=(0.38, -0.12, -20),
         lego_dist_brown_2x4=(0.36, 0.14, 12),
-        lego_dist_tan_2x4=(0.43, -0.11, 55),
-        lego_dist_green_2x2=(0.31, -0.10, 10),
+        lego_dist_tan_2x4=(0.44, -0.12, 15),
+        lego_dist_green_2x2=(0.31, -0.11, 10),
     ),
     "lego_2x2_across_p1": dict(
-        note="brown 2x2 east of horizontal green board (yaw -90) -> (4, 2)-(5, 3)",
-        lego_board=(0.36, -0.04, -90),
-        lego_brown_2x2=(0.38, 0.13, 35),
+        note="brown 2x2 north of horizontal green board (+90) -> (7, 3)-(8, 4)",
+        lego_board=(0.38, 0.00, 90),
+        lego_brown_2x2=(0.30, 0.00, 25),
     ),
     "lego_2x2_tower_p1": dict(
-        note="two duplicate white 2x2 bricks (west then east of green board) stacked at (6, 3)-(7, 4)",
-        lego_board=(0.37, 0.00, 0),
+        note="two duplicate white 2x2 bricks (west then east of green board) stacked at (7, 3)-(8, 4)",
+        lego_board=(0.38, 0.00, 90),
         lego_white_2x2=(0.38, -0.12, 20),
         lego_white_2x2_2=(0.38, 0.12, -15),
     ),
     # --- Family 4: special shapes (2x2 corner, tan 2x3, white 1x6) + 4-piece full clutter build ---
     "lego_special_corner_p1": dict(
-        note="white 2x2 corner east of vertical green board -> (4, 2)-(5, 3) open (4, 2)",
-        lego_board=(0.37, -0.03, 0),
-        lego_white_corner=(0.37, 0.12, -10),
+        note="white 2x2 corner east of horizontal green board (+90) -> (3, 3)-(4, 4) open southeast",
+        lego_board=(0.38, -0.02, 90),
+        lego_white_corner=(0.37, 0.11, -10),
     ),
     "lego_special_2x3_p1": dict(
-        note="tan 2x3 west of vertical green board -> (9, 2)-(11, 3)",
-        lego_board=(0.37, 0.03, 0),
+        note="tan 2x3 west of horizontal green board (+90) -> (10, 3)-(12, 4)",
+        lego_board=(0.38, 0.02, 90),
         lego_tan_2x3=(0.38, -0.12, 15),
     ),
     "lego_special_1x6_p1": dict(
-        note="white 1x6 east of vertical green board -> (5, 2)-(10, 2)",
-        lego_board=(0.37, -0.03, 0),
+        note="white 1x6 east of horizontal green board (+90) -> (3, 3)-(8, 3)",
+        lego_board=(0.38, -0.02, 90),
         lego_white_1x6=(0.38, 0.13, -10),
     ),
     "lego_special_four_p1": dict(
         note="four pieces (white 2x6, green 2x4, white 2x2, white 2x2 corner) in full LEGO clutter",
-        lego_board=(0.37, 0.01, 0),
+        lego_board=(0.38, 0.00, 90),
         lego_white_2x6=(0.39, -0.13, -15),
-        lego_green_2x4=(0.34, 0.13, 8),
-        lego_white_2x2=(0.42, -0.08, 40),
-        lego_white_corner=(0.40, 0.12, -10),
-        lego_dist_dark_brown_2x4=(0.32, -0.13, 20),
+        lego_green_2x4=(0.34, 0.13, 10),
+        lego_white_2x2=(0.30, -0.03, 40),
+        lego_white_corner=(0.41, 0.13, -10),
+        lego_dist_dark_brown_2x4=(0.32, -0.14, 20),
         lego_dist_grey_2x4=(0.29, 0.09, -40),
-        lego_dist_tan_2x4=(0.44, -0.15, 70),
-        lego_dist_brown_2x2=(0.35, -0.19, 15),
-        lego_dist_light_blue_2x2=(0.44, 0.09, -20),
+        lego_dist_tan_2x4=(0.45, -0.14, 15),
+        lego_dist_brown_2x2=(0.36, -0.19, 15),
+        lego_dist_light_blue_2x2=(0.45, 0.09, -20),
         lego_dist_grey_2x2=(0.37, 0.19, 30),
-        lego_dist_orange_corner=(0.28, -0.06, 15),
-        lego_dist_red_tile_2x6=(0.46, 0.01, 86),
+        lego_dist_orange_corner=(0.29, -0.09, 15),
+        lego_dist_red_tile_2x6=(0.46, 0.00, 2),
     ),
 }
 
@@ -266,7 +268,9 @@ def run_lego_moves(
         push_z = layer_top_z - 0.0015
         carry_z = max(CARRY_Z, layer_top_z + 0.045)
 
-        axis_offset = 0.0 if p.grasp_side == "short" else np.pi / 2.0
+        is_wide = p.grip_mode == "wide"
+        open_deg = OPEN_WIDE_DEG if is_wide else OPEN_NARROW_DEG
+        axis_offset = 0.0 if is_wide else np.pi / 2.0
         candidates = []
         for sign0 in (1.0, -1.0):
             a0 = V.yaw_of(d, bid) + axis_offset
@@ -299,9 +303,9 @@ def run_lego_moves(
         # 1-2. Approach & grasp
         pinch.last = None
         bias[:] = 0.0
-        reach(xy0, carry_z, close0, OPEN_DEG, 1.4)
-        fix(xy0, carry_z, close0, OPEN_DEG)
-        reach(xy0, grasp_z, close0, OPEN_DEG, 0.8)
+        reach(xy0, carry_z, close0, open_deg, 1.4)
+        fix(xy0, carry_z, close0, open_deg)
+        reach(xy0, grasp_z, close0, open_deg, 0.8)
         reach(xy0, grasp_z, close0, V.CLOSE_DEG, 0.6)
         k0 = len(force)
         reach(xy0, grasp_z, close0, V.CLOSE_DEG, 0.25)
@@ -320,8 +324,8 @@ def run_lego_moves(
             reach(tip_xy, float(z), close1, V.CLOSE_DEG, 0.30)
 
         # 4. Release onto studs (triggers on_studs -> cursor advances to 'push in <piece>')
-        reach(tip_xy, place_z, close1, OPEN_DEG, 0.50)
-        reach(tip_xy, release_clear_z, close1, OPEN_DEG, 0.45)
+        reach(tip_xy, place_z, close1, open_deg, 0.50)
+        reach(tip_xy, release_clear_z, close1, open_deg, 0.45)
 
         # 5. Plunger push in: close jaws to 0 deg and press straight down onto brick roof (2 taps for 6-stud bricks)
         long_dir = np.array([np.cos(brick_world_yaw), np.sin(brick_world_yaw)])

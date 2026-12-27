@@ -76,6 +76,7 @@ class JointSingleSeqParams:
     attn_mode: str = field(default_factory=_default_attn_mode)
     depth_cond_in_dim: int | None = None
     depth_cond_mode: str = "legacy"
+    torque_in_dim: int | None = None
     split_cond_groups: dict[str, int] = field(default_factory=dict)
 
 
@@ -484,6 +485,15 @@ class JointSingleSeq(nn.Module):
                 mode=params.depth_cond_mode,
                 num_heads=params.num_heads,
             )
+        self.torque_head: nn.Module | None = None
+        if params.torque_in_dim is not None:
+            from ..torque_head import build_torque_head
+
+            self.torque_head = build_torque_head(
+                params.torque_in_dim,
+                params.hidden_size,
+                num_heads=params.num_heads,
+            )
 
         self.time_in = MLPEmbedder(in_dim=256, hidden_dim=params.hidden_size, disable_bias=True)
         self.vector_in: nn.Module = (
@@ -605,11 +615,69 @@ class JointSingleSeq(nn.Module):
             if hasattr(module, "attn_mode"):
                 module.attn_mode = params.attn_mode
 
+    def _iter_compilable_blocks(self):
+        for blocks in self.content_mode_blocks.values():
+            yield from blocks
+        yield from self.txt_mode_blocks
+        yield from self.single_blocks
+        if self.depth_late_blocks > 0:
+            for blocks in self.late_content_mode_blocks.values():
+                yield from blocks
+            yield from self.late_txt_mode_blocks
+        if self.torque_head is not None and hasattr(self.torque_head, "blocks"):
+            yield from self.torque_head.blocks
+        if self.depth_head is not None and hasattr(self.depth_head, "blocks"):
+            yield from self.depth_head.blocks
+
+    def compile_blocks(self, *, mode: str = "default") -> None:
+        """Attach ``torch.compile`` wrappers to each transformer block without changing ``state_dict`` keys."""
+        for block in self._iter_compilable_blocks():
+            if getattr(block, "_compiled_call", None) is None:
+                block._compiled_call = torch.compile(block.forward, mode=mode)
+
+    def clear_compiled_blocks(self) -> None:
+        for block in self._iter_compilable_blocks():
+            if hasattr(block, "_compiled_call"):
+                block._compiled_call = None
+
     def _run_block(self, block, *args, **kwargs):
+        compiled_fn = getattr(block, "_compiled_call", None)
+        use_compiled = (
+            compiled_fn is not None
+            and not block._forward_hooks
+            and not block._forward_pre_hooks
+        )
+        fn = compiled_fn if use_compiled else block
         if self.training and getattr(self, "gradient_checkpointing", False):
             if _any_requires_grad(args) or any(p.requires_grad for p in block.parameters()):
-                return checkpoint(block, *args, use_reentrant=False, **kwargs)
-        return block(*args, **kwargs)
+                return checkpoint(fn, *args, use_reentrant=False, **kwargs)
+        return fn(*args, **kwargs)
+
+    @torch.no_grad()
+    def encode_text_stem(self, ctx: Tensor, ctx_ids: Tensor) -> Tensor:
+        """Run ``txt_in`` + ``txt_mode_blocks`` at ``timesteps_ctx = 0, vector = 0`` -> ``(B, L, hidden_size)``."""
+        stem_dev = self.txt_in.weight.device
+        stem_dtype = self.txt_in.weight.dtype
+        out_dev, out_dtype = ctx.device, ctx.dtype
+        b, seq_len, _ = ctx.shape
+        ctx_s = ctx.to(device=stem_dev, dtype=stem_dtype)
+        ids_s = ctx_ids.to(device=stem_dev)
+        time_dev = self.time_in.in_layer.weight.device
+        ts_ctx = torch.zeros(b * seq_len, device=time_dev, dtype=torch.float32)
+        vec_ctx = rearrange(self.embed_timesteps(ts_ctx, stem_dtype), "(b t) d -> b t d", b=b).to(stem_dev)
+        if isinstance(self.vector_in, MLPEmbedder):
+            vec_dev = self.vector_in.in_layer.weight.device
+            vec_in_dim = int(self.params.vec_in_dim or 768)
+            vec_emb = self.vector_in(
+                torch.zeros(b, vec_in_dim, device=vec_dev, dtype=self.vector_in.in_layer.weight.dtype)
+            ).to(device=stem_dev, dtype=stem_dtype)
+            vec_ctx = vec_ctx + vec_emb[:, None, :]
+        early_txt_mod, _ = self.early_stream_modulations["txt"](vec_ctx)
+        txt = self.txt_in(ctx_s)
+        pe_ctx = self.pe_embedder(ids_s)
+        for block in self.txt_mode_blocks:
+            txt = block(txt, pe_ctx, early_txt_mod)
+        return txt.to(device=out_dev, dtype=out_dtype).clone()
 
     def embed_timesteps(self, ts: Tensor, out_dtype: torch.dtype) -> Tensor:
         """Sinusoid + ``time_in`` in the precision of ``time_in``'s own weights, outside autocast.
@@ -633,6 +701,9 @@ class JointSingleSeq(nn.Module):
         pag_strength: float = 1.0,
         x_depth_cond: Tensor | None = None,
         x_depth_cond_ids: Tensor | None = None,
+        x_torque: Tensor | None = None,
+        x_torque_ids: Tensor | None = None,
+        x_torque_timesteps: Tensor | None = None,
         **kwargs: Tensor,
     ) -> dict[str, Tensor]:
         assert vector.ndim == 2
@@ -689,13 +760,20 @@ class JointSingleSeq(nn.Module):
             vec_by_mod[k] = vec_by_mod[k] + vector_emb[:, None, :]
         vec_ctx = vec_ctx + vector_emb[:, None, :]
 
+        prestemmed_txt = (
+            ctx.shape[-1] == self.hidden_size
+            and self.hidden_size != self.params.context_in_dim
+        )
+
         early_content_mods: dict[str, tuple] = {}
         for key in self.early_stream_modulations:
             if key == "txt":
                 continue
             mod, _ = self.early_stream_modulations[key](vec_by_mod[key])
             early_content_mods[key] = mod
-        early_txt_mod, _ = self.early_stream_modulations["txt"](vec_ctx)
+        early_txt_mod = None
+        if not prestemmed_txt:
+            early_txt_mod, _ = self.early_stream_modulations["txt"](vec_ctx)
 
         single_content_mods: dict[str, list] = {}
         for key in self.single_stream_modulations:
@@ -715,7 +793,7 @@ class JointSingleSeq(nn.Module):
             late_txt_mod, _ = self.late_stream_modulations["txt"](vec_ctx)
 
         content_by_mod = {k: self.emb_in[k](x_by_mod[k]) for k in all_mods}
-        txt = self.txt_in(ctx)
+        txt = ctx if prestemmed_txt else self.txt_in(ctx)
 
         pe_by_mod = {k: self.pe_embedder(ids_by_mod[k]) for k in all_mods}
         pe_ctx = self.pe_embedder(ctx_ids)
@@ -725,7 +803,8 @@ class JointSingleSeq(nn.Module):
                 content_by_mod[m] = self._run_block(
                     self.content_mode_blocks[m][d], content_by_mod[m], pe_by_mod[m], early_content_mods[m]
                 )
-            txt = self._run_block(self.txt_mode_blocks[d], txt, pe_ctx, early_txt_mod)
+            if not prestemmed_txt and early_txt_mod is not None:
+                txt = self._run_block(self.txt_mode_blocks[d], txt, pe_ctx, early_txt_mod)
 
         img = torch.cat([content_by_mod[k] for k in active], dim=1)
         content_mod = tuple(torch.cat([single_content_mods[k][i] for k in active], dim=1) for i in range(3))
@@ -751,6 +830,20 @@ class JointSingleSeq(nn.Module):
             img = torch.cat([img, d_tok], dim=1)
             content_mod = tuple(torch.cat([content_mod[i], d_mod[i]], dim=1) for i in range(3))
             pe_content = torch.cat([pe_content, d_pe], dim=2)
+        torque_span: tuple[int, int] | None = None
+        vec_trq: Tensor | None = None
+        if x_torque is not None:
+            if self.torque_head is None or x_torque_ids is None or x_torque_timesteps is None:
+                raise ValueError("x_torque requires torque_head, x_torque_ids, and x_torque_timesteps")
+            ts_trq = rearrange(x_torque_timesteps, "b t -> (b t)")
+            vec_trq = rearrange(self.embed_timesteps(ts_trq, dtype), "(b t) d -> b t d", b=batch_size)
+            vec_trq = vec_trq + vector_emb[:, None, :]
+            t_pe = self.pe_embedder(x_torque_ids)
+            t_tok, t_mod = self.torque_head.encode(x_torque, t_pe, vec_trq, run_block=self._run_block)
+            torque_span = (img.shape[1], img.shape[1] + t_tok.shape[1])
+            img = torch.cat([img, t_tok], dim=1)
+            content_mod = tuple(torch.cat([content_mod[i], t_mod[i]], dim=1) for i in range(3))
+            pe_content = torch.cat([pe_content, t_pe], dim=2)
         pe = torch.cat((pe_ctx, pe_content), dim=2)
 
         for i, block in enumerate(self.single_blocks):
@@ -789,4 +882,6 @@ class JointSingleSeq(nn.Module):
             for name, length in zip(names_by_mod[k], lens_by_mod[k], strict=True):
                 out[name] = final[k][:, pos : pos + length]
                 pos += length
+        if torque_span is not None and vec_trq is not None and self.torque_head is not None:
+            out["x_torque"] = self.torque_head.decode(img[:, torque_span[0] : torque_span[1]], vec_trq)
         return out

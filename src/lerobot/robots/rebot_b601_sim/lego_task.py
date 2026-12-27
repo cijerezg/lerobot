@@ -6,11 +6,11 @@ Board coordinate system (8x16 green baseplate ``lego_board``):
 - ``x in 0..15`` runs along the long 16-stud edge away from ``(0, 0)`` (``local_x = (7.5 - x) * 8 mm``).
 - ``y in 0..7`` runs along the short 8-stud edge away from ``(0, 0)`` (``local_y = (3.5 - y) * 8 mm``).
 
-Per-piece 5-step rubric script (+ final ``return home`` at cursor ``5 * n``):
-  0: ``approach <piece>[ <location>][ along long side | along short side]``
-  1: ``grasp <piece>[ <location>][ along long side | along short side]``
-  2: ``move <piece> to (x1, y1)-(x2, y2)[ open (xo, yo)][ on top of <piece> | second layer | third layer]``
-  3: ``release <piece>``
+Per-piece 5-step rubric script (+ final ``return home`` at cursor ``5 * n``; revised 2026-12-25 Option 1 rubric):
+  0: ``approach <piece> <location>[ with narrow grip | with wide grip]``
+  1: ``grasp <piece> <location>[ with narrow grip | with wide grip]``
+  2: ``move <piece>[ oriented east-west | oriented north-south | open <corner>][ stacked] to <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner of <the green board | [pos ]support_piece>``
+  3: ``release <piece>[ oriented east-west | oriented north-south | open <corner>][ stacked] at <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner of <the green board | [pos ]support_piece>``
   4: ``push in <piece>``
 
 6-stage physical ladder per piece ``i`` (stage value within piece, subtask cursor ``5 * i + c`` it justifies):
@@ -86,6 +86,47 @@ def _periodic_angle_err_deg(delta_rad: float, period_rad: float) -> float:
     return float(np.degrees(abs(wrapped)))
 
 
+_CORNER_INWARD = {
+    "northeast": ("south", "west"),
+    "northwest": ("south", "east"),
+    "southeast": ("north", "west"),
+    "southwest": ("north", "east"),
+}
+_OPPOSITE_DIR = {"north": "south", "south": "north", "east": "west", "west": "east"}
+
+
+def _stud_compass_bounds(
+    span: tuple[int, int, int, int],
+    board_yaw_deg: float,
+) -> tuple[int, int, int, int, int, int]:
+    """Map board-local stud span ``(x1, y1, x2, y2)`` to top-camera ``(n1, s2, e1, w2, board_ns, board_ew)``.
+
+    In ``top`` camera coordinates:
+    - ``n_idx`` runs ``0..board_ns-1`` from ``north`` (upper edge in ``top``) to ``south`` (lower edge).
+    - ``e_idx`` runs ``0..board_ew-1`` from ``east`` (right edge in ``top``) to ``west`` (left edge).
+    """
+    x1, y1, x2, y2 = span
+    yaw_mod = int(round(board_yaw_deg)) % 360
+    if yaw_mod == 90:
+        # Horizontal board matching lego2..lego5: yellow (0, 0) at northeast; x: east->west, y: north->south
+        return (y1, y2, x1, x2, BOARD_NY, BOARD_NX)
+    if yaw_mod == 270:
+        # Legacy -90 deg horizontal board: yellow (0, 0) at southwest; x: west->east, y: south->north
+        return (BOARD_NY - 1 - y2, BOARD_NY - 1 - y1, BOARD_NX - 1 - x2, BOARD_NX - 1 - x1, BOARD_NY, BOARD_NX)
+    if yaw_mod == 0:
+        # Legacy 0 deg vertical board: yellow (0, 0) at southeast; x: south->north, y: east->west
+        return (BOARD_NX - 1 - x2, BOARD_NX - 1 - x1, y1, y2, BOARD_NX, BOARD_NY)
+    if yaw_mod == 180:
+        return (x1, x2, BOARD_NY - 1 - y2, BOARD_NY - 1 - y1, BOARD_NX, BOARD_NY)
+    raise ValueError(f"Unsupported board_yaw_deg={board_yaw_deg}; expected multiple of 90 deg")
+
+
+def _format_signed_offset(val: int, inward_dir: str) -> str:
+    if val >= 0:
+        return f"{val} {inward_dir}"
+    return f"{-val} {_OPPOSITE_DIR[inward_dir]}"
+
+
 @dataclass(frozen=True)
 class LegoPlacement:
     """Specification of one target LEGO piece placement in ``annotation_rubric.md`` section 2.1 coordinates."""
@@ -97,7 +138,10 @@ class LegoPlacement:
     layer: int = 1
     on_top_of: str | None = None
     location: str | None = None
-    grasp_side: str | None = "long"  # "long" | "short" | None (None for 2x2 and 2x2 corner)
+    grasp_side: str | None = "narrow"  # "narrow" ("long") | "wide" ("short") | None (None for 2x2 and 2x2 corner)
+    board_yaw_deg: float = 90.0
+    support_span: tuple[int, int, int, int] | None = None
+    ref_corner: str | None = None
 
     @property
     def is_corner(self) -> bool:
@@ -107,6 +151,16 @@ class LegoPlacement:
     def is_square(self) -> bool:
         x1, y1, x2, y2 = self.span
         return not self.is_corner and (x2 - x1) == (y2 - y1)
+
+    @property
+    def grip_mode(self) -> str | None:
+        if self.grasp_side is None:
+            return None
+        if self.grasp_side in ("narrow", "long"):
+            return "narrow"
+        if self.grasp_side in ("wide", "short"):
+            return "wide"
+        raise ValueError(f"Unknown grasp_side={self.grasp_side!r}; expected 'narrow'/'long', 'wide'/'short', or None")
 
     def slot_geometry(self) -> tuple[float, float, float, float, float]:
         """Return ``(slot_x, slot_y, expected_z, slot_yaw_rad, yaw_period_rad)`` in ``lego_board`` local frame."""
@@ -139,32 +193,68 @@ class LegoPlacement:
             period = np.pi
         return (slot_x, slot_y, expected_z, float(np.radians(yaw_deg)), float(period))
 
+    def _target_pose_clause(self) -> str:
+        n1, s2, e1, w2, _, _ = _stud_compass_bounds(self.span, self.board_yaw_deg)
+        if self.is_corner:
+            if self.open_xy is None:
+                raise ValueError(f"Corner piece {self.body} requires open_xy")
+            xo, yo = self.open_xy
+            on1, _, oe1, _, _, _ = _stud_compass_bounds((xo, yo, xo, yo), self.board_yaw_deg)
+            ns_word = "north" if on1 == n1 else "south"
+            ew_word = "east" if oe1 == e1 else "west"
+            return f" open {ns_word}{ew_word}"
+        if self.is_square:
+            return ""
+        span_ns = s2 - n1 + 1
+        span_ew = w2 - e1 + 1
+        return " oriented east-west" if span_ew > span_ns else " oriented north-south"
+
+    def _placement_coords_clause(self) -> tuple[bool, str]:
+        n1, s2, e1, w2, board_ns, board_ew = _stud_compass_bounds(self.span, self.board_yaw_deg)
+        is_stacked = self.layer >= 2 or self.on_top_of is not None
+        if is_stacked:
+            ref_name = self.on_top_of or "white 2x2"
+            sup = self.support_span if self.support_span is not None else self.span
+            ref_n1, ref_s2, ref_e1, ref_w2, _, _ = _stud_compass_bounds(sup, self.board_yaw_deg)
+        else:
+            ref_name = "the green board"
+            ref_n1, ref_s2, ref_e1, ref_w2 = 0, board_ns - 1, 0, board_ew - 1
+
+        if self.ref_corner is not None:
+            corner = self.ref_corner
+        else:
+            # Visibility-first default (arm enters top view from north): prefer southwest on west half, southeast on east half.
+            center_e = 0.5 * (e1 + w2)
+            corner = "southwest" if center_e >= 0.5 * (board_ew - 1) else "southeast"
+
+        inward_ns, inward_ew = _CORNER_INWARD[corner]
+        d_ns = (n1 - ref_n1) if inward_ns == "south" else (ref_s2 - s2)
+        d_ew = (e1 - ref_e1) if inward_ew == "west" else (ref_w2 - w2)
+        coords = f"{_format_signed_offset(d_ns, inward_ns)}, {_format_signed_offset(d_ew, inward_ew)} from {corner} corner of {ref_name}"
+        return is_stacked, coords
+
     def subtasks(self) -> tuple[str, str, str, str, str]:
-        """Exact 5-step rubric section 2.1 subtask strings for this piece."""
-        x1, y1, x2, y2 = self.span
-        loc = f" {self.location}" if self.location else ""
+        """Exact 5-step rubric section 2.1 (2026-12-25) subtask strings for this piece."""
+        loc = f" {self.location}" if self.location else " north of the green board"
         if self.is_corner or self.is_square:
             if self.grasp_side is not None:
                 raise ValueError(f"Symmetric/corner piece {self.piece!r} must have grasp_side=None")
-            side = ""
+            grip_clause = ""
         else:
-            if self.grasp_side not in ("long", "short"):
-                raise ValueError(f"Rectangular piece {self.piece!r} requires grasp_side in ('long', 'short')")
-            side = f" along {self.grasp_side} side"
-        open_clause = f" open ({self.open_xy[0]}, {self.open_xy[1]})" if self.open_xy is not None else ""
-        if self.on_top_of:
-            layer_clause = f" on top of {self.on_top_of}"
-        elif self.layer == 2:
-            layer_clause = " second layer"
-        elif self.layer == 3:
-            layer_clause = " third layer"
-        else:
-            layer_clause = ""
+            mode = self.grip_mode
+            if mode not in ("narrow", "wide"):
+                raise ValueError(f"Rectangular piece {self.piece!r} requires grasp_side in ('narrow'/'long', 'wide'/'short')")
+            grip_clause = f" with {mode} grip"
+
+        pose_clause = self._target_pose_clause()
+        is_stacked, coords_clause = self._placement_coords_clause()
+        stack_to = " stacked to " if is_stacked else " to "
+        stack_at = " stacked at " if is_stacked else " at "
         return (
-            f"approach {self.piece}{loc}{side}",
-            f"grasp {self.piece}{loc}{side}",
-            f"move {self.piece} to ({x1}, {y1})-({x2}, {y2}){open_clause}{layer_clause}",
-            f"release {self.piece}",
+            f"approach {self.piece}{loc}{grip_clause}",
+            f"grasp {self.piece}{loc}{grip_clause}",
+            f"move {self.piece}{pose_clause}{stack_to}{coords_clause}",
+            f"release {self.piece}{pose_clause}{stack_at}{coords_clause}",
             f"push in {self.piece}",
         )
 
