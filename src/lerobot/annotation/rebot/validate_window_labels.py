@@ -13,8 +13,20 @@ import re
 import sys
 from pathlib import Path
 
-VALID_CLASSES = {"pick", "place", "approach", "grasp", "move", "release", "adjust", "push in", "reposition", "return home"}
-LEGO_CLASSES = {"pick", "place", "adjust", "push in", "reposition", "return home"}
+VALID_CLASSES = {
+    "pick",
+    "place",
+    "push off",
+    "approach",
+    "grasp",
+    "move",
+    "release",
+    "adjust",
+    "push in",
+    "reposition",
+    "return home",
+}
+LEGO_CLASSES = {"pick", "place", "adjust", "push in", "push off", "reposition", "return home"}
 VALID_QUALITIES = {"high", "neutral", "bad"}
 VALID_MISTAKES = {"failed_close", "ejected", "slip", "drop", "knock", "other"}
 MARKER_COLORS = {"orange", "black", "white", "yellow", "tan", "brown"}
@@ -40,8 +52,7 @@ PIECE_PAT = r"(?:light blue|light brown|dark green|[a-z]+) \d+x\d+(?: corner)?"
 MARKER_PAT = r"(?:the )?(?P<mcol>orange|black|white|yellow|tan|brown)(?: marker)?"
 MARKER_ANON_PAT = r"(?:the )?(?:orange|black|white|yellow|tan|brown)(?: marker)?"
 
-# Marker-relative target body (e.g. "1 down and 1 right from the orange marker", "1 down from the black marker",
-# "2 right from the black marker", "1 up and 1 left from the brown marker"):
+# Marker-relative target body (e.g. "1 down and 1 right from the orange marker", "1 down from the black marker"):
 MARKER_TARGET_RE = re.compile(
     r"^(?:"
     r"(?P<dy>\d+) (?P<vdir>down|up)(?: and (?P<dx>\d+) (?P<hdir>left|right))?"
@@ -52,30 +63,48 @@ MARKER_TARGET_RE = re.compile(
     + r"$"
 )
 
-# Piece-relative or visibility-fallback target body (when markers are occluded / off-screen, or stacking on a piece):
+# Stacking target body:
+# - Exact 1-to-1 stack (ONLY allowed when L_piece == L_support!): "on [left|right ]<support_piece>"
+# - Unambiguous partial stack (REQUIRED when L_piece < L_support!):
+#   "on the top of [left|right ]<support_piece>"
+#   "in the middle of [left|right ]<support_piece>"
+#   "on the bottom of [left|right ]<support_piece>"
+#   "at <k> down on [left|right ]<support_piece>"
+STACK_TARGET_RE = re.compile(
+    r"^(?:"
+    rf"(?P<part_word>on (?:the )?(?:top|bottom)(?: end)? of|in (?:the )?middle of) {POS_MOD_PAT}(?P<part_piece>{PIECE_PAT})"
+    r"|"
+    rf"at (?P<s_off>\d+) (?P<s_dir>down|up) on {POS_MOD_PAT}(?P<off_piece>{PIECE_PAT})"
+    r"|"
+    rf"on {POS_MOD_PAT}(?P<exact_piece>{PIECE_PAT})"
+    r")$"
+)
+
+# Piece-neighbor or board-side visibility fallback target body:
 FALLBACK_TARGET_RE = re.compile(
     r"^(?:"
-    rf"(?:(?P<s_off>\d+) (?:down|up) )?on (?:top of |bottom of |middle of )?{POS_MOD_PAT}(?P<sup_piece>{PIECE_PAT})"
-    r"|"
     rf"(?:(?P<n_off>\d+) )?(?:directly )?(?:left|right) of {POS_MOD_PAT}(?P<nbr_piece>{PIECE_PAT})"
     r"|"
     rf"(?:(?P<v_off>\d+) )?(?:directly )?(?:above|below) {POS_MOD_PAT}(?P<vnbr_piece>{PIECE_PAT})"
     r"|"
     r"(?:on|at|in|near|by) (?:the )?(?:left|right|top|bottom|middle|center|upper|lower)(?: (?:side|half|part|end))?(?: of the (?:green )?board)?"
     r"|"
-    r"on the (?:green )?board"
+    r"off the (?:green )?board"
     r")$"
 )
 
 PLACE_VERB_RE = re.compile(rf"^(?P<verb>place|adjust) (?P<piece>{PIECE_PAT}) (?P<target>.+)$")
 PICK_VERB_RE = re.compile(rf"^(?P<verb>pick|reposition) {POS_MOD_PAT}(?P<piece>{PIECE_PAT}) (?P<where>.+)$")
 PUSH_IN_RE = re.compile(rf"^push in (?P<piece>{PIECE_PAT})$")
+PUSH_OFF_RE = re.compile(rf"^push {POS_MOD_PAT}(?P<piece>{PIECE_PAT}) off the (?:green )?board$")
 
 PICK_WHERE_RE = re.compile(
     r"^(?:"
     r"(?:by|near) " + MARKER_ANON_PAT
     + r"|"
-    + rf"on (?:the (?:green )?board(?: (?:by|near) {MARKER_ANON_PAT})?|(?:top of |bottom of )?{POS_MOD_PAT}{PIECE_PAT})"
+    + rf"(?:on (?:(?:the )?(?:top|bottom)(?: end)? of |in (?:the )?middle of )?|in (?:the )?middle of ){POS_MOD_PAT}{PIECE_PAT}"
+    + r"|"
+    + rf"on the (?:green )?board(?: (?:by|near) {MARKER_ANON_PAT})?"
     + r"|"
     + rf"(?:left|right|above|below) of {POS_MOD_PAT}{PIECE_PAT}"
     + r"|"
@@ -84,28 +113,40 @@ PICK_WHERE_RE = re.compile(
 )
 
 
-def _check_piece_dims(piece_str: str, prefix: str) -> list[str]:
-    errs: list[str] = []
+def _parse_dims(piece_str: str) -> tuple[int, int] | None:
     dm = DIM_RE.search(piece_str)
     if not dm:
+        return None
+    return int(dm.group(1)), int(dm.group(2))
+
+
+def _check_piece_dims(piece_str: str, prefix: str) -> list[str]:
+    errs: list[str] = []
+    dims = _parse_dims(piece_str)
+    if dims is None:
         errs.append(f"{prefix}: missing piece dimensions <WxL> in {piece_str!r}")
         return errs
-    w, l = int(dm.group(1)), int(dm.group(2))
+    w, l = dims
     if w > l:
         errs.append(f"{prefix}: piece dimensions must have W <= L (e.g. 2x4, not 4x2), got {piece_str!r}")
     return errs
 
 
-def _validate_target_body(target: str, prefix: str) -> list[str]:
+def _validate_target_body(target: str, piece_str: str | None, prefix: str) -> list[str]:
     errs: list[str] = []
     if FORBIDDEN_COMPASS_RE.search(target):
         errs.append(
             f"{prefix} ({target!r}): use robot/wrist perspective (left/right, up/down, above/below), never compass words (north/south/east/west)"
         )
     if FORBIDDEN_BOILERPLATE_RE.search(target):
+        errs.append(f"{prefix} ({target!r}): omit 'oriented ...', 'narrow/wide grip', and 'flush'/'stacked'")
+
+    # Catch bare "<k> down on <piece>" without "at" (which visually collides as "2x2 2 down")
+    if re.match(rf"^\d+ (?:down|up) on {POS_MOD_PAT}{PIECE_PAT}$", target):
         errs.append(
-            f"{prefix} ({target!r}): omit 'oriented ...', 'narrow/wide grip', and 'flush'/'stacked'"
+            f"{prefix} ({target!r}): write 'on the top of / in the middle of / on the bottom of <support>' (or 'at <k> down on <support>' with 'at'), never bare '<k> down on ...'"
         )
+        return errs
 
     mm = MARKER_TARGET_RE.match(target)
     if mm:
@@ -119,7 +160,9 @@ def _validate_target_body(target: str, prefix: str) -> list[str]:
         if not (0 <= dy <= 7):
             errs.append(f"{prefix} ({target!r}): vertical stud offset {dy} out of 8-row board range [0, 7]")
         if dx_str is not None and dx == 0:
-            errs.append(f"{prefix} ({target!r}): omit '0 {hdir}' when aligned with the {mcol} marker (write e.g. '{dy} {vdir or 'down'} from the {mcol} marker')")
+            errs.append(
+                f"{prefix} ({target!r}): omit '0 {hdir}' when aligned with the {mcol} marker (write e.g. '{dy} {vdir or 'down'} from the {mcol} marker')"
+            )
         if dx > 4:
             errs.append(
                 f"{prefix} ({target!r}): horizontal offset {dx} {hdir} from {mcol} exceeds closest-marker territory (max 3; switch to the neighboring marker)"
@@ -134,25 +177,44 @@ def _validate_target_body(target: str, prefix: str) -> list[str]:
             errs.append(f"{prefix} ({target!r}): bottom-edge marker '{mcol}' must count 'up', not 'down'")
         return errs
 
+    sm = STACK_TARGET_RE.match(target)
+    if sm:
+        sup = sm.group("part_piece") or sm.group("off_piece") or sm.group("exact_piece")
+        assert sup is not None
+        errs.extend(_check_piece_dims(sup, prefix))
+        p_dims = _parse_dims(piece_str) if piece_str else None
+        s_dims = _parse_dims(sup)
+        if sm.group("exact_piece") and p_dims and s_dims:
+            if p_dims[1] < s_dims[1]:
+                errs.append(
+                    f"{prefix} ({target!r}): ambiguous partial stack! Placing a {p_dims[0]}x{p_dims[1]} on a {s_dims[0]}x{s_dims[1]} has {s_dims[1] - p_dims[1] + 1} positions — "
+                    f"specify 'on the top of {sup}', 'in the middle of {sup}', 'on the bottom of {sup}', or 'at <k> down on {sup}'"
+                )
+        if sm.group("part_piece") and p_dims and s_dims and p_dims == s_dims:
+            errs.append(
+                f"{prefix} ({target!r}): 1-to-1 stack of {p_dims[0]}x{p_dims[1]} on {s_dims[0]}x{s_dims[1]} should simply say 'on [left|right ]{sup}'"
+            )
+        if sm.group("s_off") is not None and s_dims:
+            s_off = int(sm.group("s_off"))
+            max_off = max(0, s_dims[1] - (p_dims[1] if p_dims else 2))
+            if s_off > max_off:
+                errs.append(
+                    f"{prefix} ({target!r}): stack offset 'at {s_off} down' exceeds valid range [0, {max_off}] for {piece_str or 'piece'} on {sup}"
+                )
+        return errs
+
     fm = FALLBACK_TARGET_RE.match(target)
     if fm:
-        for grp in ("sup_piece", "nbr_piece", "vnbr_piece"):
+        for grp in ("nbr_piece", "vnbr_piece"):
             p = fm.group(grp)
             if p:
                 errs.extend(_check_piece_dims(p, prefix))
-        if fm.group("s_off") is not None and fm.group("sup_piece"):
-            s_off = int(fm.group("s_off"))
-            sdm = DIM_RE.search(fm.group("sup_piece"))
-            if sdm and s_off >= int(sdm.group(2)):
-                errs.append(
-                    f"{prefix} ({target!r}): stack offset '{s_off} down' exceeds length of support piece {fm.group('sup_piece')!r}"
-                )
         return errs
 
     errs.append(
         f"{prefix} ({target!r}): target must use visible marker offset ('<Y> down[ and <X> left|right] from the <color> marker'), "
-        f"stacking ('[k down ]on [left|right ]<piece>'), visible neighbor piece ('[k ]left|right|above|below of <piece>'), "
-        f"or simple board side ('on the left|right of the board')"
+        f"unambiguous stacking ('on [left|right ]<same_size_piece>' or 'on the top of / in the middle of / on the bottom of [left|right ]<longer_piece>' / 'at <k> down on <longer_piece>'), "
+        f"visible neighbor piece ('[k ]left|right|above|below of <piece>'), or board side ('on the left|right of the board')"
     )
     return errs
 
@@ -213,7 +275,7 @@ def validate_window(win_dir: Path, lego: bool = True, legacy_coords: bool = Fals
             if cls not in LEGO_CLASSES:
                 errors.append(
                     f"Segment {i} ({sub!r}): class {cls!r} is retired on 2026-12-30 Lego passes; "
-                    f"use {sorted(LEGO_CLASSES)} ('place' merges move + release)"
+                    f"use {sorted(LEGO_CLASSES)} ('place' merges move + release; 'push off' sweeps a piece off the green board)"
                 )
             if FORBIDDEN_COMPASS_RE.search(sub):
                 errors.append(
@@ -236,7 +298,7 @@ def validate_window(win_dir: Path, lego: bool = True, legacy_coords: bool = Fals
                     where = pm.group("where")
                     if not PICK_WHERE_RE.match(where):
                         errors.append(
-                            f"Segment {i} ({sub!r}): location {where!r} should use 'by the <color> marker', 'on <piece>', "
+                            f"Segment {i} ({sub!r}): location {where!r} should use 'by the <color> marker', 'on [the top/bottom of ]<piece>', "
                             f"'left|right|above|below of <piece>', or 'on the left|right' / 'above|below the board'"
                         )
             elif cls in ("place", "adjust"):
@@ -245,7 +307,7 @@ def validate_window(win_dir: Path, lego: bool = True, legacy_coords: bool = Fals
                     errors.append(f"Segment {i} {cls} subtask {sub!r} must match '{cls} <color WxL> <target>'")
                 else:
                     errors.extend(_check_piece_dims(pm.group("piece"), f"Segment {i}"))
-                    errors.extend(_validate_target_body(pm.group("target"), f"Segment {i}"))
+                    errors.extend(_validate_target_body(pm.group("target"), pm.group("piece"), f"Segment {i}"))
                 if cls == "adjust" and i > 0 and segs[i - 1].get("class") == "pick":
                     errors.append(
                         f"Segment {i} ({sub!r}): 'adjust' right after 'pick' is held alignment — merge into 'place' (keep 'adjust' for post-release nudges only)"
@@ -254,6 +316,14 @@ def validate_window(win_dir: Path, lego: bool = True, legacy_coords: bool = Fals
                 pm = PUSH_IN_RE.match(sub)
                 if not pm:
                     errors.append(f"Segment {i} push in subtask {sub!r} must match 'push in <color WxL>'")
+                else:
+                    errors.extend(_check_piece_dims(pm.group("piece"), f"Segment {i}"))
+            elif cls == "push off":
+                pm = PUSH_OFF_RE.match(sub)
+                if not pm:
+                    errors.append(
+                        f"Segment {i} push off subtask {sub!r} must match 'push [left|right ]<color WxL> off the green board'"
+                    )
                 else:
                     errors.extend(_check_piece_dims(pm.group("piece"), f"Segment {i}"))
             elif cls == "return home":
@@ -295,7 +365,9 @@ def validate_window(win_dir: Path, lego: bool = True, legacy_coords: bool = Fals
                         if not isinstance(ua, int) or not isinstance(ub, int) or ua >= ub:
                             errors.append(f"Sub-episode {k} invalid range [{ua}, {ub})")
                         if k > 0 and ua != subs_sorted[k - 1].get("end"):
-                            errors.append(f"Sub-episode gap/overlap between {k - 1} end {subs_sorted[k - 1].get('end')} and {k} start {ua}")
+                            errors.append(
+                                f"Sub-episode gap/overlap between {k - 1} end {subs_sorted[k - 1].get('end')} and {k} start {ua}"
+                            )
                         if u.get("outcome") not in ("success", "mistake"):
                             errors.append(f"Sub-episode {k} outcome must be 'success' or 'mistake', got {u.get('outcome')!r}")
                         piece_u = str(u.get("piece", "")).strip()
@@ -307,7 +379,7 @@ def validate_window(win_dir: Path, lego: bool = True, legacy_coords: bool = Fals
                         if u.get("outcome") == "success" and not u.get("continues_prev") and not tc:
                             errors.append(f"Sub-episode {k} has outcome='success' but empty 'target_coords'")
                         if not legacy_coords and tc:
-                            errors.extend(_validate_target_body(tc, f"Sub-episode {k} target_coords"))
+                            errors.extend(_validate_target_body(tc, piece_u or None, f"Sub-episode {k} target_coords"))
 
     return errors
 

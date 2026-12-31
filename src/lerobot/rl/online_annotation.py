@@ -97,9 +97,11 @@ def _verb_class(subtask: str) -> str:
     text = subtask.strip().lower()
     if text.startswith("push in"):
         return "push in"
+    if text.startswith("push ") and "off the" in text:
+        return "push off"
     if text.startswith("return"):
         return "return home"
-    return text.split()[0] if text else "move"
+    return text.split()[0] if text else "place"
 
 
 def _fingertip_positions_cm(arm: Arm, joints_deg: np.ndarray) -> np.ndarray:
@@ -282,14 +284,14 @@ def _build_episode_segments(
             _, next_end, next_txt = runs[idx + 1]
             prev_cls, next_cls = _verb_class(prev_txt), _verb_class(next_txt)
             candidates: list[int] = []
-            if prev_cls in {"pick", "grasp", "approach"} and next_cls == "move":
+            if prev_cls in {"pick", "grasp", "approach"} and next_cls in {"move", "place"}:
                 candidates = hold_onsets
             elif prev_cls in {"move", "adjust"} and next_cls == "release":
                 candidates = open_onsets
             elif next_cls == "push in":
                 candidates = push_onsets
-            elif prev_cls == "release" and next_cls in {"pick", "grasp", "approach"} and open_onsets:
-                # Rubric section 2.1: release ends ~1 s (30 frames) after open_onset when fingers clear.
+            elif prev_cls in {"release", "place"} and next_cls in {"pick", "grasp", "approach"} and open_onsets:
+                # Rubric section 2: place/release ends ~0.8-1 s (24-30 frames) after open_onset when fingers clear.
                 candidates = [min(len(subtasks_slice) - 3, o + 24) for o in open_onsets]
             if not candidates:
                 continue
@@ -345,8 +347,8 @@ def _physical_double_check_episode(
         seg_q_grip = q_s[s0:s1, 6]
         seg_cmd_grip = act_s[s0:s1, 6]
 
-        if cls == "move":
-            # Reality check 1: 'move <piece>' requires an object actually gripped (either torque hold or closed pinch > -14 deg).
+        if cls in {"move", "place"}:
+            # Reality check 1: 'place/move <piece>' requires an object actually gripped (either torque hold or closed pinch > -14 deg).
             pinched_or_held = seg_hold | (seg_q_grip > -14.0)
             held_frac = float(pinched_or_held.mean())
             if held_frac < 0.15 and (s1 - s0) >= 12:

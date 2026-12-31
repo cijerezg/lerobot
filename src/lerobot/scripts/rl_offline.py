@@ -730,6 +730,19 @@ def run_offline_training(
 
     logging.info(f"[RL_OFFLINE] offline_steps={offline_steps}  skip_critic={skip_critic}")
 
+    online_rounds_cfg = getattr(cfg, "online_rounds", None)
+    online_rounds_enabled = bool(online_rounds_cfg is not None and online_rounds_cfg.enabled)
+    resume_ckpt_dir: Path | None = None
+    if online_rounds_enabled and bool(getattr(online_rounds_cfg, "resume_from_last", False)):
+        last_link = Path(cfg.output_dir) / CHECKPOINTS_DIR / "last"
+        if not (last_link / "pretrained_model").is_dir():
+            raise FileNotFoundError(
+                f"online_rounds.resume_from_last=True, but no saved checkpoint found at {last_link}."
+            )
+        resume_ckpt_dir = last_link.resolve()
+        cfg.policy.pretrained_path = resume_ckpt_dir / "pretrained_model"
+        logging.info(f"[RL_OFFLINE] Resuming policy weights from {cfg.policy.pretrained_path}")
+
     # ── Build policy via Trainer ──────────────────────────────────────────────
     trainer = Trainer.for_config(cfg)
 
@@ -845,6 +858,17 @@ def run_offline_training(
     finally:
         if online_rounds_enabled and online_rounds_cfg.disable_lr_cooldown and saved_cooldown is not None:
             cfg.policy.scheduler_cooldown_steps = saved_cooldown
+
+    resumed_step = 0
+    resumed_online_lr_scaled = False
+    if resume_ckpt_dir is not None:
+        from lerobot.rl.online_rounds import load_online_optimizer_state
+
+        resumed_step, resumed_online_lr_scaled = load_online_optimizer_state(
+            resume_ckpt_dir,
+            optimizers=optimizers,
+            schedulers=schedulers,
+        )
 
     # Model creation was identically seeded and DDP has now synchronized weights.
     # From here onward, replay draws and dropout must differ between ranks.
@@ -1203,13 +1227,39 @@ def run_offline_training(
         runtime.wait_for_everyone()
 
     # ── Main loop ─────────────────────────────────────────────────────────────
-    optimization_step = 0
+    optimization_step = resumed_step
+    last_offline_saved_step = resumed_step
 
     while optimization_step < offline_steps:
         local_shutdown = shutdown_event is not None and shutdown_event.is_set()
         if runtime.any_process(local_shutdown):
             if runtime.is_main_process:
-                logging.info("[RL_OFFLINE] Shutdown signal — exiting all ranks.")
+                logging.info("[RL_OFFLINE] Shutdown signal — saving progress and exiting all ranks.")
+                if saving_checkpoint and optimization_step > last_offline_saved_step:
+                    _save_checkpoint(
+                        cfg=cfg,
+                        step=optimization_step,
+                        total_steps=offline_steps,
+                        policy=raw_policy,
+                        preprocessor=preprocessor,
+                        postprocessor=postprocessor,
+                    )
+                    ckpt_dir = get_step_checkpoint_dir(Path(cfg.output_dir), offline_steps, optimization_step)
+                    trainer.save_training_state(ckpt_dir / TRAINING_STATE_DIR)
+                    if online_rounds_enabled and bool(getattr(online_rounds_cfg, "save_optimizer_state", True)):
+                        from lerobot.rl.online_rounds import save_online_optimizer_state
+
+                        save_online_optimizer_state(
+                            ckpt_dir,
+                            step=optimization_step,
+                            optimizers=optimizers,
+                            schedulers=schedulers,
+                            online_lr_scaled=resumed_online_lr_scaled,
+                            keep_only_latest=bool(
+                                getattr(online_rounds_cfg, "keep_only_latest_optimizer_state", True)
+                            ),
+                        )
+                    last_offline_saved_step = optimization_step
             runtime.wait_for_everyone()
             break
 
@@ -1391,10 +1441,22 @@ def run_offline_training(
                     preprocessor=preprocessor,
                     postprocessor=postprocessor,
                 )
-                trainer.save_training_state(
-                    get_step_checkpoint_dir(Path(cfg.output_dir), offline_steps, optimization_step)
-                    / TRAINING_STATE_DIR
-                )
+                ckpt_dir = get_step_checkpoint_dir(Path(cfg.output_dir), offline_steps, optimization_step)
+                trainer.save_training_state(ckpt_dir / TRAINING_STATE_DIR)
+                if online_rounds_enabled and bool(getattr(online_rounds_cfg, "save_optimizer_state", True)):
+                    from lerobot.rl.online_rounds import save_online_optimizer_state
+
+                    save_online_optimizer_state(
+                        ckpt_dir,
+                        step=optimization_step,
+                        optimizers=optimizers,
+                        schedulers=schedulers,
+                        online_lr_scaled=resumed_online_lr_scaled,
+                        keep_only_latest=bool(
+                            getattr(online_rounds_cfg, "keep_only_latest_optimizer_state", True)
+                        ),
+                    )
+                last_offline_saved_step = optimization_step
                 gc.collect()
                 torch.cuda.empty_cache()
             runtime.wait_for_everyone()
@@ -1423,7 +1485,7 @@ def run_offline_training(
     if runtime.is_main_process:
         logging.info(f"[RL_OFFLINE] Training complete after {optimization_step} steps.")
 
-    if online_rounds_enabled:
+    if online_rounds_enabled and not (shutdown_event is not None and shutdown_event.is_set()):
         from lerobot.rl.online_rounds import run_online_rounds
 
         optimization_step = run_online_rounds(
@@ -1443,6 +1505,7 @@ def run_offline_training(
             runtime=runtime,
             optimization_step=optimization_step,
             save_checkpoint_fn=_save_checkpoint,
+            online_lr_already_scaled=resumed_online_lr_scaled,
         )
         logging.info(f"[RL_OFFLINE] Online rounds complete at optimization_step={optimization_step}.")
 

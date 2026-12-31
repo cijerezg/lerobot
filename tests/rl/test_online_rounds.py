@@ -220,6 +220,10 @@ def test_online_rounds_config_defaults_and_yaml_compatibility():
     with pytest.raises(ValueError, match="online_ratio"):
         bad_cfg.validate()
 
+    bad_save_cfg = OnlineRoundsConfig(enabled=True, save_every_n_rounds=0)
+    with pytest.raises(ValueError, match="save_every_n_rounds"):
+        bad_save_cfg.validate()
+
     # Verify both config_rl.yaml (untouched offline) and config_rl_online.yaml parse cleanly via draccus.
     workspace_root = Path(__file__).resolve().parents[3]
     offline_yaml = workspace_root / "config_rl.yaml"
@@ -238,10 +242,20 @@ def test_online_rounds_config_defaults_and_yaml_compatibility():
     with open(clean_on) as f, draccus.config_type("yaml"):
         cfg_on = draccus.load(TrainRLServerPipelineConfig, f)
     assert cfg_on.online_rounds.enabled is True
-    assert cfg_on.online_rounds.collect_seconds == 240.0
-    assert cfg_on.online_rounds.train_seconds == 480.0
-    assert cfg_on.online_rounds.online_batch_size == 16
+    assert cfg_on.online_rounds.episodes_per_round == 1
+    assert cfg_on.online_rounds.train_seconds is None
+    assert cfg_on.online_rounds.steps_per_round in (10, 50)
+    assert cfg_on.online_rounds.save_every_n_rounds == 4
+    assert cfg_on.online_rounds.save_optimizer_state is True
+    assert cfg_on.online_rounds.keep_only_latest_optimizer_state is True
+    assert cfg_on.online_rounds.online_batch_size == 32
+    assert cfg_on.online_rounds.online_gradient_accumulation_steps == 2
+    assert cfg_on.online_rounds.annotation_mode == "agy_llm"
+    assert cfg_on.online_rounds.llm_model == "Gemini Neon (Medium)"
+    assert cfg_on.online_rounds.llm_pause_for_review is True
+    assert cfg_on.online_rounds.sample_filter == "all"
     assert cfg_on.online_rounds.cycle_subtasks is True
+    assert cfg_on.policy.offline_steps in (10, 100)
     assert cfg_on.policy.caption_include_motion is False
     cfg_on.online_rounds.validate()
 
@@ -749,3 +763,590 @@ def test_run_online_rounds_orchestration_loop(tmp_path: Path):
     assert cfg.policy.gradient_accumulation_steps == 4
     assert (tmp_path / "run" / "online_rounds" / "round_001" / "round_summary.json").is_file()
     assert (tmp_path / "run" / "online_rounds" / "round_002" / "round_summary.json").is_file()
+
+
+def test_run_online_rounds_save_every_n_rounds_and_clean_stop(tmp_path: Path):
+    """Save only every Nth round, plus save unsaved progress if operator presses 'm' while parked."""
+    raw_ep_root = _create_synthetic_raw_rollout_root(
+        tmp_path / "seed_raw",
+        episodes_spec=[{"frames": 60, "intervene_span": (20, 45), "episode_success": True}],
+        fps=30,
+    )
+    empty_raw_root = tmp_path / "empty_raw"
+    empty_raw_root.mkdir()
+
+    cfg = SimpleNamespace(
+        output_dir=str(tmp_path / "run_cadence"),
+        job_name="test_cadence",
+        seed=42,
+        batch_size=8,
+        log_freq=10,
+        save_checkpoint=True,
+        skip_critic=True,
+        diverse=SimpleNamespace(enabled=False),
+        online_rounds=OnlineRoundsConfig(
+            enabled=True,
+            max_rounds=10,
+            collect_seconds=3600.0,
+            episodes_per_round=1,
+            train_seconds=None,
+            steps_per_round=5,
+            online_batch_size=4,
+            online_gradient_accumulation_steps=1,
+            online_lr_scale=1.0,
+            online_ratio=0.5,
+            save_after_each_round=True,
+            save_every_n_rounds=4,
+            merge_session_dataset=False,
+        ),
+        dataset=SimpleNamespace(
+            repo_id="local/test_online_round",
+            sources=[],
+            image_transforms=SimpleNamespace(enable=False),
+            max_episodes=None,
+            revision=None,
+            video_backend="pyav",
+        ),
+        policy=SimpleNamespace(
+            task="build on the green board",
+            eval_subtasks=["pick brown 2x4 at marker A with narrow grip"],
+            eval_speed="fast",
+            chunk_size=12,
+            n_action_steps=12,
+            image_stride=1,
+            storage_device="cpu",
+            offline_steps=100,
+            gradient_accumulation_steps=4,
+            optimizer_grad_clip_norm=1.0,
+            input_features={
+                "observation.images.top": SimpleNamespace(shape=(3, 64, 64)),
+                "observation.images.wrist": SimpleNamespace(shape=(3, 64, 64)),
+                "observation.state": SimpleNamespace(shape=(7,)),
+            },
+            image_storage_dtype="uint8",
+            image_storage_size=(64, 64),
+            reward_normalization_constant=1.0,
+            terminal_failure_reward=-1.0,
+            critic_reward_mode="episode",
+            critic_mistake_penalty=0.0,
+            advantage_bootstrap_subtasks=False,
+            gripper_torque=None,
+            velocity=False,
+            tip_target=False,
+            depth_gripper_event_loss=None,
+            future_visual_loss=None,
+            memory=None,
+        ),
+        env=SimpleNamespace(fps=30),
+        tolerance_s=1e-4,
+    )
+
+    seed_annot = annotate_online_round(raw_ep_root, tmp_path / "seed_annotated", cfg=cfg)
+    assert seed_annot.annotated_root is not None
+    main_ds = load_offline_dataset(
+        cfg,
+        OfflineDatasetSource(
+            name="seed",
+            root=str(seed_annot.annotated_root),
+            repo_id="local/test_online_round",
+            weight=100.0,
+            normalization_source=True,
+        ),
+    )
+    off_buf = ReplayBuffer.from_lerobot_dataset(
+        main_ds,
+        device="cpu",
+        state_keys=["observation.images.top", "observation.images.wrist", "observation.state"],
+        storage_device="cpu",
+        optimize_memory=True,
+        image_storage_dtype="uint8",
+        image_storage_size=(64, 64),
+    )
+    materialize_dataset_labels(off_buf, main_ds, main_ds, 0, is_main_process=True)
+
+    model = nn.Linear(7, 7)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda _s: 1.0)
+    saved_steps: list[int] = []
+
+    class _MockTrainer:
+        def wrap_inference_postprocessor(self, post):
+            return post
+
+        def prepare_buffer(self, buffer, _cfg):
+            buffer.use_drq = False
+            buffer.include_next_state = False
+
+        def sync_subtask_vocabulary(self, *_a, **_kw):
+            pass
+
+        def update_actor(self, policy, optimizers, online_iter, **_kw):
+            batch = next(online_iter)
+            pred = policy(batch["state"]["observation.state"].float())
+            loss = (pred - batch["action"][:, 0].float()).pow(2).mean()
+            optimizers["policy"].zero_grad()
+            loss.backward()
+            optimizers["policy"].step()
+            return {"loss_actor": float(loss.item())}
+
+        def log_metrics(self, **_kw):
+            pass
+
+        def save_training_state(self, path):
+            Path(path).mkdir(parents=True, exist_ok=True)
+
+    import shutil
+
+    class _SixRoundThenStopCollector:
+        def __init__(self, **_kw):
+            pass
+
+        def open(self):
+            pass
+
+        def close(self):
+            pass
+
+        def collect_round(self, *, round_index, round_dir, **_kw):
+            dst_raw = round_dir / "raw_dataset"
+            if round_index <= 6:
+                shutil.copytree(raw_ep_root, dst_raw)
+                return RoundCollectionOutput(
+                    round_index=round_index,
+                    round_dir=round_dir,
+                    raw_root=dst_raw,
+                    episodes_completed=1,
+                    frames_recorded=60,
+                    discarded_episodes=set(),
+                    stop_session_requested=False,
+                    wall_seconds=1.0,
+                )
+            # Round 7: operator immediately presses 'm' while parked without recording Episode 7.
+            dst_raw.mkdir(parents=True, exist_ok=True)
+            return RoundCollectionOutput(
+                round_index=round_index,
+                round_dir=round_dir,
+                raw_root=dst_raw,
+                episodes_completed=0,
+                frames_recorded=0,
+                discarded_episodes=set(),
+                stop_session_requested=True,
+                wall_seconds=0.2,
+            )
+
+    runtime = SimpleNamespace(num_processes=1, device=torch.device("cpu"))
+
+    with (
+        patch("lerobot.rl.online_rounds.OnlineRoundCollector", _SixRoundThenStopCollector),
+        patch("lerobot.rl.online_rounds.get_offline_dataset_weights", return_value=[100.0]),
+    ):
+        final_step = run_online_rounds(
+            cfg=cfg,
+            trainer=_MockTrainer(),
+            policy=model,
+            raw_policy=model,
+            optimizers={"policy": opt},
+            schedulers={"policy": sched},
+            preprocessor=None,
+            postprocessor=None,
+            offline_buffers=[off_buf],
+            offline_dataset=main_ds,
+            val_loss=None,
+            aim_logger=None,
+            shutdown_event=None,
+            runtime=runtime,
+            optimization_step=100,
+            save_checkpoint_fn=lambda **kw: saved_steps.append(int(kw["step"])),
+        )
+
+    # 100 warmup + 6 trained rounds * 5 steps = 130 (no phantom burst on Round 7 stop!)
+    assert final_step == 130
+    # Saved at Round 4 (step 120) and on clean session stop after Round 6 (step 130)
+    assert saved_steps == [120, 130]
+
+
+def test_hardware_fault_emergency_save_and_resume_from_last(tmp_path: Path):
+    """Simulate a mid-session hardware/cable fault, verify emergency save + optimizer pruning, and resume cleanly."""
+    from lerobot.common.train_utils import get_step_checkpoint_dir, update_last_checkpoint
+    from lerobot.rl.online_rounds import (
+        OPTIMIZER_STATE_FILENAME,
+        load_online_optimizer_state,
+    )
+    from lerobot.rl.stochastic_rounding_adamw import StochasticRoundingAdamW
+    from lerobot.utils.constants import TRAINING_STATE_DIR
+
+    raw_ep_root = _create_synthetic_raw_rollout_root(
+        tmp_path / "seed_raw",
+        episodes_spec=[{"frames": 60, "intervene_span": (20, 45), "episode_success": True}],
+        fps=30,
+    )
+    run_dir = tmp_path / "fault_run"
+
+    def _make_cfg(*, resume: bool):
+        return SimpleNamespace(
+            output_dir=str(run_dir),
+            job_name="test_fault_resume",
+            seed=42,
+            batch_size=8,
+            log_freq=10,
+            save_checkpoint=True,
+            skip_critic=True,
+            diverse=SimpleNamespace(enabled=False),
+            online_rounds=OnlineRoundsConfig(
+                enabled=True,
+                max_rounds=5,
+                collect_seconds=3600.0,
+                episodes_per_round=1,
+                train_seconds=None,
+                steps_per_round=4,
+                online_batch_size=4,
+                online_gradient_accumulation_steps=1,
+                online_lr_scale=0.5,
+                online_ratio=0.5,
+                save_after_each_round=True,
+                save_every_n_rounds=4,
+                save_optimizer_state=True,
+                keep_only_latest_optimizer_state=True,
+                resume_from_last=resume,
+                merge_session_dataset=False,
+            ),
+            dataset=SimpleNamespace(
+                repo_id="local/test_online_round",
+                sources=[],
+                image_transforms=SimpleNamespace(enable=False),
+                max_episodes=None,
+                revision=None,
+                video_backend="pyav",
+            ),
+            policy=SimpleNamespace(
+                task="build on the green board",
+                eval_subtasks=["pick tan 2x4 by the brown marker"],
+                eval_speed="fast",
+                chunk_size=12,
+                n_action_steps=12,
+                image_stride=1,
+                storage_device="cpu",
+                offline_steps=10,
+                gradient_accumulation_steps=2,
+                optimizer_grad_clip_norm=1.0,
+                input_features={
+                    "observation.images.top": SimpleNamespace(shape=(3, 64, 64)),
+                    "observation.images.wrist": SimpleNamespace(shape=(3, 64, 64)),
+                    "observation.state": SimpleNamespace(shape=(7,)),
+                },
+                image_storage_dtype="uint8",
+                image_storage_size=(64, 64),
+                reward_normalization_constant=1.0,
+                terminal_failure_reward=-1.0,
+                critic_reward_mode="episode",
+                critic_mistake_penalty=0.0,
+                advantage_bootstrap_subtasks=False,
+                gripper_torque=None,
+                velocity=False,
+                tip_target=False,
+                depth_gripper_event_loss=None,
+                future_visual_loss=None,
+                memory=None,
+            ),
+            env=SimpleNamespace(fps=30),
+            tolerance_s=1e-4,
+        )
+
+    cfg1 = _make_cfg(resume=False)
+    seed_annot = annotate_online_round(raw_ep_root, tmp_path / "seed_annotated", cfg=cfg1)
+    assert seed_annot.annotated_root is not None
+    main_ds = load_offline_dataset(
+        cfg1,
+        OfflineDatasetSource(
+            name="seed",
+            root=str(seed_annot.annotated_root),
+            repo_id="local/test_online_round",
+            weight=100.0,
+            normalization_source=True,
+        ),
+    )
+    off_buf = ReplayBuffer.from_lerobot_dataset(
+        main_ds,
+        device="cpu",
+        state_keys=["observation.images.top", "observation.images.wrist", "observation.state"],
+        storage_device="cpu",
+        optimize_memory=True,
+        image_storage_dtype="uint8",
+        image_storage_size=(64, 64),
+    )
+    materialize_dataset_labels(off_buf, main_ds, main_ds, 0, is_main_process=True)
+
+    def _real_disk_save_fn(*, cfg, step, total_steps, policy, **_kw):
+        cdir = get_step_checkpoint_dir(Path(cfg.output_dir), total_steps, step)
+        (cdir / "pretrained_model").mkdir(parents=True, exist_ok=True)
+        torch.save(policy.state_dict(), cdir / "pretrained_model" / "weights.pt")
+        (cdir / TRAINING_STATE_DIR).mkdir(parents=True, exist_ok=True)
+        torch.save({"step": step}, cdir / TRAINING_STATE_DIR / "training_state.pt")
+        update_last_checkpoint(cdir)
+
+    class _MockTrainer:
+        def wrap_inference_postprocessor(self, post):
+            return post
+
+        def prepare_buffer(self, buffer, _cfg):
+            buffer.use_drq = False
+            buffer.include_next_state = False
+
+        def sync_subtask_vocabulary(self, *_a, **_kw):
+            pass
+
+        def update_actor(self, policy, optimizers, online_iter, **_kw):
+            batch = next(online_iter)
+            pred = policy(batch["state"]["observation.state"].float())
+            loss = (pred - batch["action"][:, 0].float()).pow(2).mean()
+            optimizers["policy"].zero_grad()
+            loss.backward()
+            optimizers["policy"].step()
+            return {"loss_actor": float(loss.item())}
+
+        def log_metrics(self, **_kw):
+            pass
+
+        def save_training_state(self, path):
+            Path(path).mkdir(parents=True, exist_ok=True)
+
+    import shutil
+
+    class _FaultOnRound3Collector:
+        def __init__(self, **_kw):
+            self.closed = False
+
+        def open(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+        def collect_round(self, *, round_index, round_dir, **_kw):
+            dst_raw = round_dir / "raw_dataset"
+            shutil.copytree(raw_ep_root, dst_raw)
+            # Rounds 1 & 2 succeed; Round 3 hits a USB/camera disconnect mid-episode!
+            return RoundCollectionOutput(
+                round_index=round_index,
+                round_dir=round_dir,
+                raw_root=dst_raw,
+                episodes_completed=1,
+                frames_recorded=60,
+                discarded_episodes=set(),
+                stop_session_requested=False,
+                wall_seconds=1.0,
+                hardware_fault=(round_index == 3),
+            )
+
+    model1 = nn.Linear(7, 7)
+    opt1 = StochasticRoundingAdamW(model1.parameters(), lr=1e-3, seed=7)
+    sched1 = torch.optim.lr_scheduler.LambdaLR(opt1, lr_lambda=lambda _s: 1.0)
+    runtime = SimpleNamespace(num_processes=1, device=torch.device("cpu"))
+
+    with (
+        patch("lerobot.rl.online_rounds.OnlineRoundCollector", _FaultOnRound3Collector),
+        patch("lerobot.rl.online_rounds.get_offline_dataset_weights", return_value=[100.0]),
+    ):
+        step_at_fault = run_online_rounds(
+            cfg=cfg1,
+            trainer=_MockTrainer(),
+            policy=model1,
+            raw_policy=model1,
+            optimizers={"policy": opt1},
+            schedulers={"policy": sched1},
+            preprocessor=None,
+            postprocessor=None,
+            offline_buffers=[off_buf],
+            offline_dataset=main_ds,
+            val_loss=None,
+            aim_logger=None,
+            shutdown_event=None,
+            runtime=runtime,
+            optimization_step=10,
+            save_checkpoint_fn=_real_disk_save_fn,
+        )
+
+    # Rounds 1 and 2 trained (10 + 2*4 = 18); Round 3 faulted before training -> emergency saved step 18!
+    assert step_at_fault == 18
+    last_ckpt = (run_dir / "checkpoints" / "last").resolve()
+    assert (last_ckpt / TRAINING_STATE_DIR / OPTIMIZER_STATE_FILENAME).is_file()
+    # Partial frames from Round 3 were salvaged on disk!
+    assert (run_dir / "online_rounds" / "round_003" / "annotated_dataset" / "meta" / "info.json").is_file()
+    lr_at_fault = opt1.param_groups[0]["lr"]
+    assert pytest.approx(lr_at_fault, rel=1e-6) == 5e-4  # scaled once by 0.5
+
+    # Now resume from checkpoints/last after "fixing the cable" -> should start at Round 3 and run Rounds 3..5!
+    cfg2 = _make_cfg(resume=True)
+    model2 = nn.Linear(7, 7)
+    model2.load_state_dict(torch.load(last_ckpt / "pretrained_model" / "weights.pt", weights_only=True))
+    opt2 = StochasticRoundingAdamW(model2.parameters(), lr=1e-3, seed=0)
+    sched2 = torch.optim.lr_scheduler.LambdaLR(opt2, lr_lambda=lambda _s: 1.0)
+    resumed_step, resumed_scaled = load_online_optimizer_state(
+        last_ckpt, optimizers={"policy": opt2}, schedulers={"policy": sched2}
+    )
+    assert resumed_step == 18
+    assert resumed_scaled is True
+
+    rounds_collected_on_resume: list[int] = []
+
+    class _HealthyResumeCollector:
+        def __init__(self, **_kw):
+            pass
+
+        def open(self):
+            pass
+
+        def close(self):
+            pass
+
+        def collect_round(self, *, round_index, round_dir, **_kw):
+            rounds_collected_on_resume.append(round_index)
+            dst_raw = round_dir / "raw_dataset"
+            shutil.copytree(raw_ep_root, dst_raw)
+            return RoundCollectionOutput(
+                round_index=round_index,
+                round_dir=round_dir,
+                raw_root=dst_raw,
+                episodes_completed=1,
+                frames_recorded=60,
+                discarded_episodes=set(),
+                stop_session_requested=False,
+                wall_seconds=1.0,
+            )
+
+    with (
+        patch("lerobot.rl.online_rounds.OnlineRoundCollector", _HealthyResumeCollector),
+        patch("lerobot.rl.online_rounds.get_offline_dataset_weights", return_value=[100.0]),
+    ):
+        final_step = run_online_rounds(
+            cfg=cfg2,
+            trainer=_MockTrainer(),
+            policy=model2,
+            raw_policy=model2,
+            optimizers={"policy": opt2},
+            schedulers={"policy": sched2},
+            preprocessor=None,
+            postprocessor=None,
+            offline_buffers=[off_buf],
+            offline_dataset=main_ds,
+            val_loss=None,
+            aim_logger=None,
+            shutdown_event=None,
+            runtime=runtime,
+            optimization_step=resumed_step,
+            save_checkpoint_fn=_real_disk_save_fn,
+            online_lr_already_scaled=resumed_scaled,
+        )
+
+    # Resumed directly at Round 3 (Rounds 1 & 2 re-ingested from disk, stale round_003/raw_dataset moved aside)!
+    assert rounds_collected_on_resume == [3, 4, 5]
+    assert final_step == 18 + 3 * 4  # 30
+    # LR was NOT double-scaled (still 5e-4, not 2.5e-4)!
+    assert pytest.approx(opt2.param_groups[0]["lr"], rel=1e-6) == 5e-4
+    # keep_only_latest_optimizer_state=True pruned optimizer_state.pt from earlier checkpoints (000018, 000022), keeping only 000030!
+    opt_files = sorted(run_dir.glob(f"checkpoints/*/{TRAINING_STATE_DIR}/{OPTIMIZER_STATE_FILENAME}"))
+    opt_real_dirs = {p.parent.parent.resolve().name for p in opt_files}
+    assert opt_real_dirs == {"000030"}
+
+
+def test_online_llm_annotation_prepare_rescue_quality_and_cutouts(tmp_path: Path):
+    """Verify window_prepare + human-rescue quality protection + cutout episode splitting in online_llm_annotation."""
+    import json
+    from lerobot.rl.online_llm_annotation import (
+        assemble_and_build_llm_round,
+        parse_cut_spans_spec,
+        prepare_llm_work_dir,
+    )
+
+    # 90 frames (3.0 s): policy drives 0..30 (drifts), human intervenes 30..90 and finishes cleanly!
+    raw_root = _create_synthetic_raw_rollout_root(
+        tmp_path / "raw_llm",
+        episodes_spec=[{"frames": 90, "intervene_span": (30, 90), "episode_success": True}],
+        fps=30,
+    )
+    cfg = SimpleNamespace(
+        online_rounds=OnlineRoundsConfig(
+            enabled=True,
+            annotation_mode="agy_llm",
+            sample_filter="all",
+            llm_pause_for_review=False,
+            llm_render_review_video=False,
+            llm_speed_reference_table="outputs/annotation/passes/lego6_2026-12-30/table.json",
+        ),
+        policy=SimpleNamespace(
+            task="build on the green board",
+            eval_subtasks=["pick tan 2x4 by the brown marker"],
+        ),
+    )
+
+    work_dir = tmp_path / "llm_pass"
+    windows = prepare_llm_work_dir(raw_root, work_dir, cfg=cfg)
+    assert "ep00" in windows
+    hints = json.loads((work_dir / "ep00" / "operator_hints.json").read_text())
+    assert hints["human_intervention_spans"] == [{"start": 30, "end": 90, "duration_s": 2.0}]
+    assert hints["autonomous_policy_spans"] == [{"start": 0, "end": 30, "duration_s": 1.0}]
+
+    # Simulate valid Neon Medium labels.json: one 'place' segment [0, 90) with an early policy mistake [10, 28]
+    # before the human rescue at f30, while the human trajectory itself is 'high' and succeeds!
+    labels_doc = {
+        "window": "ep00",
+        "episode": 0,
+        "start": 0,
+        "end": 90,
+        "segments": [
+            {
+                "start": 0,
+                "end": 90,
+                "class": "place",
+                "subtask": "place tan 2x4 2 down from the black marker",
+                "quality": "high",
+                "checks": {
+                    "centred_in_wrist_view": True,
+                    "decisive": True,
+                    "first_close_held": True,
+                },
+                "evidence": "Policy drifted f10-f28; human took over on leader at f30 and seated tan 2x4 cleanly.",
+            }
+        ],
+        "mistakes": [
+            {
+                "start": 10,
+                "event_frame": 28,
+                "type": "other",
+                "note": "Autonomous policy drifted off target before human leader rescue at f30.",
+            }
+        ],
+        "sub_episodes": [
+            {
+                "start": 0,
+                "end": 90,
+                "piece": "tan 2x4",
+                "target_coords": "2 down from the black marker",
+                "outcome": "success",
+                "note": "Rescued by human takeover and cleanly seated.",
+            }
+        ],
+    }
+    (work_dir / "ep00" / "labels.json").write_text(json.dumps(labels_doc, indent=2))
+
+    annot_dir = tmp_path / "annotated_full"
+    res_full = assemble_and_build_llm_round(raw_root, work_dir, annot_dir, cfg=cfg)
+    assert res_full.num_frames_kept == 90
+    assert res_full.num_episodes_kept == 1
+    assert res_full.num_mask_eligible_frames == 90  # sample_filter='all' keeps all 90 frames with true captions!
+
+    # Check human post-rescue quality protection: frames 0..28 are 'bad' + mistake, frames 30..89 are 'high'!
+    qual_df = pd.read_parquet(annot_dir / "meta" / "quality_level.parquet")
+    qual_per_frame = [""] * 90
+    for r in qual_df.itertuples():
+        for fi in range(int(r.from_index), int(r.to_index)):
+            qual_per_frame[fi] = str(r.level)
+    assert all(q == "bad" for q in qual_per_frame[:29])
+    assert all(q == "high" for q in qual_per_frame[30:])
+
+    # Now cut out a bad middle span '30-48' -> splits [0, 90) into 2 separate clean episodes [0, 30) and [48, 90) (72 frames)!
+    cuts = parse_cut_spans_spec("30-48", "ep00", {"ep00": 90})
+    annot_cut_dir = tmp_path / "annotated_cut"
+    res_cut = assemble_and_build_llm_round(raw_root, work_dir, annot_cut_dir, cfg=cfg, cuts_by_window=cuts)
+    assert res_cut.num_episodes_kept == 2
+    assert res_cut.num_frames_kept == 72

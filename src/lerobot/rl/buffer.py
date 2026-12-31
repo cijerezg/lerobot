@@ -1358,6 +1358,7 @@ class ReplayBuffer:
         image_stride: int = 1,
         history_offsets: dict[str, list[int]] | None = None,
         chunked_actions: str = "reject",
+        num_workers: int | None = None,
     ) -> "ReplayBuffer":
         """
         Convert a LeRobotDataset into a ReplayBuffer.
@@ -1443,6 +1444,7 @@ class ReplayBuffer:
             state_keys=state_keys,
             inject_complementary_info=inject_complementary_info,
             chunked_actions=chunked_actions,
+            num_workers=num_workers,
         )
 
         # Get first transition for initialization
@@ -1585,6 +1587,7 @@ class ReplayBuffer:
         state_keys: Sequence[str] | None = None,
         inject_complementary_info: dict | None = None,
         chunked_actions: str = "reject",
+        num_workers: int | None = None,
     ):
         """
         Generator version that yields RL transitions one at a time to save memory.
@@ -1632,12 +1635,14 @@ class ReplayBuffer:
 
         from torch.utils.data import DataLoader
 
-        num_workers = min(4, multiprocessing.cpu_count() or 1)
+        resolved_workers = (
+            min(4, multiprocessing.cpu_count() or 1) if num_workers is None else max(0, int(num_workers))
+        )
         loader = DataLoader(
             dataset,
             batch_size=None,
-            num_workers=num_workers,
-            prefetch_factor=2 if num_workers > 0 else None,
+            num_workers=resolved_workers,
+            prefetch_factor=2 if resolved_workers > 0 else None,
         )
 
         def process_sample(current_sample, next_sample, is_last):

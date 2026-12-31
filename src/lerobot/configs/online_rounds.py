@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 ONLINE_SAMPLE_FILTERS = ("clean_and_interventions", "interventions_only", "all")
 TERMINATED_EPISODE_POLICIES = ("interventions_only", "skip", "all")
-ANNOTATION_MODES = ("auto", "pause", "command")
+ANNOTATION_MODES = ("auto", "pause", "command", "agy_llm")
 
 
 @dataclass
@@ -81,11 +81,26 @@ class OnlineRoundsConfig:
     # "auto": build annotated_dataset right after collection (~1 s) and start training immediately.
     # "pause": build auto annotated_dataset, then wait for Enter or <round_dir>/READY so labels can be inspected/edited.
     # "command": run annotation_command (formatted with {raw_root}, {annotated_root}, {round_dir}) before ingestion.
+    # "agy_llm": run window_prepare -> agy multimodal LLM pass (WINDOW_BRIEF.md + validate_window_labels) -> window_assemble,
+    #            then optionally pause & print review.md for Enter confirmation (and optional 'c a-b' frame cutouts).
     annotation_mode: str = "auto"
     annotation_command: str | None = None
+    llm_cli_bin: str = "/home/user/.local/bin/agy"
+    llm_model: str = "Gemini Neon (Medium)"
+    llm_max_retries: int = 2
+    llm_timeout_s: float = 600.0
+    llm_pause_for_review: bool = True
+    llm_render_review_video: bool = True
+    llm_speed_reference_table: str | None = "outputs/annotation/passes/lego6_2026-12-30/table.json"
 
-    # Persistence: checkpoints and ready-to-add merged ReBot root for future offline runs.
+    # Persistence & hardware fault handling across rounds.
+    close_hardware_between_rounds: bool = True
+    interactive_hardware_retry: bool = True
     save_after_each_round: bool = True
+    save_every_n_rounds: int = 1
+    save_optimizer_state: bool = True
+    keep_only_latest_optimizer_state: bool = True
+    resume_from_last: bool = False
     merge_session_dataset: bool = True
 
     def validate(self) -> None:
@@ -141,4 +156,8 @@ class OnlineRoundsConfig:
         if self.annotation_mode == "command" and not self.annotation_command:
             raise ValueError(
                 "online_rounds.annotation_command is required when annotation_mode='command'."
+            )
+        if self.save_every_n_rounds < 1:
+            raise ValueError(
+                f"online_rounds.save_every_n_rounds must be >= 1, got {self.save_every_n_rounds}."
             )

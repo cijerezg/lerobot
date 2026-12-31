@@ -101,8 +101,9 @@ def _render_one(args):
                 lines.append((f"SUB-EP   [{u['start']}-{u['end']})  {u['piece']} -> {u['target_coords'] or 'n/a'}   outcome={u['outcome'].upper()}"[:230], u_col))
                 break
         lines.append((f"why: {s.evidence}"[:330], GREY))
-        if s.note:
-            lines.append((f"unsure: {s.note}"[:230], GREY))
+        note_str = s.get("note")
+        if note_str and not pd.isna(note_str):
+            lines.append((f"unsure: {note_str}"[:230], GREY))
         # the colour constants are BGR
         writer.write(compose([top, wrist], [(text, color[::-1]) for text, color in lines], (timeline, i / n), tile_h=480))
     writer.close()

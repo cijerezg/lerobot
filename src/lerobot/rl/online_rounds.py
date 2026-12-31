@@ -35,6 +35,8 @@ import json
 import logging
 import os
 import queue
+import shutil
+import sys
 import threading
 import time
 from collections import deque
@@ -43,6 +45,7 @@ from threading import Thread
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import torch
 from termcolor import colored
 from torch import nn
@@ -110,6 +113,103 @@ class RoundCollectionOutput:
     discarded_episodes: set[int]
     stop_session_requested: bool
     wall_seconds: float
+    hardware_fault: bool = False
+
+
+OPTIMIZER_STATE_FILENAME = "optimizer_state.pt"
+
+
+def save_online_optimizer_state(
+    checkpoint_dir: Path,
+    *,
+    step: int,
+    optimizers: dict[str, torch.optim.Optimizer],
+    schedulers: dict[str, Any],
+    online_lr_scaled: bool,
+    keep_only_latest: bool = True,
+) -> Path:
+    """Atomically write optimizer, RNG generator, and scheduler state for clean crash/cable resume."""
+    state_dir = Path(checkpoint_dir) / TRAINING_STATE_DIR
+    state_dir.mkdir(parents=True, exist_ok=True)
+    dst = state_dir / OPTIMIZER_STATE_FILENAME
+    tmp = state_dir / f"{OPTIMIZER_STATE_FILENAME}.tmp"
+    payload = {
+        "step": int(step),
+        "online_lr_scaled": bool(online_lr_scaled),
+        "optimizers": {name: opt.state_dict() for name, opt in optimizers.items()},
+        "rng_generators": {
+            name: opt.generator.get_state().cpu()
+            for name, opt in optimizers.items()
+            if hasattr(opt, "generator") and opt.generator is not None
+        },
+        "schedulers": {name: sch.state_dict() for name, sch in schedulers.items() if sch is not None},
+    }
+    torch.save(payload, tmp)
+    os.replace(tmp, dst)
+
+    if keep_only_latest:
+        ckpts_parent = Path(checkpoint_dir).resolve().parent
+        cur_resolved = Path(checkpoint_dir).resolve()
+        if ckpts_parent.is_dir():
+            for sibling in ckpts_parent.iterdir():
+                if sibling.is_symlink() or not sibling.is_dir():
+                    continue
+                if sibling.resolve() == cur_resolved:
+                    continue
+                old_opt = sibling / TRAINING_STATE_DIR / OPTIMIZER_STATE_FILENAME
+                if old_opt.is_file():
+                    with contextlib.suppress(OSError):
+                        old_opt.unlink()
+    logger.info("[ONLINE_ROUNDS] Saved optimizer & scheduler state -> %s", dst)
+    return dst
+
+
+def load_online_optimizer_state(
+    checkpoint_dir: Path,
+    *,
+    optimizers: dict[str, torch.optim.Optimizer],
+    schedulers: dict[str, Any],
+) -> tuple[int, bool]:
+    """Restore optimizer moments, stochastic-rounding RNG, scheduler state, and step from ``checkpoint_dir``."""
+    state_dir = Path(checkpoint_dir) / TRAINING_STATE_DIR
+    opt_path = state_dir / OPTIMIZER_STATE_FILENAME
+    if opt_path.is_file():
+        payload = torch.load(opt_path, map_location="cpu", weights_only=False)
+        saved_step = int(payload["step"])
+        online_lr_scaled = bool(payload.get("online_lr_scaled", False))
+        for name, opt_sd in (payload.get("optimizers") or {}).items():
+            if name in optimizers:
+                optimizers[name].load_state_dict(opt_sd)
+        for name, gen_state in (payload.get("rng_generators") or {}).items():
+            opt = optimizers.get(name)
+            if opt is not None and hasattr(opt, "generator") and opt.generator is not None:
+                opt.generator.set_state(gen_state.cpu())
+        for name, sch_sd in (payload.get("schedulers") or {}).items():
+            if name in schedulers and schedulers[name] is not None:
+                schedulers[name].load_state_dict(sch_sd)
+        logger.info(
+            "[ONLINE_ROUNDS] Restored optimizer & scheduler state from %s (step=%d, online_lr_scaled=%s).",
+            opt_path,
+            saved_step,
+            online_lr_scaled,
+        )
+        return saved_step, online_lr_scaled
+
+    step_path = state_dir / "training_state.pt"
+    if step_path.is_file():
+        payload = torch.load(step_path, map_location="cpu", weights_only=False)
+        saved_step = int(payload.get("step", 0))
+        for _ in range(saved_step):
+            step_named_schedulers(schedulers, *tuple(schedulers.keys()))
+        logger.warning(
+            "[ONLINE_ROUNDS] No %s at %s; resumed weights & scheduler at step=%d with fresh optimizer moments.",
+            OPTIMIZER_STATE_FILENAME,
+            state_dir,
+            saved_step,
+        )
+        return saved_step, False
+
+    return 0, False
 
 
 class DualBufferMixer:
@@ -401,6 +501,14 @@ class OnlineRoundCollector:
         rounds_cfg = cfg.online_rounds
         round_dir.mkdir(parents=True, exist_ok=True)
         raw_root = round_dir / "raw_dataset"
+        if raw_root.exists():
+            aborted_dst = round_dir / f"raw_dataset_aborted_{int(time.time())}"
+            logger.warning(
+                "[ONLINE_ROUNDS] Moving stale %s from prior interrupted attempt -> %s",
+                raw_root,
+                aborted_dst,
+            )
+            shutil.move(str(raw_root), str(aborted_dst))
 
         # Free training gradients/activations before starting 30 Hz RTC rollout.
         for param in policy.parameters():
@@ -532,6 +640,7 @@ class OnlineRoundCollector:
 
         prev_cudnn_bench = torch.backends.cudnn.benchmark
         torch.backends.cudnn.benchmark = True
+        hardware_fault = False
         try:
             if subtask_console is not None and auto_subtasks is None:
                 subtask_console.start()
@@ -547,13 +656,42 @@ class OnlineRoundCollector:
                     shared.running = False
                     break
                 if not env_thread.is_alive():
-                    logger.warning("[ONLINE_ROUNDS] RTC env worker exited early in round %d.", round_index)
+                    logger.error(
+                        "[ONLINE_ROUNDS] RTC env worker exited unexpectedly (robot/camera fault) in round %d.",
+                        round_index,
+                    )
+                    hardware_fault = True
                     shared.running = False
                     break
                 if not inf_thread.is_alive():
-                    logger.warning("[ONLINE_ROUNDS] RTC inference worker exited early in round %d.", round_index)
+                    logger.error(
+                        "[ONLINE_ROUNDS] RTC inference worker exited unexpectedly in round %d.",
+                        round_index,
+                    )
+                    hardware_fault = True
                     shared.running = False
                     break
+                robot_cams = getattr(getattr(self.online_env, "robot", None), "cameras", None)
+                if isinstance(robot_cams, dict):
+                    dead_cam = next(
+                        (
+                            cname
+                            for cname, cam in robot_cams.items()
+                            if getattr(cam, "is_connected", False)
+                            and getattr(cam, "thread", None) is not None
+                            and not cam.thread.is_alive()
+                        ),
+                        None,
+                    )
+                    if dead_cam is not None:
+                        logger.error(
+                            "[ONLINE_ROUNDS] Camera %r background read thread died in round %d.",
+                            dead_cam,
+                            round_index,
+                        )
+                        hardware_fault = True
+                        shared.running = False
+                        break
 
                 # Track newly saved & parked episodes only AFTER shared.episode_counter increments
                 # (which occurs in rtc_env_worker after _return_to_rest + recorder.save_episode).
@@ -624,6 +762,13 @@ class OnlineRoundCollector:
             if rerun_thread is not None:
                 rerun_thread.join(timeout=2.0)
             torch.backends.cudnn.benchmark = prev_cudnn_bench
+            if bool(getattr(rounds_cfg, "close_hardware_between_rounds", True)) or hardware_fault:
+                logger.info(
+                    "[ONLINE ROUND %d] Closing cameras & parked robot hardware before annotation / GPU training.",
+                    round_index,
+                )
+                with contextlib.suppress(Exception):
+                    self.close()
 
         total_eps = int(recorder.dataset.meta.total_episodes) if recorder.dataset is not None else 0
         total_frames = int(recorder.dataset.meta.total_frames) if recorder.dataset is not None else 0
@@ -636,6 +781,7 @@ class OnlineRoundCollector:
             discarded_episodes=key_watcher.snapshot_discarded(),
             stop_session_requested=key_watcher.stop_session_event.is_set(),
             wall_seconds=time.time() - t_round_start,
+            hardware_fault=hardware_fault,
         )
 
 
@@ -681,6 +827,7 @@ def ingest_annotated_round_buffer(
         image_storage_size=getattr(cfg.policy, "image_storage_size", None),
         image_stride=int(getattr(cfg.policy, "image_stride", 1)),
         history_offsets=history_offsets,
+        num_workers=0,  # single-process decode avoids fork() inside multi-threaded CUDA/Rerun/USB process
     )
     materialize_dataset_labels(
         buffer,
@@ -790,6 +937,7 @@ def run_online_rounds(
     runtime,
     optimization_step: int,
     save_checkpoint_fn,
+    online_lr_already_scaled: bool = False,
 ) -> int:
     """Execute alternating online rollout rounds and dual-buffer flow-loss gradient bursts."""
     if runtime.num_processes != 1:
@@ -827,16 +975,121 @@ def run_online_rounds(
     clip_grad_norm_value = float(getattr(cfg.policy, "optimizer_grad_clip_norm", 1.0))
     log_freq = max(1, int(cfg.log_freq))
 
-    _scale_optimizer_and_scheduler_lrs(optimizers, schedulers, float(rounds_cfg.online_lr_scale))
+    if not online_lr_already_scaled:
+        _scale_optimizer_and_scheduler_lrs(optimizers, schedulers, float(rounds_cfg.online_lr_scale))
+    online_lr_scaled = True
     inference_postprocessor = trainer.wrap_inference_postprocessor(postprocessor)
 
     annotated_round_roots: list[Path] = []
     round_records: dict[int, tuple[RoundAnnotationResult, float]] = {}
     collector = OnlineRoundCollector(cfg=cfg, trainer=trainer, device=device)
+    save_every_n = max(1, int(getattr(rounds_cfg, "save_every_n_rounds", 1)))
+    save_opt_state = bool(getattr(rounds_cfg, "save_optimizer_state", True))
+    keep_latest_opt = bool(getattr(rounds_cfg, "keep_only_latest_optimizer_state", True))
+    last_saved_step = optimization_step
+
+    def _save_online_checkpoint(step_now: int, *, force: bool = False) -> None:
+        nonlocal last_saved_step
+        if not (cfg.save_checkpoint and rounds_cfg.save_after_each_round):
+            return
+        last_link = output_dir / "checkpoints" / "last"
+        need_weights = (step_now > last_saved_step) or (force and not last_link.exists())
+        total_label = max(int(cfg.policy.offline_steps), step_now, 100_000)
+        ckpt_dir = get_step_checkpoint_dir(output_dir, total_label, step_now)
+        if need_weights:
+            save_checkpoint_fn(
+                cfg=cfg,
+                step=step_now,
+                total_steps=total_label,
+                policy=raw_policy,
+                preprocessor=preprocessor,
+                postprocessor=postprocessor,
+            )
+            trainer.save_training_state(ckpt_dir / TRAINING_STATE_DIR)
+            last_saved_step = step_now
+        elif force and last_link.exists():
+            ckpt_dir = last_link.resolve()
+
+        if save_opt_state and (need_weights or (force and not (ckpt_dir / TRAINING_STATE_DIR / OPTIMIZER_STATE_FILENAME).is_file())):
+            save_online_optimizer_state(
+                ckpt_dir,
+                step=step_now,
+                optimizers=optimizers,
+                schedulers=schedulers,
+                online_lr_scaled=online_lr_scaled,
+                keep_only_latest=keep_latest_opt,
+            )
+        if need_weights:
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
     def _annot_mtime(root: Path) -> float:
         sw = root / "meta" / "subtask_windows.json"
         return sw.stat().st_mtime if sw.is_file() else 0.0
+
+    def _load_existing_annotated_root(r_idx: int, annot_dir: Path, raw_dir: Path) -> RoundAnnotationResult:
+        info_prev = json.loads((annot_dir / "meta" / "info.json").read_text())
+        n_prev = int(info_prev["total_frames"])
+        n_eps = int(info_prev.get("total_episodes", 1))
+        mk_prev = pd.read_parquet(annot_dir / "meta" / "mistakes.parquet")
+        mk_flags = np.zeros(n_prev, dtype=bool)
+        for row in mk_prev.itertuples():
+            mk_flags[int(row.from_index) : int(row.to_index)] = True
+        mask = np.ones(n_prev, dtype=bool) if rounds_cfg.sample_filter == "all" else (~mk_flags)
+        return RoundAnnotationResult(
+            raw_root=raw_dir,
+            annotated_root=annot_dir,
+            sample_mask=mask,
+            num_episodes_raw=n_eps,
+            num_episodes_kept=n_eps,
+            num_frames_raw=n_prev,
+            num_frames_kept=n_prev,
+            num_intervention_frames=0,
+            num_mistake_frames=int(mk_flags.sum()),
+            num_high_quality_frames=0,
+            num_mask_eligible_frames=int(mask.sum()),
+            subtasks_seen=[],
+        )
+
+    start_round_idx = 1
+    if bool(getattr(rounds_cfg, "resume_from_last", False)):
+        for r_dir in sorted(rounds_root.glob("round_*")):
+            if not (r_dir.is_dir() and (r_dir / "round_summary.json").is_file()):
+                continue
+            try:
+                r_num = int(r_dir.name.split("_", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            annot_dir = r_dir / "annotated_dataset"
+            if (annot_dir / "meta" / "info.json").is_file():
+                prev_res = _load_existing_annotated_root(r_num, annot_dir, r_dir / "raw_dataset")
+                ing_prev = ingest_annotated_round_buffer(
+                    prev_res,
+                    round_index=r_num,
+                    cfg=cfg,
+                    trainer=trainer,
+                    raw_policy=raw_policy,
+                    preprocessor=preprocessor,
+                    main_dataset=offline_dataset,
+                    device=device,
+                    storage_device=storage_device,
+                    history_offsets=history_offsets,
+                    memory_cfg=memory_cfg,
+                )
+                if ing_prev is not None:
+                    mixer.add_online_buffer(r_num, ing_prev[0], ing_prev[1])
+                    round_records[r_num] = (prev_res, _annot_mtime(annot_dir))
+                    annotated_round_roots.append(annot_dir)
+            start_round_idx = max(start_round_idx, r_num + 1)
+        logger.info(
+            "[ONLINE_ROUNDS] Resumed %d completed online round(s) (%d frames, %d valid anchors); starting at round %d (step=%d).",
+            mixer.num_online_buffers,
+            mixer.total_online_frames,
+            mixer.total_online_valid_anchors,
+            start_round_idx,
+            optimization_step,
+        )
 
     def _refresh_modified_rounds() -> None:
         """Hot-reload any in-memory online round buffer whose annotated_dataset was revised on disk."""
@@ -889,41 +1142,135 @@ def run_online_rounds(
                     merge_dataset=bool(rounds_cfg.merge_session_dataset),
                 )
 
+    def _salvage_partial_round(col_out_partial: RoundCollectionOutput, r_dir: Path) -> None:
+        if col_out_partial.frames_recorded <= 0 or not (col_out_partial.raw_root / "meta" / "info.json").is_file():
+            return
+        try:
+            salvaged = annotate_online_round(
+                col_out_partial.raw_root,
+                r_dir / "annotated_dataset",
+                cfg=cfg,
+                reference_speed_cuts=speed_cuts,
+                excluded_episodes=col_out_partial.discarded_episodes,
+            )
+            if salvaged.annotated_root is not None:
+                annotated_round_roots.append(salvaged.annotated_root)
+                logger.info(
+                    "[ONLINE_ROUNDS] Salvaged %d recorded frames from interrupted round %d -> %s",
+                    salvaged.num_frames_kept,
+                    col_out_partial.round_index,
+                    salvaged.annotated_root,
+                )
+        except Exception as exc:
+            logger.warning("[ONLINE_ROUNDS] Could not auto-annotate partial round %d: %s", col_out_partial.round_index, exc)
+
+    def _prompt_interactive_hardware_retry(round_num: int, reason: str) -> bool:
+        if not bool(getattr(rounds_cfg, "interactive_hardware_retry", True)):
+            return False
+        if shutdown_event is not None and shutdown_event.is_set():
+            return False
+        if sys.stdin is None or not sys.stdin.isatty():
+            return False
+        prompt = (
+            f"\n[ONLINE_ROUNDS] Hardware issue in round {round_num} ({reason}). "
+            f"Checkpoint & optimizer state are safely saved at step={optimization_step}.\n"
+            f"  -> Check/replug USB or camera cables and press ENTER to retry round {round_num} in-place, "
+            f"or type 'q' + ENTER to exit cleanly: "
+        )
+        try:
+            ans = input(prompt)
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return ans.strip().lower() not in {"q", "quit", "exit", "m"}
+
     try:
-        collector.open()
-        for round_idx in range(1, int(rounds_cfg.max_rounds) + 1):
+        round_idx = start_round_idx
+        while round_idx <= int(rounds_cfg.max_rounds):
             if shutdown_event is not None and shutdown_event.is_set():
+                _save_online_checkpoint(optimization_step, force=True)
                 break
 
             round_dir = rounds_root / f"round_{round_idx:03d}"
-            col_out = collector.collect_round(
-                round_index=round_idx,
-                round_dir=round_dir,
-                policy=raw_policy,
-                preprocessor=preprocessor,
-                inference_postprocessor=inference_postprocessor,
-                shutdown_event=shutdown_event,
-            )
+            stale_raw = round_dir / "raw_dataset"
+            if stale_raw.exists():
+                aborted_dst = round_dir / f"raw_dataset_aborted_{int(time.time() * 1000)}"
+                logger.warning(
+                    "[ONLINE_ROUNDS] Moving stale %s from prior interrupted attempt -> %s",
+                    stale_raw,
+                    aborted_dst,
+                )
+                shutil.move(str(stale_raw), str(aborted_dst))
+            try:
+                col_out = collector.collect_round(
+                    round_index=round_idx,
+                    round_dir=round_dir,
+                    policy=raw_policy,
+                    preprocessor=preprocessor,
+                    inference_postprocessor=inference_postprocessor,
+                    shutdown_event=shutdown_event,
+                )
+            except Exception as exc:
+                logger.error(
+                    "[ONLINE_ROUNDS] Exception during round %d collection (%s). Saving emergency checkpoint at step=%d.",
+                    round_idx,
+                    exc,
+                    optimization_step,
+                )
+                with contextlib.suppress(Exception):
+                    collector.close()
+                _save_online_checkpoint(optimization_step, force=True)
+                if _prompt_interactive_hardware_retry(round_idx, str(exc)):
+                    continue
+                break
+
+            if col_out.hardware_fault:
+                logger.error(
+                    "[ONLINE_ROUNDS] Hardware/worker fault in round %d — salvaging recorded frames and saving checkpoint at step=%d.",
+                    round_idx,
+                    optimization_step,
+                )
+                with contextlib.suppress(Exception):
+                    collector.close()
+                _salvage_partial_round(col_out, round_dir)
+                _save_online_checkpoint(optimization_step, force=True)
+                if _prompt_interactive_hardware_retry(round_idx, "camera/robot worker exited"):
+                    continue
+                break
 
             if shutdown_event is not None and shutdown_event.is_set():
-                logger.info("[ONLINE_ROUNDS] Shutdown requested during round %d collection.", round_idx)
+                logger.info("[ONLINE_ROUNDS] Shutdown requested during round %d collection; saving checkpoint.", round_idx)
+                _salvage_partial_round(col_out, round_dir)
+                _save_online_checkpoint(optimization_step, force=True)
                 break
 
             # Annotate & export this round's raw recording into a standard ReBot root on disk.
-            annot_res = annotate_online_round(
-                col_out.raw_root,
-                round_dir / "annotated_dataset",
-                cfg=cfg,
-                reference_speed_cuts=speed_cuts,
-                excluded_episodes=col_out.discarded_episodes,
-            )
-            annot_res = maybe_run_annotation_gate(
-                annot_res,
-                round_dir=round_dir,
-                cfg=cfg,
-                shutdown_event=shutdown_event,
-            )
+            if rounds_cfg.annotation_mode == "agy_llm":
+                from lerobot.rl.online_llm_annotation import annotate_online_round_with_llm
+
+                annot_res = annotate_online_round_with_llm(
+                    col_out.raw_root,
+                    round_dir=round_dir,
+                    annotated_root=round_dir / "annotated_dataset",
+                    cfg=cfg,
+                    excluded_episodes=col_out.discarded_episodes,
+                    shutdown_event=shutdown_event,
+                )
+            else:
+                annot_res = annotate_online_round(
+                    col_out.raw_root,
+                    round_dir / "annotated_dataset",
+                    cfg=cfg,
+                    reference_speed_cuts=speed_cuts,
+                    excluded_episodes=col_out.discarded_episodes,
+                )
+                annot_res = maybe_run_annotation_gate(
+                    annot_res,
+                    round_dir=round_dir,
+                    cfg=cfg,
+                    shutdown_event=shutdown_event,
+                )
             if shutdown_event is not None and shutdown_event.is_set():
+                _save_online_checkpoint(optimization_step, force=True)
                 break
 
             ingested = ingest_annotated_round_buffer(
@@ -957,6 +1304,14 @@ def run_online_rounds(
 
             _refresh_modified_rounds()
 
+            if col_out.stop_session_requested and ingested is None:
+                _save_online_checkpoint(optimization_step)
+                logger.info(
+                    "[ONLINE_ROUNDS] Session stop requested before recording round %d; exiting cleanly.",
+                    round_idx,
+                )
+                break
+
             if mixer.num_online_buffers == 0:
                 if col_out.stop_session_requested:
                     break
@@ -964,6 +1319,7 @@ def run_online_rounds(
                     "[ONLINE_ROUNDS] New Buffer is still empty after round %d; skipping training burst.",
                     round_idx,
                 )
+                round_idx += 1
                 continue
 
             # ── Gradient burst phase ──────────────────────────────────────────
@@ -1108,28 +1464,25 @@ def run_online_rounds(
                 f"{round_losses[-1]:.4f}" if round_losses else "n/a",
             )
 
-            if cfg.save_checkpoint and rounds_cfg.save_after_each_round and round_steps > 0:
-                total_label = max(int(cfg.policy.offline_steps), optimization_step, 100_000)
-                save_checkpoint_fn(
-                    cfg=cfg,
-                    step=optimization_step,
-                    total_steps=total_label,
-                    policy=raw_policy,
-                    preprocessor=preprocessor,
-                    postprocessor=postprocessor,
-                )
-                trainer.save_training_state(
-                    get_step_checkpoint_dir(output_dir, total_label, optimization_step) / TRAINING_STATE_DIR
-                )
-                gc.collect()
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
+            is_last_round = col_out.stop_session_requested or (round_idx == int(rounds_cfg.max_rounds))
+            if round_steps > 0 and ((round_idx % save_every_n == 0) or is_last_round):
+                _save_online_checkpoint(optimization_step)
 
             if col_out.stop_session_requested:
                 logger.info("[ONLINE_ROUNDS] Session stop requested; exiting cleanly after round %d.", round_idx)
                 break
+            round_idx += 1
+    except Exception:
+        logger.exception(
+            "[ONLINE_ROUNDS] Unhandled exception at step=%d; attempting emergency checkpoint save before exit.",
+            optimization_step,
+        )
+        with contextlib.suppress(Exception):
+            _save_online_checkpoint(optimization_step, force=True)
+        raise
     finally:
-        collector.close()
+        with contextlib.suppress(Exception):
+            collector.close()
         if annotated_round_roots:
             with contextlib.suppress(Exception):
                 export_session_dataset_and_snippet(

@@ -24,6 +24,7 @@ from lerobot.cameras import make_cameras_from_configs
 from lerobot.motors import MotorCalibration
 from lerobot.types import RobotAction, RobotObservation
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _motorbridge_available, require_package
 
 from ..robot import Robot
@@ -141,21 +142,42 @@ class RebotB601Follower(Robot):
                 f"Unsupported can_adapter '{self.config.can_adapter}'. Use 'damiao' or 'socketcan'."
             )
 
-        for motor_name, (send_id, recv_id) in self.config.motor_can_ids.items():
-            self.motors[motor_name] = self.bus.add_damiao_motor(send_id, recv_id, MOTOR_MODELS[motor_name])
-        for motor_name in self.motor_names:
-            self._check_motor(motor_name)
+        try:
+            for motor_name, (send_id, recv_id) in self.config.motor_can_ids.items():
+                self.motors[motor_name] = self.bus.add_damiao_motor(send_id, recv_id, MOTOR_MODELS[motor_name])
+            for motor_name in self.motor_names:
+                self._check_motor(motor_name)
 
-        if not self.is_calibrated and calibrate:
-            logger.info(
-                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
-            )
-            self.calibrate()
+            if not self.is_calibrated and calibrate:
+                logger.info(
+                    "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+                )
+                self.calibrate()
 
-        for cam in self.cameras.values():
-            cam.connect()
+            for cam in self.cameras.values():
+                cam.connect()
 
-        self.configure()
+            self.configure()
+        except Exception:
+            for cam in self.cameras.values():
+                if cam.is_connected or getattr(cam, "thread", None) is not None:
+                    try:
+                        cam.disconnect()
+                    except Exception:
+                        pass
+            for motor in self.motors.values():
+                try:
+                    motor.close()
+                except Exception:
+                    pass
+            self.motors = {}
+            if self.bus is not None:
+                try:
+                    self.bus.close()
+                except Exception:
+                    pass
+                self.bus = None
+            raise
         logger.info(f"{self} connected.")
 
     @property
@@ -416,29 +438,41 @@ class RebotB601Follower(Robot):
             f"(worst joint {worst}, {error[worst]:.1f} deg off)."
         )
 
-    @check_if_not_connected
     def disconnect(self) -> None:
-        release = not self._torque_enabled
-        if self._torque_enabled:
-            try:
-                self.park()
-                release = True
-            except Exception as error:
-                logger.error(
-                    f"{self} park failed ({error}); leaving torque ON. Support the arm and run park_rebot.py.",
-                    exc_info=True,
-                )
-        for motor in self.motors.values():
-            if release:
-                motor.disable()
-                motor.clear_error()
-            motor.close()
+        if self.bus is None and not any(
+            cam.is_connected or getattr(cam, "thread", None) is not None for cam in self.cameras.values()
+        ):
+            raise DeviceNotConnectedError(
+                f"{self.__class__.__name__} is not connected. Run `.connect()` first."
+            )
 
-        self.bus.close()
-        self.bus = None
-        self.motors = {}
+        if self.bus is not None:
+            release = not self._torque_enabled
+            if self._torque_enabled:
+                try:
+                    self.park()
+                    release = True
+                except Exception as error:
+                    logger.error(
+                        f"{self} park failed ({error}); leaving torque ON. Support the arm and run park_rebot.py.",
+                        exc_info=True,
+                    )
+            for motor in self.motors.values():
+                if release:
+                    motor.disable()
+                    motor.clear_error()
+                motor.close()
+
+            self.bus.close()
+            self.bus = None
+            self.motors = {}
+            self._torque_enabled = False
 
         for cam in self.cameras.values():
-            cam.disconnect()
+            if cam.is_connected or getattr(cam, "thread", None) is not None:
+                try:
+                    cam.disconnect()
+                except Exception as error:
+                    logger.warning(f"{self} camera disconnect failed ({error})")
 
         logger.info(f"{self} disconnected.")

@@ -10,7 +10,7 @@
 
 | channel | per | values | source |
 |---|---|---|---|
-| subtask | segment | section 2 (`pick`, `place`, `adjust`, `push in`, `reposition`, `return home`) | gripper signal proposes boundaries, frames decide |
+| subtask | segment | section 2 (`pick`, `place`, `adjust`, `push in`, `push off`, `reposition`, `return home`) | gripper signal proposes boundaries, frames decide |
 | quality | segment | `high` / `neutral` / `bad` | frames decide, tip path as support + mistake override (section 5) |
 | speed | segment | `low` / `neutral` / `fast` | computed from active fingertip FK speed (section 3) |
 | motion | frame | `forward`/`backward`, `left`/`right`, `up`/`down` (`neutral`) | computed from FK (section 3.1) |
@@ -29,7 +29,8 @@ the same things in every episode.
 | `pick` | `pick <object> <where>` | end of previous segment | `hold_settled` (jaws finish clamping and torque/angle settle; or reopen frame on a failed pick) |
 | `place` | `place <object> <target>` | `hold_settled` | fingers clear after opening (~0.5–1 s after `open_onset`, or start of post-release `adjust` / `push in`) |
 | `adjust` | `adjust <object> <target>` | post-release lateral/open-jaw squaring starts | alignment ends (arm lifts away or switches to `push in`) |
-| `push in` | `push in <object>` | gripper closes to press down on top of the placed object | arm lifts away after the last downward press |
+| `push in` | `push in <object>` | gripper closes to press down vertically on top of the placed object | arm lifts away after the last downward press |
+| `push off` | `push <object> off the green board` | jaws move horizontally behind/against an unwanted, jammed, or upside-down piece on the board to sweep it off | piece clears the board and arm lifts away |
 | `reposition` | `reposition <object> <where>` | fingers touch the loose object on the table | fingers leave it |
 | `return home` | `return home` | end of the last step | arm rests at home |
 
@@ -37,6 +38,11 @@ the same things in every episode.
   fitting while held, through `open_onset` until the fingers clear (or post-release `adjust` / `push in` begins).
 - **`adjust` is post-release only:** lateral / side-face nudging or open-jaw straddling to square an **already-released**
   brick on the board. Pre-release held alignment stays inside `place`.
+- **`push in` vs `push off`:** `push in <piece>` is strictly top-down vertical pressing to seat a brick onto studs.
+  When the operator intentionally sweeps or pushes a fallen, jammed, or upside-down brick horizontally off the board to
+  clear it, label `push <piece> off the green board` (class `"push off"`). Because clearing the bad piece is deliberate,
+  `push off` itself does **not** carry a `knock` mistake (the mistake belongs on the earlier segment where the brick was
+  picked/placed upside-down, tipped, or dropped).
 - **Failed pick** (nothing held after closing): stays `pick <object> ...`, carries a `mistake` (`failed_close` or
   `ejected`), and ends at the frame the fingers reopen (a retry $< 1\text{ s}$ after a failed close can be merged or
   started immediately as the next `pick`).
@@ -53,13 +59,27 @@ All directions are from the **robot / wrist-camera perspective**:
 - Never use compass words (`north`, `south`, `east`, `west`), never add `oriented north-south` (all pieces are oriented
   vertically in `wrist`), never add `with narrow grip` (all grips are narrow), and never use `flush` or `stacked`.
 
-#### The 6 permanent markers on the `8 × 16` green board (wrist view)
+#### The 6 permanent markers on the `8 × 16` green board (`wrist` vs `top` $180^\circ$ flip!)
 
-- **Top edge (`row 0`, far from robot):**
+> **CRITICAL — DO NOT CONFUSE `ORANGE` AND `YELLOW` (OR `WHITE` AND `BROWN`) FROM THE `TOP` CAMERA!**
+> The `top` camera faces the robot from across the table, so **`top` is rotated $180^\circ$ relative to `wrist`**.
+> Always verify the **actual pixel color of the marker in the `wrist` view** when naming a marker:
+
+```text
+  WRIST VIEW (robot perspective — SOURCE OF TRUTH):
+    top-left:    ORANGE (bright orange)   top-middle:    BLACK    top-right:    WHITE
+    bottom-left: YELLOW (pale yellow)     bottom-middle: TAN      bottom-right: BROWN
+
+  TOP VIEW (rotated 180° — upside-down relative to wrist!):
+    top-left:    BROWN                    top-middle:    TAN      top-right:    YELLOW
+    bottom-left: WHITE                    bottom-middle: BLACK    bottom-right: ORANGE
+```
+
+- **Top edge in `wrist` (`row 0`, far from robot):**
   - `orange` (`O`): `2x2 corner` plate at top-left, 2-stud top bar at cols `0..1` (leg at `r=1, c=0`)
   - `black` (`K`): `1x2` plate at top-center, cols `7..8`
   - `white` (`W`): `2x2 corner` plate at top-right, 2-stud top bar at cols `14..15` (leg at `r=1, c=15`)
-- **Bottom edge (`row 7`, near robot):**
+- **Bottom edge in `wrist` (`row 7`, near robot):**
   - `yellow` (`Y`): `2x2 corner` plate at bottom-left, cols `0..1` (leg at `r=6, c=0`)
   - `tan` (`T`): `1x2` plate at bottom-center, cols `7..8`
   - `brown` (`B`): `2x2 corner` plate at bottom-right, cols `14..15` (leg at `r=6, c=15`)
@@ -133,18 +153,25 @@ is `2` studs wide:
        (e.g. `place brown 2x4 2 down and 3 left from the white marker`).
    - *Sanity check:* if you count **2 or more empty green columns** from a marker, switch to the adjacent marker!
 
-#### Stacking on an existing brick
+#### Stacking on an existing brick (MUST always be unambiguous!)
 
-- **Exact 1-to-1 overlap** (`2x4` on `2x4`, `2x2` on `2x2`, `2x6` on `2x6`):
+- **Disambiguate duplicate support bricks:** if two identical bricks of `<support_piece>` are on the board (e.g. two
+  `brown 2x4`s), always specify which one (`left brown 2x4`, `right brown 2x4`, `upper ...`, `lower ...`).
+- **Exact 1-to-1 overlap ONLY when same dimensions** (`2x4` on `2x4`, `2x2` on `2x2`, `2x6` on `2x6`):
   - `place <piece> on [left|right|upper|lower ]<support_piece>` (e.g. `place green 2x4 on left brown 2x4`).
-- **Smaller brick along a longer support brick** (`2x2` on `2x4`, or `2x2`/`2x4` on `2x6`):
-  - Count `0, 1, 2... down` from the support brick's top end to the placed brick's top row `[ ★  * ]`:
-    - `0 down`: `place brown 2x2 0 down on brown 2x4` (or `on top of brown 2x4`)
-    - `> 0 down`: `place brown 2x2 2 down on right brown 2x4`, `place yellow 2x2 3 down on white 2x6`
+- **Smaller brick on a longer support brick (`2x2` on `2x4` or `2x6`; `2x4` on `2x6`) — NEVER write bare `on <support>`!**
+  Because there are multiple valid stud positions along a longer brick, you **must always specify where**:
+  - **3-position cases (`2x2` on `2x4`, or `2x4` on `2x6`):** use plain position words `on the top of`, `in the middle of`, or `on the bottom of`:
+    - `r_off = 0` (top 2 studs of `2x4`): `place brown 2x2 on the top of right brown 2x4`
+    - `r_off = 1` (middle 2 studs of `2x4`): `place brown 2x2 in the middle of right brown 2x4`
+    - `r_off = 2` (bottom 2 studs of `2x4`): `place brown 2x2 on the bottom of right brown 2x4`
+  - **5-position case (`2x2` on `2x6`, `r_off = 0..4`):** use `on the top of <2x6>` (`0`), `at 1 down on <2x6>`,
+    `in the middle of <2x6>` (`2`), `at 3 down on <2x6>`, `on the bottom of <2x6>` (`4`) (or `at <0..4> down on <support>`,
+    always writing `at` before the number so `2x2` and the offset digit never run together).
 
 #### Picking up pieces (`pick`)
 
-Prefer referencing the closest visible marker of the 6 perimeter markers (`orange`, `black`, `white`, `yellow`, `tan`, `brown`) at `pick_start`:
+Reference the **truly closest visible marker** of the 6 perimeter markers (`orange`, `black`, `white`, `yellow`, `tan`, `brown`) at `pick_start` / approach — checking both `wrist` (for true marker color!) and distance on the table:
 
 ```text
           by the orange marker     by the black marker     by the white marker
@@ -157,9 +184,13 @@ Prefer referencing the closest visible marker of the 6 perimeter markers (`orang
           by the yellow marker      by the tan marker      by the brown marker
 ```
 
+- **Check which marker the piece is actually closest to in `wrist`!** Do not label a piece next to `orange` as `yellow`
+  or a piece next to `yellow` as `orange` because of the $180^\circ$-flipped `top` view — verify the marker's color in
+  the `wrist` frames where the gripper approaches/grasps the piece.
 - `pick [left|right|upper|lower ]<piece> by the <orange|black|white|yellow|tan|brown> marker`
-  (add `left`/`right`/`upper`/`lower` only when two identical pieces share that marker sector).
-- Picking off the board: `pick <piece> on [left|right ]<support_piece>` or `pick <piece> on the board[ by the <color> marker]`.
+  (add `left`/`right`/`upper`/`lower` when two identical pieces share that marker sector).
+- Picking off the board: `pick <piece> on [the top of | in the middle of | on the bottom of ][left|right ]<support_piece>`
+  or `pick <piece> on the board[ by the <color> marker]`.
 
 #### Visibility-first rule & fallbacks (markers are a preference, NOT a rigid rule!)
 
@@ -240,8 +271,11 @@ Every segment receives one of three quality grades: `"high"`, `"neutral"`, or `"
     crooked so rescue is required.
 
 - **Fixed assembly rules & 1 s look-ahead (`HORIZON = 30` frames):**
+  - Run `rebot/tip_motion.py` on your segments before grading `high`: any `pick` or `place` with a long freeze/pause
+    ($\ge 1.0\text{ s}$) or large re-aiming back-off is at best `"neutral"` (never `"high"`).
   - In `window_assemble`, any segment touched by a `mistake` is forced to `"bad"`, and any `place` / `adjust` / `push in`
-    inside a failed sub-episode cannot be `"high"` (`place` without recovery becomes `"bad"`, otherwise capped at `"neutral"`).
+    inside a failed sub-episode is capped at `"neutral"` (never `"high"`, and `"bad"` if the agent graded that segment
+    `"bad"` or a mistake overlaps it).
   - Per frame, quality looks `1 s` (`30` frames) ahead by taking the **worst** grade in `[f, f + 30]`
     (`bad < neutral < high`), and every frame carrying a `mistake` label (`[start - 30, event_frame]`) is `"bad"`.
   - Stored in `meta/quality_level.parquet` (`level` in `{"bad", "neutral", "high"}`), alongside `meta/quality_high.parquet`

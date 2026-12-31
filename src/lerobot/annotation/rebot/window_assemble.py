@@ -69,7 +69,7 @@ for path in sorted(WORK.glob("*/labels.json")):
             idx_u == 0
             and int(u["start"]) == int(window["start"])
             and int(window["start"]) > 0
-            and first_cls_in_u in ("place", "move", "release", "adjust", "push in")
+            and first_cls_in_u in ("place", "move", "release", "adjust", "push in", "push off")
         )
         entry = {
             "window": name,
@@ -132,7 +132,7 @@ for i, r in table.iterrows():
         else:
             q = q_raw
     elif r["class"] in ("place", "adjust", "push in") and r.in_failed_sub:
-        q = "bad" if (q_raw == "bad" or r["class"] == "place") else "neutral"
+        q = "bad" if q_raw == "bad" else "neutral"
     else:
         q = q_raw
     quality.append(q)
