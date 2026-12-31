@@ -1,0 +1,751 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+from torch import nn
+
+from lerobot.configs import parser
+from lerobot.configs.online_rounds import OnlineRoundsConfig
+from lerobot.configs.train import TrainRLServerPipelineConfig
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.rl.buffer import ReplayBuffer
+from lerobot.rl.offline_dataset_utils import (
+    OfflineDatasetSource,
+    _idx_to_subtask_name,
+    load_offline_dataset,
+    materialize_dataset_labels,
+)
+from lerobot.rl.online_annotation import (
+    annotate_online_round,
+    export_session_dataset_and_snippet,
+)
+from lerobot.rl.online_rounds import (
+    DualBufferMixer,
+    RoundCollectionOutput,
+    _ParkedRoundKeyWatcher,
+    ingest_annotated_round_buffer,
+    run_online_rounds,
+)
+from lerobot.scripts.rl_offline import _preprocess_config_yaml
+
+
+def _create_synthetic_raw_rollout_root(
+    root: Path,
+    *,
+    episodes_spec: list[dict],
+    fps: int = 30,
+) -> Path:
+    """Create a real PyAV-encoded LeRobotDataset matching OnlineEpisodeRecorder's schema."""
+    features = {
+        "observation.images.top": {
+            "dtype": "video",
+            "shape": (64, 64, 3),
+            "names": ["height", "width", "channels"],
+        },
+        "observation.images.wrist": {
+            "dtype": "video",
+            "shape": (64, 64, 3),
+            "names": ["height", "width", "channels"],
+        },
+        "observation.state": {
+            "dtype": "float32",
+            "shape": (7,),
+            "names": [
+                "shoulder_pan.pos",
+                "shoulder_lift.pos",
+                "elbow_flex.pos",
+                "wrist_flex.pos",
+                "wrist_yaw.pos",
+                "wrist_roll.pos",
+                "gripper.pos",
+            ],
+        },
+        "observation.effort": {
+            "dtype": "float32",
+            "shape": (7,),
+            "names": [
+                "shoulder_pan.torque",
+                "shoulder_lift.torque",
+                "elbow_flex.torque",
+                "wrist_flex.torque",
+                "wrist_yaw.torque",
+                "wrist_roll.torque",
+                "gripper.torque",
+            ],
+        },
+        "action": {
+            "dtype": "float32",
+            "shape": (7,),
+            "names": [
+                "shoulder_pan.pos",
+                "shoulder_lift.pos",
+                "elbow_flex.pos",
+                "wrist_flex.pos",
+                "wrist_yaw.pos",
+                "wrist_roll.pos",
+                "gripper.pos",
+            ],
+        },
+    }
+    ds = LeRobotDataset.create(
+        repo_id="local/test_online_round",
+        fps=fps,
+        root=root,
+        robot_type="rebot_b601_follower",
+        features=features,
+        use_videos=True,
+    )
+    online_rows: list[dict] = []
+    global_idx = 0
+
+    for ep_idx, spec in enumerate(episodes_spec):
+        n_frames = int(spec["frames"])
+        intervene_span = spec.get("intervene_span")
+        subtask_a, subtask_b = spec.get(
+            "subtasks",
+            ("pick brown 2x4 at marker A with narrow grip", "move brown 2x4 oriented east-west to marker B"),
+        )
+        split_at = int(spec.get("split_at", n_frames // 2))
+        ep_success = bool(spec.get("episode_success", True))
+        truncated = bool(spec.get("truncated", False))
+        active_motion = bool(spec.get("active_motion", True))
+
+        for f in range(n_frames):
+            # Smooth active joint sweep in middle frames; stationary ends when testing idle trim.
+            phase = f / max(1.0, float(n_frames))
+            moving = active_motion and (6 <= f < n_frames - 5)
+            pan = (25.0 * np.sin(2.0 * np.pi * phase)) if moving else (0.0 if f < 6 else 0.0)
+            lift = -45.0 + (15.0 * phase if moving else 0.0)
+            grip_pos = -25.0 if f < split_at else -5.0
+            grip_trq = 0.05 if f < split_at - 3 else 0.55  # torque rise 3 frames before split_at
+            q = np.array([pan, lift, -60.0, 20.0, 0.0, 0.0, grip_pos], dtype=np.float32)
+            act = q + (np.array([2.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32) if moving else 0.0)
+            eff = np.array([0.1, 0.2, 0.2, 0.1, 0.05, 0.05, grip_trq], dtype=np.float32)
+            img_top = np.full((64, 64, 3), (f * 3) % 255, dtype=np.uint8)
+            img_wrist = np.full((64, 64, 3), (f * 5 + 40) % 255, dtype=np.uint8)
+
+            ds.add_frame(
+                {
+                    "observation.images.top": img_top,
+                    "observation.images.wrist": img_wrist,
+                    "observation.state": q,
+                    "observation.effort": eff,
+                    "action": act,
+                    "task": "build on the green board",
+                }
+            )
+            is_int = (
+                intervene_span is not None
+                and int(intervene_span[0]) <= f < int(intervene_span[1])
+            )
+            sub_txt = subtask_a if f < split_at else subtask_b
+            online_rows.append(
+                {
+                    "episode_index": ep_idx,
+                    "frame_index": f,
+                    "index": global_idx,
+                    "is_intervention": bool(is_int),
+                    "subtask_index": 0 if f < split_at else 1,
+                    "subtask": sub_txt,
+                    "policy_index": 0,
+                    "truncated": truncated,
+                    "episode_success": ep_success and not truncated,
+                }
+            )
+            global_idx += 1
+        ds.save_episode(parallel_encoding=False)
+
+    ds.finalize()
+    pq.write_table(pa.Table.from_pylist(online_rows), root / "meta" / "online_labels.parquet")
+    return root
+
+
+def _make_filled_buffer(
+    n_frames: int,
+    *,
+    ep_len: int = 40,
+    history_offsets: dict[str, list[int]] | None = None,
+    val_offset: float = 0.0,
+) -> ReplayBuffer:
+    buf = ReplayBuffer(
+        capacity=n_frames,
+        device="cpu",
+        state_keys=["observation.state", "observation.images.wrist"],
+        use_drq=False,
+        storage_device="cpu",
+        optimize_memory=True,
+        image_storage_dtype="uint8",
+        image_storage_size=(32, 32),
+        history_offsets=history_offsets,
+    )
+    buf.include_next_state = False
+    for i in range(n_frames):
+        done = ((i + 1) % ep_len == 0) or (i == n_frames - 1)
+        state = {
+            "observation.state": torch.full((1, 7), float(i) + val_offset, dtype=torch.float32),
+            "observation.images.wrist": torch.full((1, 3, 32, 32), i % 255, dtype=torch.uint8),
+        }
+        action = torch.full((1, 7), float(i) + val_offset, dtype=torch.float32)
+        buf.add(
+            state=state,
+            action=action,
+            reward=1.0 if done else 0.0,
+            next_state=None,
+            done=done,
+            truncated=False,
+            complementary_info={"source_tag": float(val_offset)},
+        )
+    buf.configure_future_images([1, 4, 7], ["observation.images.wrist"], require_valid=True)
+    return buf
+
+
+def test_online_rounds_config_defaults_and_yaml_compatibility():
+    import lerobot.rl.flux3.rl_flux3  # noqa: F401
+    import lerobot.rl.gym_manipulator  # noqa: F401
+
+    default_cfg = OnlineRoundsConfig()
+    assert default_cfg.enabled is False
+    default_cfg.validate()  # no-op when disabled
+
+    bad_cfg = OnlineRoundsConfig(enabled=True, online_ratio=1.0)
+    with pytest.raises(ValueError, match="online_ratio"):
+        bad_cfg.validate()
+
+    # Verify both config_rl.yaml (untouched offline) and config_rl_online.yaml parse cleanly via draccus.
+    workspace_root = Path(__file__).resolve().parents[3]
+    offline_yaml = workspace_root / "config_rl.yaml"
+    online_yaml = workspace_root / "config_rl_online.yaml"
+
+    parsed_offline = parser.parse_arg("config_path")  # unused sanity
+    _ = parsed_offline
+    import draccus
+
+    clean_off = _preprocess_config_yaml(str(offline_yaml))
+    with open(clean_off) as f, draccus.config_type("yaml"):
+        cfg_off = draccus.load(TrainRLServerPipelineConfig, f)
+    assert cfg_off.online_rounds.enabled is False
+
+    clean_on = _preprocess_config_yaml(str(online_yaml))
+    with open(clean_on) as f, draccus.config_type("yaml"):
+        cfg_on = draccus.load(TrainRLServerPipelineConfig, f)
+    assert cfg_on.online_rounds.enabled is True
+    assert cfg_on.online_rounds.collect_seconds == 240.0
+    assert cfg_on.online_rounds.train_seconds == 480.0
+    assert cfg_on.online_rounds.online_batch_size == 16
+    assert cfg_on.online_rounds.cycle_subtasks is True
+    assert cfg_on.policy.caption_include_motion is False
+    cfg_on.online_rounds.validate()
+
+
+def test_subtask_cycling_wraps_on_n_when_enabled():
+    from lerobot.rl.rtc_actor_runtime import RTCSharedState
+
+    shared = RTCSharedState()
+    shared.set_subtask_script([("pick A", 0, {}), ("move A to B", 1, {}), ("release A at B", 2, {})])
+
+    # Default (wrap_subtasks=False): clamps at end
+    assert shared.advance_subtask(1) == 1
+    assert shared.advance_subtask(1) == 2
+    assert shared.advance_subtask(1) == 2
+
+    # Online rounds (wrap_subtasks=True): pressing 'n' wraps 2 -> 0, and 'b' wraps 0 -> 2
+    shared.wrap_subtasks = True
+    assert shared.advance_subtask(1) == 0
+    assert shared.subtask_snapshot()[0] == "pick A"
+    assert shared.advance_subtask(-1) == 2
+    assert shared.subtask_snapshot()[0] == "release A at B"
+
+
+def test_replay_buffer_sample_mask_preserves_pre_intervention_history():
+    # Episode of 50 frames: frames [0..20) autonomous drift (masked out from anchors),
+    # frames [20..50) human intervention (eligible anchors).
+    # Verify sampled anchors ONLY come from [20..40], while their [-10, -5] history STILL reads [10..20)!
+    buf = _make_filled_buffer(
+        50,
+        ep_len=50,
+        history_offsets={"observation.state": [10, 5], "observation.images.wrist": [10, 5]},
+    )
+    mask = np.zeros(50, dtype=bool)
+    mask[20:50] = True
+    buf.set_sample_mask(mask)
+
+    valid_count = buf.count_valid_anchors(action_chunk_size=10)
+    # Valid future requires idx + 7 <= 49 (idx <= 42) and action_chunk_size=10 requires no done in idx..idx+8 (idx <= 40).
+    # Intersected with mask[20:50] -> idx in 20..40 inclusive = 21 valid anchors.
+    assert valid_count == 21
+
+    for _ in range(15):
+        batch = buf.sample(16, action_chunk_size=10)
+        anchors = batch["state"]["observation.state"][:, 0].float().numpy()
+        assert (anchors >= 20.0).all() and (anchors <= 40.0).all()
+        # History at lookback 10 for anchor=20 must be frame 10 (inside the masked-out drift stretch!).
+        hist_oldest = batch["state"]["history.observation.state"][:, 0, 0].float().numpy()
+        np.testing.assert_allclose(hist_oldest, anchors - 10.0)
+
+
+def test_dual_buffer_mixer_small_batches_and_ratios():
+    # 5 offline buffers + 4 online buffers, but batch_size=8 (< total buffers on either side!).
+    off_bufs = [_make_filled_buffer(40, ep_len=40, val_offset=1000.0 * (i + 1)) for i in range(5)]
+    off_weights = [100.0, 20.0, 30.0, 10.0, 40.0]
+    mixer = DualBufferMixer(
+        offline_buffers=off_bufs,
+        offline_weights=off_weights,
+        online_ratio=0.5,
+        recency_decay=0.8,
+        max_online_rounds=3,
+        action_chunk_size=8,
+        seed=7,
+    )
+
+    # Before any online rounds are added, draws 100% from Main Buffer.
+    b0 = mixer.sample(8)
+    assert b0["action"].shape == (8, 8, 7)
+    assert (b0["complementary_info"]["source_tag"] >= 1000.0).all()
+
+    # Add 4 online rounds; maxlen=3 evicts round 1 automatically.
+    for r in range(1, 5):
+        on_buf = _make_filled_buffer(40, ep_len=40, val_offset=float(r))
+        mixer.add_online_buffer(r, on_buf, valid_anchors=30)
+    assert mixer.num_online_buffers == 3
+    assert mixer.total_online_frames == 120
+
+    # At B=8 and online_ratio=0.5 -> exactly 4 offline + 4 online samples per batch, round 1 evicted.
+    for _ in range(10):
+        b = mixer.sample(8)
+        tags = b["complementary_info"]["source_tag"].float().numpy()
+        assert int((tags >= 1000.0).sum()) == 4
+        on_tags = tags[tags < 1000.0]
+        assert len(on_tags) == 4
+        assert (on_tags >= 2.0).all()  # round 1 was evicted by max_online_rounds=3
+
+
+def test_annotate_online_round_and_merge_session_roots(tmp_path: Path):
+    raw_r1 = _create_synthetic_raw_rollout_root(
+        tmp_path / "round_001" / "raw_dataset",
+        episodes_spec=[
+            # Ep 0: succeeded with human intervention in frames [45, 72)
+            {
+                "frames": 92,  # deliberately not a multiple of 3!
+                "intervene_span": (45, 72),
+                "split_at": 42,
+                "episode_success": True,
+            },
+            # Ep 1: terminated (key 0) with NO interventions -> must be skipped by 'interventions_only'
+            {
+                "frames": 75,
+                "intervene_span": None,
+                "episode_success": False,
+            },
+            # Ep 2: terminated (key 0) WITH human intervention [30, 70) -> kept, only intervention anchors eligible!
+            {
+                "frames": 80,
+                "intervene_span": (30, 70),
+                "episode_success": False,
+            },
+        ],
+        fps=30,
+    )
+
+    cfg = SimpleNamespace(
+        online_rounds=OnlineRoundsConfig(
+            enabled=True,
+            sample_filter="clean_and_interventions",
+            terminated_episode_policy="interventions_only",
+            mistake_lead_s=0.5,  # 15 frames
+            post_intervention_s=0.2,  # 6 frames
+            trim_idle_ends=True,
+            snap_gripper_boundaries=True,
+        ),
+        policy=SimpleNamespace(
+            task="build on the green board",
+            eval_subtasks=["pick brown 2x4 at marker A with narrow grip"],
+            eval_speed="fast",
+            chunk_size=15,
+            n_action_steps=15,
+            image_stride=1,
+            input_features={
+                "observation.images.top": SimpleNamespace(shape=(3, 64, 64)),
+                "observation.images.wrist": SimpleNamespace(shape=(3, 64, 64)),
+                "observation.state": SimpleNamespace(shape=(7,)),
+            },
+            image_storage_dtype="uint8",
+            image_storage_size=(64, 64),
+            reward_normalization_constant=1.0,
+            terminal_failure_reward=-1.0,
+            critic_reward_mode="episode",
+            critic_mistake_penalty=0.0,
+            advantage_bootstrap_subtasks=False,
+            gripper_torque=None,
+            velocity=False,
+            tip_target=False,
+            depth_gripper_event_loss=None,
+            future_visual_loss=None,
+        ),
+        dataset=SimpleNamespace(
+            repo_id="local/test_online_round",
+            image_transforms=SimpleNamespace(enable=False),
+            max_episodes=None,
+            revision=None,
+            video_backend="pyav",
+        ),
+        env=SimpleNamespace(fps=30),
+        tolerance_s=1e-4,
+    )
+
+    annot_r1 = annotate_online_round(
+        raw_r1,
+        tmp_path / "round_001" / "annotated_dataset",
+        cfg=cfg,
+    )
+    assert annot_r1.annotated_root is not None
+    assert annot_r1.num_episodes_raw == 3
+    assert annot_r1.num_episodes_kept == 2  # Ep 1 (terminated without intervention) skipped!
+    assert annot_r1.num_frames_kept % 3 == 0  # 3-frame phase preserved!
+    assert annot_r1.num_intervention_frames > 0
+    assert annot_r1.num_mistake_frames > 0  # pre-takeover drift flagged!
+    assert 0 < annot_r1.num_mask_eligible_frames < annot_r1.num_frames_kept
+    assert annot_r1.review_sheet_path is not None and annot_r1.review_sheet_path.is_file()
+    assert (tmp_path / "round_001" / "review" / "review.md").is_file()
+
+    # Verify all required Flux3 & merge_roots metadata parquets exist with exact columns.
+    meta_dir = annot_r1.annotated_root / "meta"
+    for fname in (
+        "episode_metadata.parquet",
+        "mistakes.parquet",
+        "motion_level.parquet",
+        "speed_level.parquet",
+        "quality_high.parquet",
+        "sub_episodes.parquet",
+        "subtasks.parquet",
+        "tasks.parquet",
+    ):
+        assert (meta_dir / fname).is_file(), f"Missing {fname}"
+
+    # Verify round 2 with a brand-new marker subtask merges cleanly with round 1 via merge_roots
+    # AND dynamically extends main_dataset's subtask vocabulary upon ingestion!
+    raw_r2 = _create_synthetic_raw_rollout_root(
+        tmp_path / "round_002" / "raw_dataset",
+        episodes_spec=[
+            {
+                "frames": 66,
+                "intervene_span": (20, 50),
+                "subtasks": (
+                    "pick tan 2x2 at blue marker",
+                    "release tan 2x2 at 2 south, 4 west from northeast corner of the green board",
+                ),
+                "episode_success": True,
+            }
+        ],
+        fps=30,
+    )
+    annot_r2 = annotate_online_round(
+        raw_r2,
+        tmp_path / "round_002" / "annotated_dataset",
+        cfg=cfg,
+    )
+    assert annot_r2.annotated_root is not None
+
+    merged = export_session_dataset_and_snippet(
+        [annot_r1.annotated_root, annot_r2.annotated_root],
+        output_dir=tmp_path / "run_out",
+        job_name="lego_marker_online",
+        merge_dataset=True,
+    )
+    assert merged is not None and merged.is_dir()
+    snippet_text = (tmp_path / "run_out" / "online_rounds" / "sources_snippet.yaml").read_text()
+    assert "lego_marker_online_online" in snippet_text
+
+    # Load round 1 as "main_dataset", then ingest round 2 and verify new subtasks join main_dataset.meta.subtasks!
+    main_src = OfflineDatasetSource(
+        name="r1_base",
+        root=str(annot_r1.annotated_root),
+        repo_id="local/test_online_round",
+        weight=float(annot_r1.num_frames_kept),
+        normalization_source=True,
+    )
+    main_ds = load_offline_dataset(cfg, main_src)
+    vocab_before = set(_idx_to_subtask_name(main_ds).values())
+    assert "pick tan 2x2 at blue marker" not in vocab_before
+
+    class _DummyTrainer:
+        def __init__(self):
+            self.prepared = 0
+            self.warmed = 0
+
+        def prepare_buffer(self, buffer, _cfg):
+            self.prepared += 1
+            buffer.use_drq = False
+
+        def sync_subtask_vocabulary(self, _pre, _ds, is_main_process=True):
+            pass
+
+        def warm_new_captions(self, _pol, _ds, _dev, _cfg):
+            self.warmed += 1
+
+    dummy_trainer = _DummyTrainer()
+    ingested = ingest_annotated_round_buffer(
+        annot_r2,
+        round_index=2,
+        cfg=cfg,
+        trainer=dummy_trainer,
+        raw_policy=nn.Linear(2, 2),
+        preprocessor=None,
+        main_dataset=main_ds,
+        device=torch.device("cpu"),
+        storage_device=torch.device("cpu"),
+        history_offsets={"observation.state": [6, 3]},
+        memory_cfg=None,
+    )
+    assert ingested is not None
+    buf_r2, valid_anchors = ingested
+    assert valid_anchors > 0
+    assert dummy_trainer.prepared == 1
+    assert dummy_trainer.warmed == 1
+    vocab_after = set(_idx_to_subtask_name(main_ds).values())
+    assert "pick tan 2x2 at blue marker" in vocab_after
+    assert len(buf_r2) == annot_r2.num_frames_kept
+
+
+def test_physical_double_check_flags_empty_move_segment():
+    from lerobot.rl.online_annotation import _physical_double_check_episode
+
+    # 40 frames: first 20 'pick' with torque hold settling at frame 15, then 20 'move' where jaws were wide open (-45 deg) and 0 torque!
+    q = np.zeros((40, 7), dtype=np.float64)
+    q[:20, 6] = -15.0
+    q[20:, 6] = -45.0  # wide open during 'move'!
+    act = q.copy()
+    eff = np.zeros((40, 7), dtype=np.float64)
+    segments = [
+        {"from_index": 0, "to_index": 20, "subtask": "pick brown 2x4"},
+        {"from_index": 20, "to_index": 40, "subtask": "move brown 2x4 to marker B"},
+    ]
+    phys_mistakes, untrusted, warnings = _physical_double_check_episode(
+        segments, q, act, eff, offset_a=0, ep_idx=0
+    )
+    assert phys_mistakes == []
+    assert not untrusted[:20].any()
+    assert untrusted[20:].all()  # empty-handed 'move' excluded from positive flow anchors!
+    assert any("gripper open/empty" in w for w in warnings)
+
+
+def test_parked_key_watcher_ignores_keys_during_active_episode():
+    shared = SimpleNamespace(episode_active=True)
+    watcher = _ParkedRoundKeyWatcher(shared, train_now_key="t", discard_last_key="k", stop_session_key="m")
+    watcher.note_completed_episode(0)
+
+    # While episode_active=True, keys must be ignored so mid-rollout bumps never stop or discard!
+    watcher.handle_char("t")
+    watcher.handle_char("k")
+    assert not watcher.train_now_event.is_set()
+    assert watcher.snapshot_discarded() == set()
+
+    # Once parked (episode_active=False), keys take effect and 'k' toggles cleanly.
+    shared.episode_active = False
+    watcher.handle_char("k")
+    assert watcher.snapshot_discarded() == {0}
+    watcher.handle_char("k")
+    assert watcher.snapshot_discarded() == set()
+    watcher.handle_char("t")
+    assert watcher.train_now_event.is_set()
+
+
+def test_run_online_rounds_orchestration_loop(tmp_path: Path):
+    """Verify multi-round collect -> annotate -> ingest -> mixed grad steps -> checkpoint loop."""
+    raw_ep_root = _create_synthetic_raw_rollout_root(
+        tmp_path / "seed_raw",
+        episodes_spec=[{"frames": 60, "intervene_span": (20, 45), "episode_success": True}],
+        fps=30,
+    )
+
+    cfg = SimpleNamespace(
+        output_dir=str(tmp_path / "run"),
+        job_name="test_rounds",
+        seed=42,
+        batch_size=8,
+        log_freq=2,
+        save_checkpoint=True,
+        skip_critic=True,
+        diverse=SimpleNamespace(enabled=False),
+        online_rounds=OnlineRoundsConfig(
+            enabled=True,
+            max_rounds=2,
+            collect_seconds=10.0,
+            train_seconds=None,  # deterministic step count mode
+            steps_per_round=3,
+            online_batch_size=4,
+            online_gradient_accumulation_steps=1,
+            online_lr_scale=0.5,
+            online_ratio=0.5,
+            merge_session_dataset=False,
+        ),
+        dataset=SimpleNamespace(
+            repo_id="local/test_online_round",
+            sources=[],
+            image_transforms=SimpleNamespace(enable=False),
+            max_episodes=None,
+            revision=None,
+            video_backend="pyav",
+        ),
+        policy=SimpleNamespace(
+            task="build on the green board",
+            eval_subtasks=["pick brown 2x4 at marker A with narrow grip"],
+            eval_speed="fast",
+            chunk_size=12,
+            n_action_steps=12,
+            image_stride=1,
+            storage_device="cpu",
+            offline_steps=10,
+            gradient_accumulation_steps=4,
+            optimizer_grad_clip_norm=1.0,
+            input_features={
+                "observation.images.top": SimpleNamespace(shape=(3, 64, 64)),
+                "observation.images.wrist": SimpleNamespace(shape=(3, 64, 64)),
+                "observation.state": SimpleNamespace(shape=(7,)),
+            },
+            image_storage_dtype="uint8",
+            image_storage_size=(64, 64),
+            reward_normalization_constant=1.0,
+            terminal_failure_reward=-1.0,
+            critic_reward_mode="episode",
+            critic_mistake_penalty=0.0,
+            advantage_bootstrap_subtasks=False,
+            gripper_torque=None,
+            velocity=False,
+            tip_target=False,
+            depth_gripper_event_loss=None,
+            future_visual_loss=None,
+            memory=None,
+        ),
+        env=SimpleNamespace(fps=30),
+        tolerance_s=1e-4,
+    )
+
+    # Seed main dataset + offline buffer from one annotated copy
+    seed_annot = annotate_online_round(raw_ep_root, tmp_path / "seed_annotated", cfg=cfg)
+    assert seed_annot.annotated_root is not None
+    main_ds = load_offline_dataset(
+        cfg,
+        OfflineDatasetSource(
+            name="seed",
+            root=str(seed_annot.annotated_root),
+            repo_id="local/test_online_round",
+            weight=100.0,
+            normalization_source=True,
+        ),
+    )
+    off_buf = ReplayBuffer.from_lerobot_dataset(
+        main_ds,
+        device="cpu",
+        state_keys=["observation.images.top", "observation.images.wrist", "observation.state"],
+        storage_device="cpu",
+        optimize_memory=True,
+        image_storage_dtype="uint8",
+        image_storage_size=(64, 64),
+    )
+    materialize_dataset_labels(off_buf, main_ds, main_ds, 0, is_main_process=True)
+
+    model = nn.Linear(7, 7)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda _s: 1.0)
+    saved_steps: list[int] = []
+
+    class _MockTrainer:
+        def wrap_inference_postprocessor(self, post):
+            return post
+
+        def prepare_buffer(self, buffer, _cfg):
+            buffer.use_drq = False
+            buffer.include_next_state = False
+
+        def sync_subtask_vocabulary(self, *_a, **_kw):
+            pass
+
+        def update_actor(self, policy, optimizers, online_iter, **_kw):
+            assert policy.training, "Policy must be restored to train() mode during gradient burst!"
+            batch = next(online_iter)
+            assert batch["action"].shape[0] == 4  # online_batch_size=4
+            pred = policy(batch["state"]["observation.state"].float())
+            loss = (pred - batch["action"][:, 0].float()).pow(2).mean()
+            optimizers["policy"].zero_grad()
+            loss.backward()
+            optimizers["policy"].step()
+            return {"loss_actor": float(loss.item())}
+
+        def log_metrics(self, **_kw):
+            pass
+
+        def save_training_state(self, path):
+            Path(path).mkdir(parents=True, exist_ok=True)
+
+    import shutil
+
+    class _FakeCollector:
+        def __init__(self, **_kw):
+            self.opened = False
+            self.closed = False
+
+        def open(self):
+            self.opened = True
+
+        def close(self):
+            self.closed = True
+
+        def collect_round(self, *, round_index, round_dir, policy, **_kw):
+            policy.eval()  # mirrors real RTC rollout setting policy.eval()
+            dst_raw = round_dir / "raw_dataset"
+            shutil.copytree(raw_ep_root, dst_raw)
+            return RoundCollectionOutput(
+                round_index=round_index,
+                round_dir=round_dir,
+                raw_root=dst_raw,
+                episodes_completed=1,
+                frames_recorded=60,
+                discarded_episodes=set(),
+                stop_session_requested=False,
+                wall_seconds=1.0,
+            )
+
+    runtime = SimpleNamespace(num_processes=1, device=torch.device("cpu"))
+
+    with (
+        patch("lerobot.rl.online_rounds.OnlineRoundCollector", _FakeCollector),
+        patch("lerobot.rl.online_rounds.get_offline_dataset_weights", return_value=[100.0]),
+    ):
+        final_step = run_online_rounds(
+            cfg=cfg,
+            trainer=_MockTrainer(),
+            policy=model,
+            raw_policy=model,
+            optimizers={"policy": opt},
+            schedulers={"policy": sched},
+            preprocessor=None,
+            postprocessor=None,
+            offline_buffers=[off_buf],
+            offline_dataset=main_ds,
+            val_loss=None,
+            aim_logger=None,
+            shutdown_event=None,
+            runtime=runtime,
+            optimization_step=10,
+            save_checkpoint_fn=lambda **kw: saved_steps.append(int(kw["step"])),
+        )
+
+    # 10 initial steps + 2 rounds * 3 steps/round = 16
+    assert final_step == 16
+    assert saved_steps == [13, 16]
+    # online_lr_scale=0.5 scaled 1e-3 -> 5e-4 across LambdaLR steps
+    assert pytest.approx(opt.param_groups[0]["lr"], rel=1e-6) == 5e-4
+    # Gradients cleared after burst, original grad_accum restored
+    assert all(p.grad is None for p in model.parameters())
+    assert cfg.policy.gradient_accumulation_steps == 4
+    assert (tmp_path / "run" / "online_rounds" / "round_001" / "round_summary.json").is_file()
+    assert (tmp_path / "run" / "online_rounds" / "round_002" / "round_summary.json").is_file()

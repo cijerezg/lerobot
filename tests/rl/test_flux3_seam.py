@@ -58,16 +58,53 @@ def test_state_is_position_velocity_torque_smoothed_per_episode():
 
 
 def test_caption():
-    assert render_caption("tidy up the table", "approach nut", False, "slow") == (
-        "The task is to tidy up the table. The current step is approach nut. No mistakes are made. The speed is slow."
+    assert render_caption("tidy up the table", "approach nut", False, "low") == (
+        "The task is to tidy up the table. The current step is approach nut. No mistakes are made. The speed is low."
     )
     assert "step is grasp nut. Mistakes are made. The speed is fast." in render_caption("t", "grasp nut", True, "fast")
-    assert render_caption("build on the green board", "push in white 2x6", False, "normal", quality_high=True) == (
-        "The task is to build on the green board. The current step is push in white 2x6. No mistakes are made. The quality is high. The speed is normal."
+    assert render_caption("build on the green board", "push in white 2x6", False, "neutral", quality="high") == (
+        "The task is to build on the green board. The current step is push in white 2x6. No mistakes are made. The quality is high. The speed is neutral."
     )
-    assert render_caption("build on the green board", "adjust white 2x6", False, "slow", quality_high=False, include_speed=False) == (
-        "The task is to build on the green board. The current step is adjust white 2x6. No mistakes are made. The quality is standard."
+    assert render_caption("build on the green board", "place brown 2x4 1 down from the orange marker", True, "low", quality="bad") == (
+        "The task is to build on the green board. The current step is place brown 2x4 1 down from the orange marker. Mistakes are made. The quality is bad. The speed is low."
     )
+    assert render_caption("build on the green board", "adjust white 2x6", False, "low", quality_high=False, include_speed=False) == (
+        "The task is to build on the green board. The current step is adjust white 2x6. No mistakes are made. The quality is neutral."
+    )
+
+
+def test_three_way_quality_and_speed_levels(tmp_path):
+    from lerobot.rl.flux3.rl_flux3 import QUALITY_LEVELS, SPEED_LEVELS
+
+    # 1. Explicit meta/quality_level.parquet + meta/speed_level.parquet (2026-12-30 convention)
+    meta = tmp_path / "new_root" / "meta"
+    meta.mkdir(parents=True)
+    pd.DataFrame(
+        {"from_index": [0, 10, 20], "to_index": [10, 20, 30], "level": ["high", "neutral", "bad"]}
+    ).to_parquet(meta / "quality_level.parquet")
+    pd.DataFrame({"from_index": [12], "to_index": [15]}).to_parquet(meta / "mistakes.parquet")
+    pd.DataFrame(
+        {"from_index": [0, 10, 20], "to_index": [10, 20, 30], "level": ["low", "neutral", "fast"]}
+    ).to_parquet(meta / "speed_level.parquet")
+
+    q_arr = windows.quality_levels(tmp_path / "new_root", 30)
+    s_arr = windows.speed_levels(tmp_path / "new_root", 30)
+    assert [QUALITY_LEVELS[int(q_arr[i])] for i in (0, 11, 13, 25)] == ["high", "neutral", "bad", "bad"]
+    assert [SPEED_LEVELS[int(s_arr[i])] for i in (0, 15, 25)] == ["low", "neutral", "fast"]
+
+    # 2. Legacy root fallback (quality_high.parquet + mistakes.parquet + slow/normal/fast)
+    old_meta = tmp_path / "old_root" / "meta"
+    old_meta.mkdir(parents=True)
+    pd.DataFrame({"from_index": [0], "to_index": [10], "high": [True]}).to_parquet(old_meta / "quality_high.parquet")
+    pd.DataFrame({"from_index": [20], "to_index": [30]}).to_parquet(old_meta / "mistakes.parquet")
+    pd.DataFrame(
+        {"from_index": [0, 10, 20], "to_index": [10, 20, 30], "level": ["slow", "normal", "fast"]}
+    ).to_parquet(old_meta / "speed_level.parquet")
+
+    q_old = windows.quality_levels(tmp_path / "old_root", 30)
+    s_old = windows.speed_levels(tmp_path / "old_root", 30)
+    assert [QUALITY_LEVELS[int(q_old[i])] for i in (5, 15, 25)] == ["high", "neutral", "bad"]
+    assert [SPEED_LEVELS[int(s_old[i])] for i in (5, 15, 25)] == ["low", "neutral", "fast"]
 
 
 def test_training_batch_orders_the_frames_and_marks_windows_past_the_episode_end():
@@ -175,7 +212,7 @@ def test_inference_batch_has_the_training_inputs():
         last_action=torch.full((1, 7), 5.0), **context,
     )
     assert batch["task"] == [
-        "The task is to tidy up the table. The current step is approach nut. No mistakes are made. The speed is slow."
+        "The task is to tidy up the table. The current step is approach nut. No mistakes are made. The speed is low."
     ]
     assert batch[CAMERA].shape == (1, 3, 3, 448, 448)
     assert batch[CAMERA][0, :, 0, 0, 0].tolist() == [0.0, 0.5, 1.0]
@@ -1123,7 +1160,7 @@ def test_14d_pos_torque_motion_captions_and_rope_depth_val_loss_with_swap(tmp_pa
     train_batch = trainer.build_training_batch(raw_train, obs_train, None, None, lambda b: b, FakeValDataset14(), cfg)
     assert train_batch["task"] == [
         "The task is to build on the green board. The current step is push in white 2x6. "
-        "No mistakes are made. The speed is normal. The motion is forward + down."
+        "No mistakes are made. The speed is neutral. The motion is forward + down."
     ]
     assert [int(train_batch["observation.wrist_depth_frames"][0, i, 0, 0]) for i in range(3)] == [700, 850, 1000]
 
@@ -1149,7 +1186,7 @@ def test_14d_pos_torque_motion_captions_and_rope_depth_val_loss_with_swap(tmp_pa
     )
     assert inf_batch["task"] == [
         "The task is to build on the green board. The current step is push in white 2x6. "
-        "No mistakes are made. The speed is normal. The motion is left + up."
+        "No mistakes are made. The speed is neutral. The motion is left + up."
     ]
     assert inf_batch[OBS_STATE].shape == (1, 4, 14)
     assert inf_batch["observation.depth.wrist"].shape == (1, 3, 64, 64)

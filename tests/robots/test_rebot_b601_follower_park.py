@@ -14,6 +14,7 @@ class _FakeMotor:
         self.moves = moves
         self.sent: list[float] = []
         self.calls: list[str] = []
+        self.params_f32: dict[int, float] = {}
 
     def request_feedback(self) -> None:
         pass
@@ -25,6 +26,12 @@ class _FakeMotor:
 
     def ensure_mode(self, mode) -> None:
         self.calls.append("ensure_mode")
+
+    def damiao_write_param_f32(self, param_id: int, value: float) -> None:
+        self.params_f32[param_id] = float(value)
+
+    def damiao_get_param_f32(self, param_id: int) -> float:
+        return self.params_f32.get(param_id, 0.0)
 
     def _target(self, pos_rad: float) -> None:
         self.sent.append(math.degrees(pos_rad))
@@ -153,10 +160,11 @@ def test_park_on_step_receives_every_ramp_target(monkeypatch):
 
 class _PingMotor(_FakeMotor):
     """A motor that answers the liveness register read unless it is in `dead`; a motor in
-    `flaky` misses one ping and answers the retry."""
+    `flaky` misses one ping and answers the retry, and `flaky_counts` misses N pings."""
 
     dead: set[str] = set()
     flaky: set[str] = set()
+    flaky_counts: dict[str, int] = {}
 
     def __init__(self, name: str) -> None:
         super().__init__(START[name], moves=True)
@@ -166,6 +174,9 @@ class _PingMotor(_FakeMotor):
     def damiao_get_param_u32(self, rid, timeout_ms):
         self.pings += 1
         if self.name in self.dead:
+            raise module.CallError("get_register_u32 failed: timeout")
+        if self.flaky_counts.get(self.name, 0) > 0:
+            self.flaky_counts[self.name] -= 1
             raise module.CallError("get_register_u32 failed: timeout")
         if self.name in self.flaky:
             self.flaky.discard(self.name)
@@ -213,6 +224,7 @@ def test_get_observation_names_the_motor_that_stops_answering(monkeypatch):
 def test_get_observation_tolerates_a_single_missed_ping(monkeypatch):
     robot = _robot(monkeypatch, moves=True)
     _PingMotor.dead = set()
+    _PingMotor.flaky_counts = {}
     _PingMotor.flaky = {"shoulder_pan"}
     robot.motors = {name: _PingMotor(name) for name in robot.motor_names}
     robot.get_observation()  # pan misses once, answers the retry
@@ -220,6 +232,18 @@ def test_get_observation_tolerates_a_single_missed_ping(monkeypatch):
     assert [m.pings for m in list(robot.motors.values())[1:]] == [0] * (len(robot.motor_names) - 1)
     robot.get_observation()  # round robin moved on to lift
     assert robot.motors["shoulder_lift"].pings == 1
+
+
+def test_get_observation_tolerates_burst_of_three_missed_pings(monkeypatch):
+    robot = _robot(monkeypatch, moves=True)
+    _PingMotor.dead = set()
+    _PingMotor.flaky = set()
+    _PingMotor.flaky_counts = {"shoulder_lift": 3}
+    robot.motors = {name: _PingMotor(name) for name in robot.motor_names}
+    robot.get_observation()  # shoulder_pan OK
+    robot.get_observation()  # shoulder_lift misses 3x, answers on attempt 4/5
+    assert robot.motors["shoulder_lift"].pings == 4
+    _PingMotor.flaky_counts = {}
 
 
 def test_connect_names_the_silent_motor(monkeypatch):

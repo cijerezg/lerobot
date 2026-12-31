@@ -378,6 +378,7 @@ class RTCSharedState:
         self.current_subtask_metadata: dict = {}
         self.subtask_script: list[tuple] = []
         self.subtask_cursor: int = 0
+        self.wrap_subtasks: bool = False
         self.policy_reset_requested = False
         self.update_parameters_requested = False
         self.running = True
@@ -643,9 +644,16 @@ class RTCSharedState:
             self._seek_subtask(0)
 
     def advance_subtask(self, delta: int) -> int:
-        """Move the script cursor by delta, clamped to the script; returns the new cursor."""
+        """Move the script cursor by delta (wrapping when ``wrap_subtasks`` is set, else clamped); returns cursor."""
         with self.lock:
-            self._seek_subtask(min(max(self.subtask_cursor + delta, 0), len(self.subtask_script) - 1))
+            n = len(self.subtask_script)
+            if n == 0:
+                return 0
+            if self.wrap_subtasks:
+                next_cursor = (self.subtask_cursor + delta) % n
+            else:
+                next_cursor = min(max(self.subtask_cursor + delta, 0), n - 1)
+            self._seek_subtask(next_cursor)
             return self.subtask_cursor
 
     def clear_subtask_state(self) -> None:
@@ -1977,7 +1985,7 @@ def rtc_env_worker(
                 leader_torqued = False
                 leader_shadow_target = None
                 if recorder is not None:
-                    recorder.save_episode()
+                    recorder.save_episode(episode_success=bool(info_success))
                 if videos is not None:
                     scene_label = getattr(getattr(cfg.env, "robot", None), "scene", None) or getattr(cfg, "job_name", "sim")
                     ep_num = shared_state.episode_counter

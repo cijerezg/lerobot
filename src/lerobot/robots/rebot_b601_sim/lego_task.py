@@ -6,20 +6,19 @@ Board coordinate system (8x16 green baseplate ``lego_board``):
 - ``x in 0..15`` runs along the long 16-stud edge away from ``(0, 0)`` (``local_x = (7.5 - x) * 8 mm``).
 - ``y in 0..7`` runs along the short 8-stud edge away from ``(0, 0)`` (``local_y = (3.5 - y) * 8 mm``).
 
-Per-piece 5-step rubric script (+ final ``return home`` at cursor ``5 * n``; revised 2026-12-25 Option 1 rubric):
-  0: ``approach <piece> <location>[ with narrow grip | with wide grip]``
-  1: ``grasp <piece> <location>[ with narrow grip | with wide grip]``
-  2: ``move <piece>[ oriented east-west | oriented north-south | open <corner>][ stacked] to <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner of <the green board | [pos ]support_piece>``
-  3: ``release <piece>[ oriented east-west | oriented north-south | open <corner>][ stacked] at <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner of <the green board | [pos ]support_piece>``
-  4: ``push in <piece>``
+Per-piece 4-step simple-English causal rubric script (+ final ``return home`` at cursor ``4 * n``; revised 2026-12-27):
+  0: ``pick <piece> <location>[ with narrow grip | with wide grip]``
+  1: ``move <piece>[ oriented east-west | oriented north-south | open <corner>] (to <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner of the green board | directly <dir> of [<pos> ]<neighbor_piece>[ aligned <dir>] | on top of [<pos> ]<support_piece>[ at <d_ns> ..., <d_ew> ... from <corner> corner] | on <dir> end|corner of [<pos> ]<support_piece> | centered on [<pos> ]<support_piece>)``
+  2: ``release <piece>[ oriented east-west | oriented north-south | open <corner>] (at <d_ns> ... | directly <dir> of ... | on top of ... | on <dir> end|corner of ... | centered on ...)``
+  3: ``push in <piece>``
 
-6-stage physical ladder per piece ``i`` (stage value within piece, subtask cursor ``5 * i + c`` it justifies):
-  approach   0.10 (cursor +1 -> grasp)    finger midpoint within APPROACH_M of the brick (or touching it)
-  contact    0.20 (cursor +1 -> grasp)    a finger tip touches the brick
-  lifted     0.35 (cursor +2 -> move)     touched and brick lifted LIFT_M above its initial rest height
-  at_target  0.60 (cursor +3 -> release)  brick over target (x1, y1)-(x2, y2) within AT_TARGET_XY_M & oriented
-  on_studs   0.80 (cursor +4 -> push in)  released onto target studs within ON_STUDS_XY_M (perched or seated)
-  seated     1.00 (cursor +5 -> next/home) flush past stud domes (|dz| <= SEAT_TOL_Z_M, xy <= SEAT_TOL_XY_M),
+6-stage physical ladder per piece ``i`` (stage value within piece, subtask cursor ``4 * i + c`` it justifies):
+  approach   0.10 (cursor +0 -> pick)     finger midpoint within APPROACH_M of the brick (or touching it)
+  contact    0.20 (cursor +0 -> pick)     a finger tip touches the brick
+  lifted     0.35 (cursor +1 -> move)     touched and brick lifted LIFT_M above its initial rest height
+  at_target  0.60 (cursor +2 -> release)  brick over target (x1, y1)-(x2, y2) within AT_TARGET_XY_M & oriented
+  on_studs   0.80 (cursor +3 -> push in)  released onto target studs within ON_STUDS_XY_M (perched or seated)
+  seated     1.00 (cursor +4 -> next/home) flush past stud domes (|dz| <= SEAT_TOL_Z_M, xy <= SEAT_TOL_XY_M),
                                            properly oriented, gripper clear for HOLD_S (and lower layers seated)
 """
 
@@ -57,7 +56,7 @@ BRICK_H = 3 * PLATE_H  # 0.0096 m
 
 NAMES = ("approach", "contact", "lifted", "at_target", "on_studs", "seated")
 VALUES = (0.10, 0.20, 0.35, 0.60, 0.80, 1.00)
-CURSORS = (1, 1, 2, 3, 4, 5)
+CURSORS = (0, 0, 1, 2, 3, 4)
 
 LIFT_M = 0.015
 AT_TARGET_XY_M = 0.014
@@ -209,32 +208,58 @@ class LegoPlacement:
         span_ew = w2 - e1 + 1
         return " oriented east-west" if span_ew > span_ns else " oriented north-south"
 
-    def _placement_coords_clause(self) -> tuple[bool, str]:
+    def _placement_target_clauses(self) -> tuple[str, str]:
+        """Return ``(move_target_clause, release_target_clause)`` in 2026-12-27 simple-English causal grammar."""
         n1, s2, e1, w2, board_ns, board_ew = _stud_compass_bounds(self.span, self.board_yaw_deg)
         is_stacked = self.layer >= 2 or self.on_top_of is not None
         if is_stacked:
             ref_name = self.on_top_of or "white 2x2"
             sup = self.support_span if self.support_span is not None else self.span
             ref_n1, ref_s2, ref_e1, ref_w2, _, _ = _stud_compass_bounds(sup, self.board_yaw_deg)
-        else:
-            ref_name = "the green board"
-            ref_n1, ref_s2, ref_e1, ref_w2 = 0, board_ns - 1, 0, board_ew - 1
+            if (n1, s2, e1, w2) == (ref_n1, ref_s2, ref_e1, ref_w2):
+                c = f"on top of {ref_name}"
+                return c, c
+            if (n1, s2) == (ref_n1, ref_s2) and (e1 - ref_e1) == (ref_w2 - w2) and (e1 > ref_e1):
+                c = f"centered on {ref_name}"
+                return c, c
+            if (e1, w2) == (ref_e1, ref_w2) and (n1 - ref_n1) == (ref_s2 - s2) and (n1 > ref_n1):
+                c = f"centered on {ref_name}"
+                return c, c
+            if (n1, s2) == (ref_n1, ref_s2) and e1 == ref_e1 and w2 < ref_w2:
+                c = f"on east end of {ref_name}"
+                return c, c
+            if (n1, s2) == (ref_n1, ref_s2) and w2 == ref_w2 and e1 > ref_e1:
+                c = f"on west end of {ref_name}"
+                return c, c
+            if (e1, w2) == (ref_e1, ref_w2) and n1 == ref_n1 and s2 < ref_s2:
+                c = f"on north end of {ref_name}"
+                return c, c
+            if (e1, w2) == (ref_e1, ref_w2) and s2 == ref_s2 and n1 > ref_n1:
+                c = f"on south end of {ref_name}"
+                return c, c
 
+            corner = self.ref_corner or ("southwest" if 0.5 * (e1 + w2) >= 0.5 * (board_ew - 1) else "southeast")
+            inward_ns, inward_ew = _CORNER_INWARD[corner]
+            d_ns = (n1 - ref_n1) if inward_ns == "south" else (ref_s2 - s2)
+            d_ew = (e1 - ref_e1) if inward_ew == "west" else (ref_w2 - w2)
+            c = f"on top of {ref_name} at {_format_signed_offset(d_ns, inward_ns)}, {_format_signed_offset(d_ew, inward_ew)} from {corner} corner"
+            return c, c
+
+        ref_n1, ref_s2, ref_e1, ref_w2 = 0, board_ns - 1, 0, board_ew - 1
         if self.ref_corner is not None:
             corner = self.ref_corner
         else:
-            # Visibility-first default (arm enters top view from north): prefer southwest on west half, southeast on east half.
             center_e = 0.5 * (e1 + w2)
             corner = "southwest" if center_e >= 0.5 * (board_ew - 1) else "southeast"
 
         inward_ns, inward_ew = _CORNER_INWARD[corner]
         d_ns = (n1 - ref_n1) if inward_ns == "south" else (ref_s2 - s2)
         d_ew = (e1 - ref_e1) if inward_ew == "west" else (ref_w2 - w2)
-        coords = f"{_format_signed_offset(d_ns, inward_ns)}, {_format_signed_offset(d_ew, inward_ew)} from {corner} corner of {ref_name}"
-        return is_stacked, coords
+        coords = f"{_format_signed_offset(d_ns, inward_ns)}, {_format_signed_offset(d_ew, inward_ew)} from {corner} corner of the green board"
+        return f"to {coords}", f"at {coords}"
 
-    def subtasks(self) -> tuple[str, str, str, str, str]:
-        """Exact 5-step rubric section 2.1 (2026-12-25) subtask strings for this piece."""
+    def subtasks(self) -> tuple[str, str, str, str]:
+        """Exact 4-step rubric section 2.1 (2026-12-27) simple-English subtask strings for this piece."""
         loc = f" {self.location}" if self.location else " north of the green board"
         if self.is_corner or self.is_square:
             if self.grasp_side is not None:
@@ -247,14 +272,11 @@ class LegoPlacement:
             grip_clause = f" with {mode} grip"
 
         pose_clause = self._target_pose_clause()
-        is_stacked, coords_clause = self._placement_coords_clause()
-        stack_to = " stacked to " if is_stacked else " to "
-        stack_at = " stacked at " if is_stacked else " at "
+        move_target, rel_target = self._placement_target_clauses()
         return (
-            f"approach {self.piece}{loc}{grip_clause}",
-            f"grasp {self.piece}{loc}{grip_clause}",
-            f"move {self.piece}{pose_clause}{stack_to}{coords_clause}",
-            f"release {self.piece}{pose_clause}{stack_at}{coords_clause}",
+            f"pick {self.piece}{loc}{grip_clause}",
+            f"move {self.piece}{pose_clause} {move_target}",
+            f"release {self.piece}{pose_clause} {rel_target}",
             f"push in {self.piece}",
         )
 
@@ -447,7 +469,7 @@ def lego_board_scorer(placements: tuple[LegoPlacement, ...]) -> type[DenseScorer
 
     class LegoBoardScorer(DenseScorer):
         STAGES = [
-            (name if n == 1 else f"{p.body}_{name}", round((i + value) / n, 4), 5 * i + cursor)
+            (name if n == 1 else f"{p.body}_{name}", round((i + value) / n, 4), 4 * i + cursor)
             for i, p in enumerate(placements)
             for name, value, cursor in zip(NAMES, VALUES, CURSORS, strict=True)
         ]
@@ -516,29 +538,29 @@ def lego_board_scorer(placements: tuple[LegoPlacement, ...]) -> type[DenseScorer
 
         def motion_oracle(self) -> str:
             """Sim motion oracle matching annotation_rubric.md section 3.1 for the active subtask."""
-            if self.cursor >= 5 * n:
+            if self.cursor >= 4 * n:
                 return "up"
-            piece_idx = min(max(self.cursor // 5, 0), n - 1)
-            phase = self.cursor % 5
+            piece_idx = min(max(self.cursor // 4, 0), n - 1)
+            phase = self.cursor % 4
             lad = self.ladders[piece_idx]
             d = self.data
             mid = self.midpoint()
             brick_p = d.xpos[lad.body]
             Rb = d.xmat[lad.board].reshape(3, 3)
             slot_world = d.xpos[lad.board] + Rb @ np.array([lad.slot_x, lad.slot_y, lad.expected_z])
-            if phase in (0, 1):  # approach / grasp
+            if phase == 0:  # pick (merged approach + grasp)
                 target = brick_p.copy()
-                if phase == 0 and np.hypot(target[0] - mid[0], target[1] - mid[1]) > 0.03:
+                if np.hypot(target[0] - mid[0], target[1] - mid[1]) > 0.03:
                     target[2] = max(target[2] + 0.025, mid[2])
                 return _oracle_motion_from_delta(target - mid)
-            if phase == 2:  # move to target studs
+            if phase == 1:  # move to target studs
                 target = slot_world.copy()
                 if np.hypot(target[0] - brick_p[0], target[1] - brick_p[1]) > 0.025:
                     target[2] += 0.015
                 return _oracle_motion_from_delta(target - brick_p)
-            if phase == 3:  # release
+            if phase == 2:  # release
                 return "neutral"
-            # phase == 4: push in
+            # phase == 3: push in
             above_top = slot_world + np.array([0.0, 0.0, BRICK_H * 0.5])
             if np.hypot(above_top[0] - mid[0], above_top[1] - mid[1]) > 0.018:
                 return _oracle_motion_from_delta(above_top - mid)

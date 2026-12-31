@@ -30,24 +30,24 @@ for i, q in enumerate(state):
     rot[i] = frame(a, j)
     cam_p[i], cam_r[i] = arm.gripper.wrist(q)
 
-# gripper events: one per grasp segment (the hold starts) and one per insert segment (the release starts)
+# gripper events: one per grasp/pick segment (the hold starts) and one per insert/place/release segment (the release starts)
 found = []
 for k, s in segs.iterrows():
     word = s.subtask.split()[0]
     same_ep = lambda j: 0 <= j < len(segs) and segs.episode_index[j] == s.episode_index
     after = segs.subtask[k + 1].split()[0] if same_ep(k + 1) else ""
-    if word == "grasp":
+    if word in ("grasp", "pick"):
         # the hold starts after the last frame the gripper was wider than the angle it leaves the segment with
         wide = np.flatnonzero(grip[s.from_index : s.to_index] < grip[s.to_index - 1] - SLACK_DEG)
         found.append((s.from_index + (wide[-1] + 1 if len(wide) else 0), "grasp", s.subtask, True))
-    if word == "insert":
+    if word in ("insert", "place", "release"):
         start = k
         while same_ep(start - 1) and segs.subtask[start - 1].split()[0] == "move":
             start -= 1
         a = segs.from_index[start]
         # the release starts after the last frame the gripper was still at the tightest angle of the carry
         event = a + np.flatnonzero(grip[a : s.to_index] >= grip[a : s.to_index].max() - SLACK_DEG)[-1]
-        found.append((event, "release", s.subtask, after != "grasp"))
+        found.append((event, "release", s.subtask, after not in ("grasp", "pick")))
 
 # every frame aims at the next event of its episode: an event's frames run from the event before it (or the episode's
 # first frame) up to it. Only the frames after an episode's last event have no target.

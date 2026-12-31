@@ -17,7 +17,13 @@ from lerobot.policies.flux3.torque_head import FUTURE_TORQUE
 from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_FRAMES, WRIST_DEPTH_GRID, wrist_depth_observation_key
 from lerobot.rl.flux3 import windows
 from lerobot.rl.flux3.inference import COMMAND_HISTORY, Flux3RuntimePolicy, chunk_postprocessor, state_window
-from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, SPEED_LEVELS, render_caption
+from lerobot.rl.flux3.rl_flux3 import (
+    MOTION_LEVELS,
+    QUALITY_LEVELS,
+    SPEED_LEVEL_ALIASES,
+    SPEED_LEVELS,
+    render_caption,
+)
 from lerobot.rl.flux3.wrist_depth_data import (
     depth_window_rows,
     load_or_build_root_depth_cache,
@@ -41,6 +47,7 @@ TORQUE_WINDOW = "flux3_torque_window"  # [chunk_size, 7], future smoothed motor 
 MISTAKE = "flux3_mistake"
 SPEED = "flux3_speed"
 QUALITY_HIGH = "flux3_quality_high"
+QUALITY_LEVEL = "flux3_quality_level"
 MOTION = "flux3_motion"
 WRIST_DEPTH_ROW = "flux3_wrist_depth_row"  # int32 row(s) into Flux3Trainer depth cache
 
@@ -57,10 +64,12 @@ class Flux3Trainer(Trainer):
         self._vocabulary_dataset: Any = None
 
     def make_policy(self, cfg) -> nn.Module:
+        online_enabled = bool(getattr(getattr(cfg, "online_rounds", None), "enabled", False))
+        policy_cls = Flux3RuntimePolicy if online_enabled else Flux3Policy
         if cfg.policy.pretrained_path:
             saved = json.loads((Path(cfg.policy.pretrained_path) / "config.json").read_text())
             cfg.policy.normalization_stats = saved["normalization_stats"]
-            return Flux3Policy.from_pretrained(cfg.policy.pretrained_path, config=cfg.policy).to(cfg.policy.device)
+            return policy_cls.from_pretrained(cfg.policy.pretrained_path, config=cfg.policy).to(cfg.policy.device)
         roots = [source.root for source in get_offline_dataset_sources(cfg)]
         stats = windows.normalization_stats(
             roots,
@@ -78,7 +87,7 @@ class Flux3Trainer(Trainer):
             else:
                 logging.info(f"[FLUX3] {stream} q01 {np.round(q01, 2).tolist()}")
                 logging.info(f"[FLUX3] {stream} q99 {np.round(q99, 2).tolist()}")
-        return Flux3Policy(cfg.policy).to(cfg.policy.device)
+        return policy_cls(cfg.policy).to(cfg.policy.device)
 
     def make_processors(self, cfg, dataset=None, is_main_process: bool = True) -> tuple:
         return make_flux3_pre_post_processors(cfg.policy)
@@ -151,9 +160,9 @@ class Flux3Trainer(Trainer):
         inc_qual = bool(getattr(policy_cfg, "caption_include_quality", False))
         inc_spd = bool(getattr(policy_cfg, "caption_include_speed", True))
         inc_mot = bool(getattr(policy_cfg, "caption_include_motion", False))
-        qual_arr = windows.quality_high(root, n) if inc_qual else None
+        qual_arr = windows.quality_levels(root, n) if inc_qual else None
         if qual_arr is not None:
-            _install_buffer_column(buffer, QUALITY_HIGH, torch.as_tensor(qual_arr), fill_value=False)
+            _install_buffer_column(buffer, QUALITY_LEVEL, torch.as_tensor(qual_arr), fill_value=1)
         mot_arr = windows.motion_levels(root, n) if inc_mot else None
         if mot_arr is not None:
             if (mot_arr < 0).any():
@@ -181,7 +190,7 @@ class Flux3Trainer(Trainer):
                 strict=True,
             )
         )
-        for t_i, s_i, m_b, sp_i, q_b, mo_i in seen_tuples:
+        for t_i, s_i, m_b, sp_i, q_i, mo_i in seen_tuples:
             task_txt = task_map.get(int(t_i), str(policy_cfg.task))
             sub_txt = subtask_map[int(s_i)]
             self._observed_captions.add(
@@ -190,7 +199,7 @@ class Flux3Trainer(Trainer):
                     sub_txt,
                     bool(m_b),
                     SPEED_LEVELS[int(sp_i)],
-                    quality_high=(bool(q_b) if inc_qual and q_b is not None else None),
+                    quality=(QUALITY_LEVELS[int(q_i)] if inc_qual and q_i is not None else None),
                     include_speed=inc_spd,
                     motion=(MOTION_LEVELS[int(mo_i)] if inc_mot and mo_i is not None else None),
                 )
@@ -246,7 +255,12 @@ class Flux3Trainer(Trainer):
         inc_qual = bool(getattr(cfg.policy, "caption_include_quality", False))
         inc_spd = bool(getattr(cfg.policy, "caption_include_speed", True))
         inc_mot = bool(getattr(cfg.policy, "caption_include_motion", False))
-        qual_list = info[QUALITY_HIGH].tolist() if (inc_qual and QUALITY_HIGH in info) else [None] * batch_size
+        if inc_qual and QUALITY_LEVEL in info:
+            qual_list = [QUALITY_LEVELS[int(q)] for q in info[QUALITY_LEVEL].tolist()]
+        elif inc_qual and QUALITY_HIGH in info:
+            qual_list = ["high" if bool(q) else "neutral" for q in info[QUALITY_HIGH].tolist()]
+        else:
+            qual_list = [None] * batch_size
         mot_list = info[MOTION].tolist() if (inc_mot and MOTION in info) else [None] * batch_size
         batch: dict[str, Any] = {
             "task": [
@@ -255,7 +269,7 @@ class Flux3Trainer(Trainer):
                     subtasks[subtask],
                     mistake,
                     SPEED_LEVELS[speed],
-                    quality_high=(bool(q) if inc_qual and q is not None else None),
+                    quality=q,
                     include_speed=inc_spd,
                     motion=(MOTION_LEVELS[int(mo)] if inc_mot and mo is not None else None),
                 )
@@ -326,6 +340,11 @@ class Flux3Trainer(Trainer):
             if getattr(cfg.policy, "eval_home_motion", None):
                 eval_mots.add(str(cfg.policy.eval_home_motion))
             mot_opts = tuple(sorted(eval_mots)) if inc_mot else (None,)
+            eval_spd = SPEED_LEVEL_ALIASES.get(
+                str(getattr(cfg.policy, "eval_speed", "fast")),
+                str(getattr(cfg.policy, "eval_speed", "fast")),
+            )
+            eval_qual = str(getattr(cfg.policy, "eval_quality", "high")) if inc_qual else None
             for task in tasks:
                 for subtask in sorted(eval_subs):
                     for mo in mot_opts:
@@ -334,8 +353,8 @@ class Flux3Trainer(Trainer):
                                 task,
                                 subtask,
                                 False,
-                                str(getattr(cfg.policy, "eval_speed", "fast")),
-                                quality_high=(True if inc_qual else None),
+                                eval_spd,
+                                quality=eval_qual,
                                 include_speed=inc_spd,
                                 motion=mo,
                             )
@@ -346,7 +365,7 @@ class Flux3Trainer(Trainer):
             eval_home = getattr(cfg.policy, "eval_home_subtask", None)
             if eval_home:
                 subtasks_set.add(str(eval_home))
-            qual_opts = (False, True) if inc_qual else (None,)
+            qual_opts = QUALITY_LEVELS if inc_qual else (None,)
             spd_opts = SPEED_LEVELS if inc_spd else (SPEED_LEVELS[0],)
             mot_opts = MOTION_LEVELS if inc_mot else (None,)
             for task in tasks:
@@ -361,7 +380,7 @@ class Flux3Trainer(Trainer):
                                             subtask,
                                             mistake,
                                             speed,
-                                            quality_high=q_opt,
+                                            quality=q_opt,
                                             include_speed=inc_spd,
                                             motion=mo,
                                         )
@@ -394,6 +413,17 @@ class Flux3Trainer(Trainer):
         logging.info(
             f"[FLUX3] Pre-warmed {len(captions)} captions on {target_dev} and offloaded text_encoder{stem_note} to CPU"
         )
+
+    def warm_new_captions(self, raw_policy: Flux3Policy, dataset, device, cfg) -> None:
+        """Warm any newly observed online round captions into ``raw_policy._ctx_cache``."""
+        if not getattr(cfg.policy, "offload_text_encoder", False):
+            return
+        captions = self._collect_warm_captions(dataset, cfg)
+        before = len(raw_policy._ctx_cache)
+        raw_policy.warm_text_contexts(captions, torch.device(device))
+        added = len(raw_policy._ctx_cache) - before
+        if added > 0:
+            logging.info("[FLUX3] Pre-warmed %d new online caption(s) into context cache.", added)
 
     def update_actor(
         self, policy, optimizers, online_iter, offline_iter, preprocessor, dataset, device, cfg, **kwargs
@@ -484,6 +514,9 @@ class Flux3Trainer(Trainer):
         preprocessor, postprocessor = self.make_processors(cfg)
         return preprocessor, chunk_postprocessor(postprocessor)
 
+    def wrap_inference_postprocessor(self, postprocessor):
+        return chunk_postprocessor(postprocessor)
+
     def build_inference_batch(self, observation: dict, task_str: str, cfg, **context) -> dict[str, Any]:
         """The training batch's inputs from the runtime's observation (batch of 1, history windows oldest first)."""
         policy_cfg = cfg.policy
@@ -516,14 +549,19 @@ class Flux3Trainer(Trainer):
                 or context.get("motion")
                 or getattr(policy_cfg, "eval_motion", "neutral")
             )
+        eval_spd = SPEED_LEVEL_ALIASES.get(
+            str(getattr(policy_cfg, "eval_speed", "neutral")),
+            str(getattr(policy_cfg, "eval_speed", "neutral")),
+        )
+        eval_qual = str(getattr(policy_cfg, "eval_quality", "high")) if inc_qual else None
         batch = {
             "task": [
                 render_caption(
                     task_str,
                     context["subtask"],
                     False,
-                    policy_cfg.eval_speed,
-                    quality_high=(True if inc_qual else None),
+                    eval_spd,
+                    quality=eval_qual,
                     include_speed=inc_spd,
                     motion=motion_str,
                 )

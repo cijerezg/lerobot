@@ -59,9 +59,9 @@ FAMILIES = {
     "deck of cards": r"deck of cards",
     "tube": r"\btube\b",
 }
-STOP = r"\b(?:to|in|into|on|onto|off|next|over|down|upright|out|from|back|toward|away|near\w*|farther|farthest|left|right|between|with|lying|apart|under|hanging|of|at|and|flat|open)\b"
+STOP = r"\b(?:to|in|into|on|onto|off|next|over|down|upright|out|from|back|toward|away|near\w*|farther|farthest|left|right|between|with|lying|apart|under|hanging|of|at|and|flat|open|oriented|directly|centered|aligned|north|south|east|west|northwest|northeast|southwest|southeast)\b"
 
-DEST = r"\b(?:to|in|into|on|onto|off|next|over|down|upright|out|from|back|toward|away|nearest|farther|farthest|between|lying|apart|under|hanging|at|and|flat|open)\b"
+DEST = r"\b(?:to|in|into|on|onto|off|next|over|down|upright|out|from|back|toward|away|nearest|farther|farthest|between|lying|apart|under|hanging|at|and|flat|open|oriented|directly|centered|aligned|north|south|east|west|northwest|northeast|southwest|southeast)\b"
 
 
 def subtask_object(subtask):
@@ -70,6 +70,10 @@ def subtask_object(subtask):
     if subtask in HOME or not rest:
         return None
     rest = re.sub(r"^(?:out|up|in)\s", "", rest)  # "shake out the towel", "line up the ends", "push in white 2x6"
+    m_lego = re.match(r"^(?:(?:west|east|north|south|middle|center|northwest|northeast|southwest|southeast|top|bottom|lower|upper)\s+)?((?:light blue|[a-z]+)\s+\d+x\d+(?:\s+corner)?)\b", rest)
+    if m_lego:
+        p_name = m_lego.group(1)
+        return p_name, p_name
     head_part = re.split(DEST, rest)[0]  # the object phrase, before any destination
     hits = [(m.start(), -len(m.group()), fam, m) for fam, rx in FAMILIES.items() for m in [re.search(rx, head_part)] if m]
     if hits:
@@ -112,7 +116,7 @@ def subtask_tables(cfg, shares):
                         prev = None
                         continue
                     y = obj[o[0]]
-                    grasp = r.subtask.startswith(("grasp ", "approach "))  # an approach opens the cycle its grasp belongs to
+                    grasp = r.subtask.startswith(("pick ", "grasp ", "approach "))  # a pick / approach opens the cycle
                     if o[0] != prev or (grasp and not prev_grasp):
                         y[0] += 1
                         y[col] += 1

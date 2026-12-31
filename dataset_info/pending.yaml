@@ -1,4 +1,4 @@
 # Roots built but not yet in config_rl.yaml. data_count.py counts each root from its meta/episodes.
-# 2026-12-19: All 4 Lego training roots (lego1-v2, lego2-v2, lego3-v1, lego4-v1) and held-out lego_val-v2 are in config_rl.yaml.
+# 2026-12-27: All 5 Lego training roots (lego1-v4, lego2-v4, lego3-v3, lego4-v3, lego5-v2) and held-out rebot_val_2026-12-27-lego-merged-v1 are in config_rl.yaml.
 # v1 record (roots, mix, subtasks): archive/v1_corpus_2026-11-14/.
 []

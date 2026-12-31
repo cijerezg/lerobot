@@ -141,6 +141,10 @@ class Trainer(ABC):
         """The processors standalone inference runs with. Default: make_processors."""
         return self.make_processors(cfg)
 
+    def wrap_inference_postprocessor(self, postprocessor):
+        """Adapt a training postprocessor for live RTC chunk inference. Default: identity."""
+        return postprocessor
+
     @abstractmethod
     def freeze_model(self, policy: nn.Module, cfg) -> None:
         """

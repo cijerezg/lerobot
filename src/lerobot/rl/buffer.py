@@ -212,6 +212,7 @@ class ReplayBuffer:
         self.future_image_keys: tuple[str, ...] = ()
         self.require_valid_future_images = False
         self.include_next_state = True
+        self.sample_mask: torch.Tensor | None = None
         self._lock = threading.Lock()
 
         # Track episode boundaries for memory optimization
@@ -629,6 +630,45 @@ class ReplayBuffer:
         valid &= offset <= remaining
         return valid, offsets, single
 
+    def set_sample_mask(self, mask: torch.Tensor | np.ndarray | Sequence[bool] | None) -> None:
+        """Restrict randomly sampled anchor indices while keeping all frames stored for history/future windows."""
+        with self._lock:
+            if mask is None:
+                self.sample_mask = None
+                return
+            mask_t = torch.as_tensor(mask, dtype=torch.bool, device=self.storage_device).reshape(-1)
+            if len(mask_t) > self.capacity:
+                raise ValueError(
+                    f"sample_mask length ({len(mask_t)}) exceeds ReplayBuffer capacity ({self.capacity})."
+                )
+            full_mask = torch.zeros(self.capacity, dtype=torch.bool, device=self.storage_device)
+            full_mask[: len(mask_t)] = mask_t
+            self.sample_mask = full_mask
+
+    def count_valid_anchors(self, action_chunk_size: int = 50) -> int:
+        """Count stride-aligned anchor indices currently eligible to be drawn by ``sample()``."""
+        if not self.initialized or self.size == 0:
+            return 0
+        with self._lock:
+            high = max(0, self.size - 1) if self.optimize_memory and self.size < self.capacity else self.size
+            if high <= 0:
+                return 0
+            stride = self.image_stride
+            idx = torch.arange(0, high, stride, device=self.storage_device, dtype=torch.long)
+            if len(idx) == 0:
+                return 0
+            if len(self.actions.shape) == 2 and action_chunk_size > 1:
+                chunk_indices = (
+                    idx.unsqueeze(1) + torch.arange(action_chunk_size - 1, device=self.storage_device)
+                ) % self.capacity
+                idx = idx[~self.dones[chunk_indices].any(dim=1)]
+            if len(idx) > 0 and self.require_valid_future_images and self.future_image_offset:
+                fut_valid, _, _ = self._future_images_valid(idx)
+                idx = idx[fut_valid]
+            if len(idx) > 0 and self.sample_mask is not None:
+                idx = idx[self.sample_mask[idx]]
+            return int(len(idx))
+
     def _gather_future_images(self, idx: torch.Tensor) -> dict[str, torch.Tensor]:
         """Mask physical episode boundaries and the circular buffer's newest row."""
         valid, offsets, single = self._future_images_valid(idx)
@@ -712,6 +752,9 @@ class ReplayBuffer:
                     if len(idx) > 0 and self.require_valid_future_images and self.future_image_offset:
                         fut_valid, _, _ = self._future_images_valid(idx)
                         idx = idx[fut_valid]
+
+                    if len(idx) > 0 and self.sample_mask is not None:
+                        idx = idx[self.sample_mask[idx]]
 
                     if len(idx) > 0:
                         valid_indices.append(idx)

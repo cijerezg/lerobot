@@ -3,7 +3,7 @@
     uv run python -m lerobot.annotation.rebot.window_render <work>
 
 Reads table.json, frames.csv and mistakes.json of `window_assemble`; writes <work>/videos/<window>.mp4. Timeline:
-segments in alternating grey, frames labelled high green, frames labelled mistake red (both look 1 s ahead).
+segments in alternating grey, frames labelled high green, frames labelled bad amber, frames labelled mistake red (all look 1 s ahead).
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -17,6 +17,8 @@ import pandas as pd
 
 from lerobot.annotation.rebot.motion_labels import AXIS_NAMES
 from lerobot.annotation.review.render_review_videos import CYAN, GREEN, GREY, RED, WHITE, YELLOW, Writer, compose
+
+ORANGE = (235, 145, 40)
 
 
 def frames(root, row, cam, start, count):
@@ -51,8 +53,13 @@ def _render_one(args):
     n = end - start
     label = per_frame[per_frame.window == name].set_index("frame")
     has_motion = {"fb", "lr", "ud", "motion"} <= set(label.columns)
+    has_qual_col = "quality" in label.columns
     timeline = [((s.start - start) / n, (s.end - start) / n, (110, 110, 110) if i % 2 else (70, 70, 70)) for i, s in enumerate(part.itertuples())]
-    timeline += [((f - start) / n, (f + 1 - start) / n, (60, 200, 60)) for f in label.index[label.high]]
+    if has_qual_col:
+        timeline += [((f - start) / n, (f + 1 - start) / n, (60, 200, 60)) for f in label.index[label.quality == "high"]]
+        timeline += [((f - start) / n, (f + 1 - start) / n, ORANGE) for f in label.index[(label.quality == "bad") & (label.mistake == "")]]
+    else:
+        timeline += [((f - start) / n, (f + 1 - start) / n, (60, 200, 60)) for f in label.index[label.high]]
     timeline += [((f - start) / n, (f + 1 - start) / n, (230, 50, 50)) for f in label.index[label.mistake != ""]]
     out_mp4 = work / "videos" / f"{name}.mp4"
     writer = Writer(out_mp4, 30)
@@ -61,8 +68,13 @@ def _render_one(args):
         f = start + i
         s = part[(part.start <= f) & (part.end > f)].iloc[0]
         c = s.checks
-        lines = [(f"{name}   episode {episode}   frame {f}   gripper {signals.grip_angle[f]:.0f} deg   torque {signals.grip_torque[f]:.2f} N*m   tip {signals.tip_speed_smooth[f]:.1f} cm/s", WHITE),
-                 (f"SUBTASK  {s.subtask}   [{s.start}-{s.end})", YELLOW)]
+        f_qual = str(label.quality[f]) if has_qual_col else ("high" if label.high[f] else "neutral")
+        s_qual = str(s.quality) if s.quality in ("high", "neutral", "bad") else ("high" if s.quality == "high" else "neutral")
+        q_col = GREEN if f_qual == "high" else (ORANGE if f_qual == "bad" else GREY)
+        lines = [
+            (f"{name}   episode {episode}   frame {f}   gripper {signals.grip_angle[f]:.0f} deg   torque {signals.grip_torque[f]:.2f} N*m   tip {signals.tip_speed_smooth[f]:.1f} cm/s", WHITE),
+            (f"SUBTASK  {s.subtask}   [{s.start}-{s.end})", YELLOW),
+        ]
         if has_motion:
             fb_v, lr_v, ud_v = int(label.fb[f]), int(label.lr[f]), int(label.ud[f])
             m_str = str(label.motion[f])
@@ -71,15 +83,22 @@ def _render_one(args):
                 f"MOTION   {m_str.upper()}   (FB: {AXIS_NAMES[0][fb_v]} | LR: {AXIS_NAMES[1][lr_v]} | UD: {AXIS_NAMES[2][ud_v]})",
                 m_col,
             ))
-        lines += [(f"SPEED  {s.level}  ({s.speed:.1f} cm/s mean)", CYAN),
-                 (f"QUALITY  {'HIGH' if label.high[f] else 'not high'}   (segment: {'high' if s.quality == 'high' else 'not high'}   direct {s.directness:.2f}   backs off {s.back_cm:.1f} cm   longest pause {s.pause_s:.1f} s   turns {s.reversals}   agent: centred {c['centred_in_wrist_view']}, decisive {c['decisive']})",
-                  GREEN if label.high[f] else GREY)]
-        lines += [(f"MISTAKE  {m['type']}  motion {m['start']}-{m['event_frame']} (label from 1 s before): {m['note']}"[:230], RED)
-                  for m in mistakes if m["window"] == name and m["start"] - 30 <= f <= m["event_frame"]]
+        lines += [
+            (f"SPEED    {s.level}  ({s.speed:.1f} cm/s active)", CYAN),
+            (
+                f"QUALITY  {f_qual.upper()}   (segment: {s_qual}   direct {s.directness:.2f}   backs off {s.back_cm:.1f} cm   longest pause {s.pause_s:.1f} s   turns {s.reversals}   agent: centred {c['centred_in_wrist_view']}, decisive {c['decisive']})",
+                q_col,
+            ),
+        ]
+        lines += [
+            (f"MISTAKE  {m['type']}  motion {m['start']}-{m['event_frame']} (label from 1 s before): {m['note']}"[:230], RED)
+            for m in mistakes
+            if m["window"] == name and m["start"] - 30 <= f <= m["event_frame"]
+        ]
         for u in sub_episodes:
             if (u["window"] == name or name in str(u["window"]).split("..")) and int(u["episode"]) == episode and u["start"] <= f < u["end"]:
                 u_col = GREEN if (u["outcome"] == "success" and not u.get("had_mistake")) else (YELLOW if u["outcome"] == "success" else RED)
-                lines.append((f"SUB-EP  [{u['start']}-{u['end']})  {u['piece']} -> {u['target_coords'] or 'n/a'}   outcome={u['outcome'].upper()}"[:230], u_col))
+                lines.append((f"SUB-EP   [{u['start']}-{u['end']})  {u['piece']} -> {u['target_coords'] or 'n/a'}   outcome={u['outcome'].upper()}"[:230], u_col))
                 break
         lines.append((f"why: {s.evidence}"[:330], GREY))
         if s.note:

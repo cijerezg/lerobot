@@ -109,7 +109,7 @@ class OnlineEpisodeRecorder:
             "policy_index": int(policy_index),
         })
 
-    def save_episode(self, *, truncated: bool = False) -> None:
+    def save_episode(self, *, truncated: bool = False, episode_success: bool | None = None) -> None:
         if self.dataset is None or not self.dataset.has_pending_frames():
             return
         episode_buffer = self.dataset.writer.episode_buffer
@@ -118,8 +118,10 @@ class OnlineEpisodeRecorder:
         # live runtime (CUDA, cameras, rerun, pynput, ~100 threads); a forked worker
         # deadlocked at exit on 2026-09-06 and hung the env worker before the next episode.
         self.dataset.save_episode(parallel_encoding=False)
+        resolved_success = (not truncated) if episode_success is None else (bool(episode_success) and not truncated)
         for row in self._episode_labels:
             row["truncated"] = truncated
+            row["episode_success"] = resolved_success
         self._labels.extend(self._episode_labels)
         self._episode_labels = []
         pq.write_table(pa.Table.from_pylist(self._labels), self.root / LABELS_FILE)

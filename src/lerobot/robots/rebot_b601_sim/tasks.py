@@ -361,8 +361,8 @@ CHOICE_LAYOUTS = tuple(name for name in TASKS if name.startswith("choice_"))
 
 
 def _lego_task(*placements: LegoPlacement, tier: str = "lego") -> Task:
-    """LEGO board assembly (``build on the green board``, revised 2026-12-25; ``annotation_rubric.md`` section 2.1):
-    5-step explicit-reference visibility-first rubric script per piece (approach, grasp, move, release, push in)
+    """LEGO board assembly (``build on the green board``, revised 2026-12-27; ``annotation_rubric.md`` section 2.1):
+    4-step simple-English causal rubric script per piece (pick, move, release, push in)
     plus ``return home``. From park (``lego``): 22 s for 1st piece + 20 s per extra piece (22 s / 42 s / 62 s / 82 s);
     legacy ``lego_near`` / ``lego_turned`` remain registered for historical result summaries."""
     n = len(placements)
@@ -374,8 +374,8 @@ def _lego_task(*placements: LegoPlacement, tier: str = "lego") -> Task:
         task="build on the green board",
         sheet_id=None,
         eval_subtasks=steps,
-        eval_subtask_precisions=(3, 4, 4, 4, 3) * n + (1,),
-        eval_subtask_contacts=("na", "top-pinch", "na", "insert", "press") * n + ("na",),
+        eval_subtask_precisions=(4, 4, 4, 3) * n + (1,),
+        eval_subtask_contacts=("top-pinch", "na", "insert", "press") * n + ("na",),
         scorer=lego_board_scorer(placements),
         time_s=first_s + (n - 1) * extra_s,
         robot=_SMALL_ROBOT,
@@ -471,14 +471,14 @@ LEGO_FULL_LAYOUTS = tuple(
 
 
 def _lego_hold_task(placement: LegoPlacement) -> Task:
-    """Held-brick LEGO coordinate-following diagnostic (tier ``lego_hold``, revised 2026-12-25):
+    """Held-brick LEGO coordinate-following diagnostic (tier ``lego_hold``, revised 2026-12-27):
     arm runs a 2.0 s synthetic table-lift pre-roll into ``shared_state`` history and starts at t=0 holding the brick
     near the +90 deg horizontal board; single ``move <piece> ...`` subtask; 10 s episode budget."""
     return Task(
         tier="lego_hold",
         task="build on the green board",
         sheet_id=None,
-        eval_subtasks=(placement.subtasks()[2],),
+        eval_subtasks=(placement.subtasks()[1],),
         eval_subtask_precisions=(4,),
         eval_subtask_contacts=("na",),
         scorer=lego_hold_scorer(placement),

@@ -192,8 +192,8 @@ class _RootWindowCache:
         gt_chunks = self._windows.windows(raw_actions, table, range(0, horizon))
         measured_chunks = self._windows.windows(all_states[:, : cfg.action_dim], table, range(1, horizon + 1))
         speeds = self._windows.speed_levels(root, len(table))
-        has_quality = (root / "meta/quality_high.parquet").exists()
-        qualities = self._windows.quality_high(root, len(table)) if has_quality else None
+        has_quality = (root / "meta/quality_level.parquet").exists() or (root / "meta/quality_high.parquet").exists()
+        qualities = self._windows.quality_levels(root, len(table)) if has_quality else None
         has_motion = (root / "meta/motion_level.parquet").exists()
         motions = self._windows.motion_levels(root, len(table)) if has_motion else None
         subtask_file = root / "meta/subtask_windows.json"
@@ -525,7 +525,7 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
     from lerobot.policies.flux3.f3 import packing, sampling
     from lerobot.policies.flux3.wrist_depth import wrist_depth_observation_key
     from lerobot.rl.flux3.inference import COMMAND_HISTORY
-    from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, SPEED_LEVELS, render_caption
+    from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, QUALITY_LEVELS, SPEED_LEVELS, render_caption
     from lerobot.rl.flux3.wrist_depth_data import (
         load_causal_wrist_depth_png,
         load_causal_wrist_depth_window,
@@ -683,7 +683,11 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
                     inc_mot = bool(getattr(policy_cfg, "caption_include_motion", False))
                     qual_arr = entry["qualities"]
                     qual_val = (
-                        (bool(qual_arr[global_idx]) if qual_arr is not None else True)
+                        (
+                            QUALITY_LEVELS[int(qual_arr[global_idx])]
+                            if qual_arr is not None
+                            else str(getattr(policy_cfg, "eval_quality", "high"))
+                        )
                         if inc_qual
                         else None
                     )
@@ -698,12 +702,13 @@ def run(adapter, dataset, cfg, output_dir: str, train_dataset=None) -> dict | No
                         else None
                     )
                     for mistake_flag in mistake_flags:
+                        q_for_cap = "bad" if (inc_qual and mistake_flag) else qual_val
                         caption = render_caption(
                             item["task"],
                             subtask,
                             mistake_flag,
                             speed_str,
-                            quality_high=qual_val,
+                            quality=q_for_cap,
                             include_speed=inc_spd,
                             motion=mot_val,
                         )

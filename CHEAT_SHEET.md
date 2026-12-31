@@ -33,7 +33,7 @@ uv run --no-project --python .venv/bin/python lerobot/src/lerobot/scripts/lerobo
     --teleop.port=/dev/ttyUSB0 \
     --teleop.id=rebot_leader_v1 \
     --dataset.repo_id=cijerezg/lego-v1 \
-    --dataset.single_task="put the white pieces on the green board" \
+    --dataset.single_task="Build on the green board" \
     --dataset.fps=30 \
     --dataset.depth_stride=3 \
     --dataset.num_episodes=16 \
@@ -81,6 +81,22 @@ uv run python -m lerobot.scripts.rl_offline --config_path=config_rl.yaml
 Smoke test without Aim:
 
 uv run python -m lerobot.scripts.rl_offline --config_path=config_rl.yaml --aim.enable=false
+
+## Online round training (rollout + human corrections <-> dual-buffer flow updates)
+
+Alternates ~4 min RTC rollout/intervention collection (`collect_seconds: 240`) and ~8 min flow-loss gradient bursts (`train_seconds: 480`, `B=16x1`, 50/50 Main Buffer + New Buffer) with one resident GPU policy/optimizer. Leaves `config_rl.yaml` untouched so normal offline training needs no revert.
+
+```bash
+# Warm up on dataset.sources (offline_steps: 400), then enter online rounds:
+uv run python -m lerobot.scripts.rl_offline --config_path=config_rl_online.yaml
+
+# Or jump straight into Round 1 from an existing checkpoint:
+uv run python -m lerobot.scripts.rl_offline --config_path=config_rl_online.yaml \
+    --policy.pretrained_path=outputs/runs/<run>/checkpoints/<step>/pretrained_model \
+    --policy.offline_steps=0
+```
+
+Episode keys match standalone inference (`2` start, `1` success & park, `0` terminate & park, `5`/leader button takeover, `n`/`b`/`r` subtasks, `f` freeze). While **parked between episodes**: `t` ends collection early and starts training now, `k` skips/restores the last episode from the training buffer, `m` ends the session cleanly. Recorded rounds save to `<offline_output_dir>/online_rounds/round_XXX/{raw_dataset,annotated_dataset}` and auto-merge into `<offline_output_dir>/online_dataset_annotated` (with a ready-to-paste `dataset.sources` entry in `<offline_output_dir>/online_rounds/sources_snippet.yaml`).
 
 ## Aim metrics UI
 
@@ -384,8 +400,8 @@ Inward stud offsets (`<d_ns>` first, `<d_ew>` second; `0` = flush with edge, mea
 
 Subtask templates (`<pose>` = `oriented east-west` | `oriented north-south` for `W < L`, omitted on `2x2`, `open <nw|ne|sw|se>` on `2x2 corner`; grip = `with narrow grip` | `with wide grip` for `W < L`, omitted on `2x2` / `2x2 corner`):
 
-- **Pickup (table):** `approach <piece> <compass> of the green board[ with narrow|wide grip]` -> `grasp ...` (disambiguate duplicates with `next to <piece>`, `between <A> and <B>`, or `near the green board`).
-- **Pickup (board):** `approach <piece> on <compass> of the green board[ with narrow|wide grip]` -> `grasp ...`
-- **Place on board (Layer 1):** `move <piece>[ <pose>] to <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner of the green board` -> (`adjust ... at ...`) -> `release ... at ...`  *(check: `d_south + span_ns + d_north = 8`, `d_east + span_ew + d_west = 16`)*.
-- **Stack (Layer 2+):** `move <piece>[ <pose>] stacked to <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner of [<pos> ]<support_piece>` -> (`adjust ... stacked at ...`) -> `release ... stacked at ...`
+- **Pickup (board):** `pick <piece> on [<pos> ]<support_piece>[ with narrow|wide grip]` or `pick <piece> on <compass> of the green board[ with narrow|wide grip]`
+- **Place on top of brick (Layer 2+):** `move <piece>[ <pose>] on top of [<pos> ]<support_piece>` (or `centered on ...`, `on <north|south|east|west> end of ...`, `on <nw|ne|sw|se> corner of ...`, or `on top of [<pos> ]<support_piece> at <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner`) -> `release ...` -> (`adjust ...` post-release only)
+- **Place touching neighbor brick (Layer 1):** `move <piece>[ <pose>] directly <north|south|east|west> of [<pos> ]<neighbor_piece>[ aligned <east|west|north|south>]` -> `release ...`
+- **Place on bare green board (Layer 1, entry-visible corner):** `move <piece>[ <pose>] to <d_ns> <north|south>, <d_ew> <east|west> from <corner> corner of the green board` -> `release ... at ...`
 - **Seat / finish:** `push in <piece>` (top-down press with closed jaws), `return home`.

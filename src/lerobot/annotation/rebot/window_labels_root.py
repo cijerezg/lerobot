@@ -3,16 +3,13 @@
     uv run python -m lerobot.annotation.rebot.window_labels_root outputs/annotation/passes/<pass> --suffix=-annotated-v1
 
 Every labelled episode is taken whole (videos hardlinked) and must be covered by the windows from its first to its last
-frame. The new root is ``<root><suffix>`` next to the labelled one. Writes the subtask tables of ``build_root``
-(``quality`` -1: the pass grades segments high / low per class, not on the 0-4 scale) plus
+frame. The new root is ``<root><suffix>`` next to the labelled one. Writes the subtask tables of ``build_root`` plus:
 
-- ``meta/mistakes.parquet``: the runs of frames whose ``mistake`` column in frames.csv is set (a mistake within the
-  next second, the rule of the rubric);
-- ``meta/speed_level.parquet``: episode_index, from_index, to_index (dataset frames), level (slow / normal / fast, the
-  terciles of the segment's class). A segment without a level (a class too small for terciles) is ``normal``.
-
-Two segments on either side of a window seam with the same subtask text become one subtask segment; their speed
-levels stay separate.
+- ``meta/mistakes.parquet``: runs of frames whose ``mistake`` column in frames.csv is set (1 s look-ahead);
+- ``meta/speed_level.parquet``: episode_index, from_index, to_index, level (``low`` / ``neutral`` / ``fast``);
+- ``meta/quality_level.parquet``: episode_index, from_index, to_index, level (``bad`` / ``neutral`` / ``high``, 1 s look-ahead);
+- ``meta/quality_high.parquet``: legacy boolean high-quality runs for compatibility with critic/legacy loaders;
+- ``meta/motion_level.parquet`` and ``meta/sub_episodes.parquet``.
 """
 
 import argparse
@@ -22,6 +19,8 @@ import pandas as pd
 
 from lerobot.annotation.paths import WORKSPACE
 from lerobot.annotation.rebot.build_root import build
+
+SEG_QUAL_INT = {"high": 5, "neutral": 3, "bad": 1}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -37,9 +36,10 @@ if __name__ == "__main__":
     frames["root"] = frames.window.map(lambda w: windows[w]["root"])
     frames["episode"] = frames.window.map(lambda w: windows[w]["episode"])
     has_motion = {"fb", "lr", "ud", "motion"} <= set(frames.columns)
+    has_qual_col = "quality" in frames.columns
     for root, root_table in table.groupby("root"):
         episodes = pd.read_parquet(WORKSPACE / root / "meta/episodes/chunk-000/file-000.parquet").set_index("episode_index")
-        rows, speed, seg_qualities, high_runs, sub_rows, motion_runs = [], [], [], [], [], []
+        rows, speed, seg_qualities, high_runs, qual_runs, sub_rows, motion_runs = [], [], [], [], [], [], []
         root_subs = [u for u in sub_episodes_all if u["root"] == root]
         for episode, t in root_table.groupby("episode"):
             t = t.sort_values("start")
@@ -49,15 +49,23 @@ if __name__ == "__main__":
             ep_quals = []
             window = None
             for s in t.itertuples():
-                is_high = s.quality == "high"
+                q_int = SEG_QUAL_INT.get(str(s.quality), -1)
                 if segments and s.window != window and segments[-1]["subtask"] == s.subtask:
                     segments[-1]["to_index"] = s.end
-                    ep_quals[-1] = 5 if (ep_quals[-1] == 5 and is_high) else -1
+                    if ep_quals[-1] > 0 and q_int > 0:
+                        ep_quals[-1] = min(ep_quals[-1], q_int)
+                    else:
+                        ep_quals[-1] = -1
                 else:
                     segments.append(dict(from_index=s.start, to_index=s.end, subtask=s.subtask, what_happens=s.evidence))
-                    ep_quals.append(5 if is_high else -1)
+                    ep_quals.append(q_int)
                 window = s.window
-                speed.append(dict(episode=episode, from_index=s.start, to_index=s.end, level=s.level or "normal"))
+                lvl = str(s.level) if s.level in ("low", "neutral", "fast", "slow", "normal") else "neutral"
+                if lvl == "slow":
+                    lvl = "low"
+                elif lvl == "normal":
+                    lvl = "neutral"
+                speed.append(dict(episode=episode, from_index=s.start, to_index=s.end, level=lvl))
             seg_qualities.extend(ep_quals)
             f = frames[(frames.root == root) & (frames.episode == episode)].sort_values("frame")
             assert (f.frame.values == range(n)).all(), (root, episode)
@@ -80,9 +88,18 @@ if __name__ == "__main__":
                 for _, g in f.groupby(run)
                 if g.mistake.iloc[0]
             ]
-            hrun = (f.high != f.high.shift()).cumsum()
-            for _, g in f.groupby(hrun):
-                if bool(g.high.iloc[0]):
+            if has_qual_col:
+                qseries = f.quality.astype(str)
+            else:
+                qseries = pd.Series(
+                    ["bad" if m else ("high" if h else "neutral") for m, h in zip(f.mistake, f.high)],
+                    index=f.index,
+                )
+            qrun = (qseries != qseries.shift()).cumsum()
+            for _, g in f.groupby(qrun):
+                qlvl = str(qseries.loc[g.index[0]])
+                qual_runs.append(dict(episode=episode, from_index=int(g.frame.iloc[0]), to_index=int(g.frame.iloc[-1]) + 1, level=qlvl))
+                if qlvl == "high":
                     high_runs.append(dict(episode=episode, from_index=int(g.frame.iloc[0]), to_index=int(g.frame.iloc[-1]) + 1))
             ep_subs = sorted([u for u in root_subs if int(u["episode"]) == int(episode)], key=lambda u: u["start"])
             for ui, u in enumerate(ep_subs):
@@ -120,7 +137,6 @@ if __name__ == "__main__":
             em = pd.read_parquet(path)
             assert len(em) == len(seg_qualities), (len(em), len(seg_qualities))
             em.assign(quality=seg_qualities).to_parquet(path, index=False)
-        # rows are in episode order, so the new episode index is the position in ``rows``
         new = pd.read_parquet(out / "meta/episodes/chunk-000/file-000.parquet").set_index("episode_index")
         index = {r["episode"]: i for i, r in enumerate(rows)}
         if has_motion and motion_runs:
@@ -150,6 +166,16 @@ if __name__ == "__main__":
                 level=speed.level,
             )
         ).to_parquet(out / "meta/speed_level.parquet", index=False)
+        qdf = pd.DataFrame(qual_runs)
+        qoff = qdf.episode.map(lambda e: int(new.loc[index[e], "dataset_from_index"]))
+        pd.DataFrame(
+            dict(
+                episode_index=qdf.episode.map(index),
+                from_index=qdf.from_index + qoff,
+                to_index=qdf.to_index + qoff,
+                level=qdf.level,
+            )
+        ).to_parquet(out / "meta/quality_level.parquet", index=False)
         if high_runs:
             hdf = pd.DataFrame(high_runs)
             hoff = hdf.episode.map(lambda e: int(new.loc[index[e], "dataset_from_index"]))

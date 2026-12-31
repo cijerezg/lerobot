@@ -421,27 +421,26 @@ def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
     assert board_stud_xy(0, 0) == pytest.approx((0.060, 0.028))
     assert board_stud_xy(15, 7) == pytest.approx((-0.060, -0.028))
 
-    # Every registered LEGO task must obey 2026-12-25 annotation_rubric.md section 2.1 & validate_window_labels.py grammar
+    # Every registered LEGO task must obey 2026-12-27 annotation_rubric.md section 2.1 & validate_window_labels.py grammar
     for name in tasks.LEGO_ALL_LAYOUTS:
         t = TASKS[name]
         assert t.task == "build on the green board"
         assert t.eval_subtasks[-1] == "return home"
         non_home = t.eval_subtasks[:-1]
-        assert len(non_home) % 5 == 0
-        for i in range(0, len(non_home), 5):
-            app, grp, mov, rel, psh = non_home[i : i + 5]
-            assert app.startswith("approach ") and grp.startswith("grasp ")
+        assert len(non_home) % 4 == 0
+        for i in range(0, len(non_home), 4):
+            pck, mov, rel, psh = non_home[i : i + 4]
+            assert pck.startswith("pick ")
             assert psh.startswith("push in ")
-            for step in (app, grp):
-                dm = DIM_RE.search(step)
-                assert dm is not None
-                w_dim, l_dim = int(dm.group(1)), int(dm.group(2))
-                is_corner = "corner" in step
-                has_grip = step.endswith(" with narrow grip") or step.endswith(" with wide grip")
-                assert "green board" in step
-                assert has_grip == (w_dim != l_dim and not is_corner), f"{name}: bad grip clause in {step!r}"
-            assert not _validate_rel_placement(mov, "move", i + 2), f"{name}: invalid move {mov!r}"
-            assert not _validate_rel_placement(rel, "release", i + 3), f"{name}: invalid release {rel!r}"
+            dm = DIM_RE.search(pck)
+            assert dm is not None
+            w_dim, l_dim = int(dm.group(1)), int(dm.group(2))
+            is_corner = "corner" in pck
+            has_grip = pck.endswith(" with narrow grip") or pck.endswith(" with wide grip")
+            assert "green board" in pck
+            assert has_grip == (w_dim != l_dim and not is_corner), f"{name}: bad grip clause in {pck!r}"
+            assert not _validate_rel_placement(mov, "move", i + 1), f"{name}: invalid move {mov!r}"
+            assert not _validate_rel_placement(rel, "release", i + 2), f"{name}: invalid release {rel!r}"
 
     # Check time budgets and CLI overrides (legacy _near / _turned still resolve in TASKS for old sim_summary folders)
     park_task = task_for("lego_2x6_across_p1")
@@ -460,8 +459,8 @@ def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
         n for n in tasks.LEGO_LAYOUTS if tasks.variants(n)
     ]
 
-    # Synthetic MJCF test of LegoBoardScorer: unseated (perched +1.9 mm on stud domes) triggers 'push in' cursor (4)
-    # at reward 0.8, and ONLY drops to seated height + HOLD_S reaches reward 1.0 (cursor 5 = 'return home').
+    # Synthetic MJCF test of LegoBoardScorer: unseated (perched +1.9 mm on stud domes) triggers 'push in' cursor (3)
+    # at reward 0.4, and ONLY drops to seated height + HOLD_S reaches reward 0.5 (cursor 4 = next piece 'pick').
     spec1 = LegoPlacement("lego_white_2x2", "white 2x2", (4, 3, 5, 4), grasp_side=None)
     spec2 = LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (4, 3, 5, 4), layer=2, on_top_of="white 2x2", grasp_side=None)
     sx, sy, ez1, _, _ = spec1.slot_geometry()
@@ -487,41 +486,41 @@ def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
     scorer = lego_board_scorer((spec1, spec2))(m, d, lambda: 0.0)
     assert scorer.poll() == 0 and scorer.reward == 0.0
 
-    # Approach + pinch + lift brick 1
+    # Approach + pinch stays on cursor 0 (pick); lifting advances cursor to 1 (move)
     gripper_to(m, d, (0.37, 0.14, 0.005))
-    assert scorer.poll() == 1 and scorer.reward == pytest.approx(0.10)  # cursor 1 = grasp
+    assert scorer.poll() == 0 and scorer.reward == pytest.approx(0.10)  # cursor 0 = pick
     place(m, d, "lego_white_2x2", (0.37, 0.14, 0.035)); gripper_to(m, d, (0.37, 0.14, 0.035))
-    assert scorer.poll() == 2 and scorer.reward == pytest.approx(0.175)  # cursor 2 = move
+    assert scorer.poll() == 1 and scorer.reward == pytest.approx(0.175)  # cursor 1 = move
 
-    # Over target studs (4, 3)-(5, 4) -> cursor 3 = release
+    # Over target studs (4, 3)-(5, 4) -> cursor 2 = release
     place(m, d, "lego_white_2x2", (0.37 + sx, sy, 0.020)); gripper_to(m, d, (0.37 + sx, sy, 0.020))
-    assert scorer.poll() == 3 and scorer.reward == pytest.approx(0.30)
+    assert scorer.poll() == 2 and scorer.reward == pytest.approx(0.30)
 
-    # Released perched on top of stud domes (+1.9 mm above ez1): advances cursor to 4 ('push in'), NOT seated!
+    # Released perched on top of stud domes (+1.9 mm above ez1): advances cursor to 3 ('push in'), NOT seated!
     gripper_to(m, d, (1, 1, 1)); place(m, d, "lego_white_2x2", (0.37 + sx, sy, ez1 + 0.0019))
     d.time += 1.0
-    assert scorer.poll() == 4 and scorer.reward == pytest.approx(0.40)
+    assert scorer.poll() == 3 and scorer.reward == pytest.approx(0.40)
 
     # Wrong stud coordinate (+8 mm away = 1 stud off) at seated z does NOT seat
     place(m, d, "lego_white_2x2", (0.37 + sx + 0.008, sy, ez1))
     d.time += 1.0
-    assert scorer.poll() == 4 and scorer.reward == pytest.approx(0.40)
+    assert scorer.poll() == 3 and scorer.reward == pytest.approx(0.40)
 
-    # Pressed flush onto target studs (4, 3)-(5, 4) and held clear for HOLD_S -> cursor 5 (next piece approach)
+    # Pressed flush onto target studs (4, 3)-(5, 4) and held clear for HOLD_S -> cursor 4 (next piece pick)
     place(m, d, "lego_white_2x2", (0.37 + sx, sy, ez1)); scorer.poll()
     d.time += HOLD_S + 0.05
-    assert scorer.poll() == 5 and scorer.reward == pytest.approx(0.50) and not SUCCESS.is_set()
+    assert scorer.poll() == 4 and scorer.reward == pytest.approx(0.50) and not SUCCESS.is_set()
 
     # Now stack brick 2 on top of brick 1 at ez2 = BOARD_H + 1.5 * BRICK_H
     gripper_to(m, d, (0.37, -0.14, 0.005)); scorer.poll()
     place(m, d, "lego_light_blue_2x2", (0.37, -0.14, 0.035)); gripper_to(m, d, (0.37, -0.14, 0.035)); scorer.poll()
     place(m, d, "lego_light_blue_2x2", (0.37 + sx, sy, ez2 + 0.010)); gripper_to(m, d, (0.37 + sx, sy, ez2 + 0.010))
-    assert scorer.poll() == 8  # release brick 2
+    assert scorer.poll() == 6  # release brick 2
     gripper_to(m, d, (1, 1, 1)); place(m, d, "lego_light_blue_2x2", (0.37 + sx, sy, ez2 + 0.0018))
-    assert scorer.poll() == 9  # push in brick 2
+    assert scorer.poll() == 7  # push in brick 2
     place(m, d, "lego_light_blue_2x2", (0.37 + sx, sy, ez2)); scorer.poll()
     d.time += HOLD_S + 0.05
-    assert scorer.poll() == 10 and scorer.reward == 1.0 and SUCCESS.is_set()
+    assert scorer.poll() == 8 and scorer.reward == 1.0 and SUCCESS.is_set()
 
 
 

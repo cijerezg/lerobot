@@ -1003,7 +1003,7 @@ def _subtask_phase_buckets(
                 verb = name.split(" ", 1)[0] if name else f"sub_{sub}"
                 valid_positions = [p for p in range(seg_start, min(seg_end, limit))]
                 if valid_positions:
-                    if verb in ("approach", "move", "return") and seg_len >= 45:
+                    if verb in ("approach", "pick", "move", "return") and seg_len >= 45:
                         early = [
                             p for p in valid_positions if 0.05 <= (p - seg_start) / seg_len <= 0.38
                         ]
@@ -1018,7 +1018,7 @@ def _subtask_phase_buckets(
                             labels[(sub, 1)] = (f"{verb}_near", name)
                         if not early and not late:
                             buckets.setdefault((sub, 0), []).extend((ep_idx, p) for p in valid_positions)
-                            labels[(sub, 0)] = (verb, name)
+                            labels[(sub, 0)] = (f"{verb}_near", name)
                     else:
                         interior = (
                             [p for p in valid_positions if 0.05 <= (p - seg_start) / seg_len <= 0.82]
@@ -1026,8 +1026,9 @@ def _subtask_phase_buckets(
                             else valid_positions
                         )
                         chosen_pos = interior or valid_positions
+                        phase_lbl = f"{verb}_near" if verb in ("approach", "pick", "move", "return") else verb
                         buckets.setdefault((sub, 0), []).extend((ep_idx, p) for p in chosen_pos)
-                        labels[(sub, 0)] = (verb, name)
+                        labels[(sub, 0)] = (phase_lbl, name)
             seg_start = seg_end
     return buckets, labels
 

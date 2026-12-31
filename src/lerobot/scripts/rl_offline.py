@@ -518,6 +518,7 @@ def main() -> None:
     """
     # Register before parsing so draccus can resolve policy.type.
     import lerobot.rl.flux3.rl_flux3  # noqa: F401 — registers Flux3RLConfig
+    import lerobot.rl.gym_manipulator  # noqa: F401 — registers robot/sim/camera/teleop choices
     import lerobot.rl.molmoact2.rl_molmoact2  # noqa: F401 — registers MolmoAct2RLConfig
     import lerobot.rl.pi05.rl_pi05  # noqa: F401 — registers PI05RLConfig
     import lerobot.rl.tinyflux.rl_tinyflux  # noqa: F401 — registers TinyFluxRLConfig
@@ -814,20 +815,36 @@ def run_offline_training(
     # and then only fires every policy_update_freq. Accelerate was created with
     # step_scheduler_with_optimizer=False, so each scheduler advances exactly where
     # this loop steps its optimizer.
+    online_rounds_cfg = getattr(cfg, "online_rounds", None)
+    online_rounds_enabled = bool(online_rounds_cfg is not None and online_rounds_cfg.enabled)
+
     actor_steps = (
         offline_steps
         if skip_critic
         else max(0, offline_steps - critic_warmup_steps) // max(1, policy_update_freq)
     )
-    schedulers = build_named_schedulers(
-        optimizers,
-        cfg.policy,
-        num_training_steps={
-            "policy": actor_steps,
-            "depth": actor_steps,
-            "critic": 0 if skip_critic else offline_steps * max(1, utd_ratio),
-        },
-    )
+    saved_cooldown = getattr(cfg.policy, "scheduler_cooldown_steps", None)
+    if online_rounds_enabled:
+        est_steps_per_round = max(
+            int(online_rounds_cfg.steps_per_round),
+            int((online_rounds_cfg.train_seconds or 0) * 2) or 200,
+        )
+        actor_steps += int(online_rounds_cfg.max_rounds) * est_steps_per_round
+        if online_rounds_cfg.disable_lr_cooldown and saved_cooldown is not None:
+            cfg.policy.scheduler_cooldown_steps = 0
+    try:
+        schedulers = build_named_schedulers(
+            optimizers,
+            cfg.policy,
+            num_training_steps={
+                "policy": actor_steps,
+                "depth": actor_steps,
+                "critic": 0 if skip_critic else offline_steps * max(1, utd_ratio),
+            },
+        )
+    finally:
+        if online_rounds_enabled and online_rounds_cfg.disable_lr_cooldown and saved_cooldown is not None:
+            cfg.policy.scheduler_cooldown_steps = saved_cooldown
 
     # Model creation was identically seeded and DDP has now synchronized weights.
     # From here onward, replay draws and dropout must differ between ranks.
@@ -837,7 +854,7 @@ def run_offline_training(
         set_seed(runtime.process_index)
 
     # ── Zero-step validation fast-path (flux3_rl on Spark without replay memmap cache) ──
-    if offline_steps == 0 and cfg.policy.type == "flux3_rl":
+    if offline_steps == 0 and cfg.policy.type == "flux3_rl" and not online_rounds_enabled:
         val_dataset = (
             _load_val_dataset(cfg, fallback_dataset=offline_dataset)
             if runtime.is_main_process
@@ -1405,6 +1422,29 @@ def run_offline_training(
     runtime.wait_for_everyone()
     if runtime.is_main_process:
         logging.info(f"[RL_OFFLINE] Training complete after {optimization_step} steps.")
+
+    if online_rounds_enabled:
+        from lerobot.rl.online_rounds import run_online_rounds
+
+        optimization_step = run_online_rounds(
+            cfg=cfg,
+            trainer=trainer,
+            policy=policy,
+            raw_policy=raw_policy,
+            optimizers=optimizers,
+            schedulers=schedulers,
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            offline_buffers=offline_buffers,
+            offline_dataset=offline_dataset,
+            val_loss=val_loss,
+            aim_logger=aim_logger,
+            shutdown_event=shutdown_event,
+            runtime=runtime,
+            optimization_step=optimization_step,
+            save_checkpoint_fn=_save_checkpoint,
+        )
+        logging.info(f"[RL_OFFLINE] Online rounds complete at optimization_step={optimization_step}.")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from lerobot.rl.flux3.rl_flux3 import MOTION_TO_INDEX, SPEED_LEVELS
+from lerobot.rl.flux3.rl_flux3 import (
+    MOTION_TO_INDEX,
+    QUALITY_TO_INDEX,
+    SPEED_LEVEL_ALIASES,
+    SPEED_LEVELS,
+)
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.gripper_torque import smooth_gripper_torque
 from lerobot.utils.motor_velocity import smooth_velocity
@@ -156,10 +161,11 @@ def mistakes(root, frames: int) -> np.ndarray:
 
 
 def speed_levels(root, frames: int) -> np.ndarray:
-    """[frames] index into SPEED_LEVELS from meta/speed_level.parquet; -1 = no level."""
+    """[frames] index into SPEED_LEVELS ('low', 'neutral', 'fast') from meta/speed_level.parquet; -1 = no level."""
     levels = np.full(frames, -1)
     for row in pd.read_parquet(Path(root) / "meta/speed_level.parquet").itertuples():
-        levels[row.from_index : row.to_index] = SPEED_LEVELS.index(row.level)
+        lvl = SPEED_LEVEL_ALIASES.get(str(row.level), str(row.level))
+        levels[row.from_index : row.to_index] = SPEED_LEVELS.index(lvl)
     return levels
 
 
@@ -172,6 +178,28 @@ def quality_high(root, frames: int) -> np.ndarray:
     for row in pd.read_parquet(path).itertuples():
         flags[row.from_index : row.to_index] = True
     return flags
+
+
+def quality_levels(root, frames: int) -> np.ndarray:
+    """[frames] index into QUALITY_LEVELS ('bad', 'neutral', 'high').
+
+    Reads ``meta/quality_level.parquet`` when available; otherwise derives 3-way quality from
+    ``meta/quality_high.parquet`` and ``meta/mistakes.parquet`` so older roots load seamlessly.
+    """
+    levels = np.full(frames, QUALITY_TO_INDEX["neutral"], dtype=np.int64)
+    path = Path(root) / "meta/quality_level.parquet"
+    if path.exists():
+        for row in pd.read_parquet(path).itertuples():
+            lvl = str(row.level)
+            if lvl in QUALITY_TO_INDEX:
+                levels[row.from_index : row.to_index] = QUALITY_TO_INDEX[lvl]
+    else:
+        high = quality_high(root, frames)
+        levels[high] = QUALITY_TO_INDEX["high"]
+    mistake_path = Path(root) / "meta/mistakes.parquet"
+    if mistake_path.exists():
+        levels[mistakes(root, frames)] = QUALITY_TO_INDEX["bad"]
+    return levels
 
 
 def motion_levels(root, frames: int) -> np.ndarray:

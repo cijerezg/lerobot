@@ -37,7 +37,7 @@ from lerobot.probes.base import AttentionCaptureResult, ProbablePolicy
 from lerobot.probes.utils import COMMAND_HISTORY_KEY, MOTION_INDEX_KEY, MOTOR_TORQUE_KEY, split_probe_complementary
 from lerobot.rl.flux3 import windows
 from lerobot.rl.flux3.inference import COMMAND_HISTORY, Flux3RuntimePolicy
-from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, render_caption
+from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, SPEED_LEVEL_ALIASES, render_caption
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.motor_velocity import VELOCITY_KEY
 
@@ -136,14 +136,19 @@ class Flux3Adapter(ProbablePolicy):
             state_tensor = torch.cat([positions, extra[VELOCITY_KEY], extra[MOTOR_TORQUE_KEY]], dim=2)
         else:
             state_tensor = torch.cat([positions, extra[MOTOR_TORQUE_KEY]], dim=2)
+        eval_spd = SPEED_LEVEL_ALIASES.get(
+            str(getattr(cfg, "eval_speed", "neutral")),
+            str(getattr(cfg, "eval_speed", "neutral")),
+        )
+        eval_qual = str(getattr(cfg, "eval_quality", "high")) if inc_qual else None
         inputs = {
             "task": [
                 render_caption(
                     task_str,
                     subtask,
                     False,
-                    cfg.eval_speed,
-                    quality_high=(True if inc_qual else None),
+                    eval_spd,
+                    quality=eval_qual,
                     include_speed=inc_spd,
                     motion=mo,
                 )

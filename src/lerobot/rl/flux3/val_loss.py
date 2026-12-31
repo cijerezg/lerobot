@@ -39,7 +39,13 @@ from lerobot.policies.flux3.wrist_depth import WRIST_DEPTH_FRAMES, WRIST_DEPTH_G
 from lerobot.probes.objective import flow_timestep_grid
 from lerobot.rl.flux3 import windows
 from lerobot.rl.flux3.inference import COMMAND_HISTORY
-from lerobot.rl.flux3.rl_flux3 import MOTION_LEVELS, SPEED_LEVELS, render_caption
+from lerobot.rl.flux3.rl_flux3 import (
+    MOTION_LEVELS,
+    QUALITY_LEVELS,
+    SPEED_LEVEL_ALIASES,
+    SPEED_LEVELS,
+    render_caption,
+)
 from lerobot.rl.flux3.wrist_depth_data import (
     depth_window_rows,
     load_or_build_root_depth_cache,
@@ -281,7 +287,7 @@ class ValLoss:
         inc_qual = bool(getattr(policy_cfg, "caption_include_quality", False))
         inc_spd = bool(getattr(policy_cfg, "caption_include_speed", True))
         inc_mot = bool(getattr(policy_cfg, "caption_include_motion", False))
-        qual_flags = windows.quality_high(root, n) if inc_qual else None
+        qual_flags = windows.quality_levels(root, n) if inc_qual else None
         mot_flags = windows.motion_levels(root, n) if inc_mot else None
         if mot_flags is not None and (mot_flags < 0).any():
             raise ValueError(f"{root}: {int((mot_flags < 0).sum())} frames without a motion level")
@@ -291,7 +297,7 @@ class ValLoss:
                 subtask_names[int(subtask_idx[idx])],
                 bool(mistake[idx]),
                 SPEED_LEVELS[int(speed[idx])],
-                quality_high=(bool(qual_flags[idx]) if qual_flags is not None else None),
+                quality=(QUALITY_LEVELS[int(qual_flags[idx])] if qual_flags is not None else None),
                 include_speed=inc_spd,
                 motion=(MOTION_LEVELS[int(mot_flags[idx])] if mot_flags is not None else None),
             )
@@ -580,8 +586,10 @@ class ValLoss:
             getattr(policy_cfg, "task", ""),
             m,
         )
-        eval_speed = str(getattr(policy_cfg, "eval_speed", "fast"))
+        raw_eval_speed = str(getattr(policy_cfg, "eval_speed", "fast"))
+        eval_speed = SPEED_LEVEL_ALIASES.get(raw_eval_speed, raw_eval_speed)
         inc_qual_ev = bool(getattr(policy_cfg, "caption_include_quality", False))
+        eval_qual = str(getattr(policy_cfg, "eval_quality", "high")) if inc_qual_ev else None
         inc_spd_ev = bool(getattr(policy_cfg, "caption_include_speed", True))
         inc_mot_ev = bool(getattr(policy_cfg, "caption_include_motion", False))
         eval_captions = [
@@ -590,7 +598,7 @@ class ValLoss:
                 subtask_names[int(subtask_idx[idx])],
                 False,
                 eval_speed,
-                quality_high=(True if inc_qual_ev else None),
+                quality=eval_qual,
                 include_speed=inc_spd_ev,
                 motion=(
                     MOTION_LEVELS[int(mot_flags[idx])]

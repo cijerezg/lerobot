@@ -62,7 +62,7 @@ from lerobot.probes.action_trace_sim import (  # noqa: E402
 from lerobot.probes.utils import joint_names_for_dim, sample_frames_across_subtasks  # noqa: E402
 from lerobot.rl.flux3 import windows  # noqa: E402
 from lerobot.rl.flux3.inference import COMMAND_HISTORY  # noqa: E402
-from lerobot.rl.flux3.rl_flux3 import SPEED_LEVELS, render_caption  # noqa: E402
+from lerobot.rl.flux3.rl_flux3 import QUALITY_LEVELS, SPEED_LEVELS, render_caption  # noqa: E402
 from lerobot.rl.flux3.wrist_depth_data import load_causal_wrist_depth_png, wrist_depth_role  # noqa: E402
 from lerobot.rl.inference_video import VideoWriter  # noqa: E402
 from lerobot.utils.action_smoothing import apply_butterworth_filter  # noqa: E402
@@ -147,8 +147,8 @@ def main() -> None:
     gt_chunks = windows.windows(raw_actions, table, range(0, horizon))
     measured_chunks = windows.windows(all_states[:, : config.action_dim], table, range(1, horizon + 1))
     speeds = windows.speed_levels(args.data, len(table))
-    has_quality = (args.data / "meta/quality_high.parquet").exists()
-    qualities = windows.quality_high(args.data, len(table)) if has_quality else None
+    has_quality = (args.data / "meta/quality_level.parquet").exists() or (args.data / "meta/quality_high.parquet").exists()
+    qualities = windows.quality_levels(args.data, len(table)) if has_quality else None
     subtask_file = args.data / "meta/subtask_windows.json"
     steps = (
         [
@@ -219,7 +219,15 @@ def main() -> None:
             inc_qual = bool(getattr(config, "caption_include_quality", False))
             inc_spd = bool(getattr(config, "caption_include_speed", True))
             qual_val = (
-                (bool(qualities[index]) if qualities is not None else True)
+                (
+                    "bad"
+                    if args.mistake
+                    else (
+                        QUALITY_LEVELS[int(qualities[index])]
+                        if qualities is not None
+                        else str(getattr(config, "eval_quality", "high"))
+                    )
+                )
                 if inc_qual
                 else None
             )
@@ -228,7 +236,7 @@ def main() -> None:
                 subtask,
                 args.mistake,
                 args.speed or SPEED_LEVELS[speeds[index]],
-                quality_high=qual_val,
+                quality=qual_val,
                 include_speed=inc_spd,
             )
             views = {key: F_vision.resize(item[key], list(config.image_storage_size)) for key in cameras}

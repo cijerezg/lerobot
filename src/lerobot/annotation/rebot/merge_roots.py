@@ -51,8 +51,9 @@ def main():
     assert all(i["features"] == infos[0]["features"] and i["fps"] == infos[0]["fps"] for i in infos), "features differ"
     vkeys = [k for k, v in infos[0]["features"].items() if v["dtype"] == "video"]
     meta_files = [sorted(p.name for p in (r / "meta").iterdir() if p.is_file()) for r in roots]
+    optional_meta = {"online_labels.parquet", "quality_level.parquet"}
     for r, names in zip(roots, meta_files, strict=True):
-        assert set(names) - {"online_labels.parquet"} == set(meta_files[0]) - {"online_labels.parquet"}, f"{r.name}: meta files differ"
+        assert set(names) - optional_meta == set(meta_files[0]) - optional_meta, f"{r.name}: meta files differ"
     meta_names = sorted(set().union(*meta_files))
 
     tasks = list(dict.fromkeys(t for r in roots for t in pd.read_parquet(r / "meta/tasks.parquet").index))

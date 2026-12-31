@@ -32,6 +32,7 @@ from lerobot.utils.sample_weighting import SampleWeightingConfig
 from . import parser
 from .default import AimConfig, DatasetConfig, EvalConfig, PeftConfig
 from .diverse import DiverseCollectionConfig
+from .online_rounds import OnlineRoundsConfig
 from .policies import PreTrainedConfig
 from .rewards import RewardModelConfig
 
@@ -689,6 +690,9 @@ class TrainRLServerPipelineConfig(TrainPipelineConfig):
     # Source-native diverse corpus, mixed against the LeRobot (ReBot) sources.
     # Disabled by default, so an existing config behaves exactly as before.
     diverse: DiverseCollectionConfig = field(default_factory=DiverseCollectionConfig)
+    # Opt-in round-based online rollout/intervention collection + mixed-buffer flow training.
+    # Disabled by default, so normal rl_offline runs are completely unaffected.
+    online_rounds: OnlineRoundsConfig = field(default_factory=OnlineRoundsConfig)
 
     def validate(self) -> None:
         super().validate()
@@ -696,5 +700,7 @@ class TrainRLServerPipelineConfig(TrainPipelineConfig):
             raise ValueError(f"cache_policy must be 'fallback' or 'require', got {self.cache_policy!r}.")
         if self.diverse.enabled:
             self.diverse.validate()
+        if self.online_rounds.enabled:
+            self.online_rounds.validate()
         if self.video_logging_cameras is None and self.policy is not None:
             self.video_logging_cameras = [k.split(".")[-1] for k in self.policy.image_features]

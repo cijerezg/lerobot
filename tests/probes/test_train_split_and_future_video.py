@@ -72,6 +72,13 @@ def test_validate_config_disables_action_trace_sim_and_enables_future_video() ->
     assert pp_dict["trace_include_train"] is True
     assert pp_dict["future_video_include_train"] is True
     assert pp_dict["trace_frames"] is None
+    assert pp_dict["future_video_n_frames"] == 16
+    train_pp = yaml.safe_load(Path("config_rl.yaml").read_text())["probe_parameters"]
+    assert pp_dict["future_video_frames"] == train_pp["future_video_frames"]
+    assert pp_dict["future_video_n_frames"] == train_pp["future_video_n_frames"]
+    fv_tokens = [t.strip() for t in pp_dict["future_video_frames"].split(",") if t.strip()]
+    assert len(fv_tokens) == 16
+    assert {t.split(":")[0] for t in fv_tokens} == {"0", "1"}
 
     # Every ProbeConfig field in config_rl_validate.yaml must exist and pass registry validation.
     probe_cfg = ProbeConfig(**pp_dict)

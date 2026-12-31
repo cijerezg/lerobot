@@ -166,7 +166,12 @@ class SubtaskConsole:
     def _move(self, delta: int) -> None:
         cursor = self.shared_state.advance_subtask(delta)
         script = self.shared_state.subtask_script
-        following = script[cursor + 1][0] if cursor + 1 < len(script) else "end of script"
+        if cursor + 1 < len(script):
+            following = script[cursor + 1][0]
+        elif getattr(self.shared_state, "wrap_subtasks", False) and script:
+            following = f"{script[0][0]} (wraps)"
+        else:
+            following = "end of script"
         logger.info("[SUBTASK] [%d/%d] %s   (next: %s)", cursor + 1, len(script), _describe(script[cursor]), following)
 
 
