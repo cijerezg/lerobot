@@ -139,6 +139,9 @@ class CosineDecayWithWarmupSchedulerConfig(LRSchedulerConfig):
         return LambdaLR(optimizer, lr_lambda, -1)
 
 
+COOLDOWN_SHAPES = ("linear", "1_minus_sqrt", "cosine")
+
+
 @LRSchedulerConfig.register_subclass("frozen_warmup_constant")
 @dataclass
 class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
@@ -147,7 +150,8 @@ class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
     Param group 0 (the trunk) has LR 0 for the first ``freeze_steps`` (the fresh heads train alone), then
     warms up linearly over ``num_warmup_steps`` and stays constant. Param group 1 (the fresh action heads) warms
     up from step 0 over ``warmup_steps_heads``. ``decay_steps`` (linear decay counted from the end of the
-    frozen phase, 0 = constant) and ``cooldown_steps`` (linear decay to zero over the final steps, 0 = off)
+    frozen phase, 0 = constant) and ``cooldown_steps`` (decay to zero over the final steps using
+    ``cooldown_shape`` in ``("linear", "1_minus_sqrt", "cosine")``, 0 = off)
     are optional. With a single param group only the trunk schedule is used; extra groups follow the heads.
 
     All phase lengths use training-loop microsteps, as does ``num_training_steps``.
@@ -161,6 +165,13 @@ class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
     post_freeze_heads_scale: float | None = None
     decay_steps: int = 0
     cooldown_steps: int = 0
+    cooldown_shape: str = "linear"
+
+    def __post_init__(self) -> None:
+        if self.cooldown_shape not in COOLDOWN_SHAPES:
+            raise ValueError(
+                f"cooldown_shape must be one of {COOLDOWN_SHAPES}, got {self.cooldown_shape!r}"
+            )
 
     @staticmethod
     def lr_lambda(
@@ -173,6 +184,7 @@ class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
         heads: bool = False,
         post_freeze_scale: float | None = None,
         post_freeze_warmup: int = 0,
+        cooldown_shape: str = "linear",
     ) -> Callable[[int], float]:
         """Factor for the zero-based training-loop microstep ``step``.
 
@@ -181,9 +193,14 @@ class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
         (warmup + 1)`` for the first ``warmup`` microsteps (never zero), then one; when
         ``post_freeze_scale`` is set and ``step > frozen > 0``, dips and soft-warms over
         ``post_freeze_warmup`` steps to ``post_freeze_scale`` alongside the trunk. ``decay_steps`` decays
-        linearly from the end of the frozen phase; ``cooldown`` decays linearly to zero over the last
-        ``cooldown`` of ``total_steps`` microsteps. Zero-length phases are skipped.
+        linearly from the end of the frozen phase; ``cooldown`` decays to zero over the last
+        ``cooldown`` of ``total_steps`` microsteps with shape ``cooldown_shape`` (``"linear"``,
+        ``"1_minus_sqrt"``, or ``"cosine"``). Zero-length phases are skipped.
         """
+        if cooldown_shape not in COOLDOWN_SHAPES:
+            raise ValueError(
+                f"cooldown_shape must be one of {COOLDOWN_SHAPES}, got {cooldown_shape!r}"
+            )
 
         def f(step: int) -> float:
             if heads:
@@ -203,7 +220,13 @@ class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
             decay = max(0.0, 1.0 - s / decay_steps) if decay_steps > 0 else 1.0
             cool = 1.0
             if cooldown > 0 and total_steps > 0 and step >= total_steps - cooldown:
-                cool = max(0.0, 1.0 - (step - (total_steps - cooldown)) / cooldown)
+                u = min(1.0, max(0.0, (step - (total_steps - cooldown)) / cooldown))
+                if cooldown_shape == "linear":
+                    cool = 1.0 - u
+                elif cooldown_shape == "1_minus_sqrt":
+                    cool = 1.0 - math.sqrt(u)
+                else:
+                    cool = 0.5 * (1.0 + math.cos(math.pi * u))
             return warm * decay * cool
 
         return f
@@ -215,6 +238,7 @@ class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
             frozen=self.freeze_steps,
             cooldown=self.cooldown_steps,
             total_steps=num_training_steps,
+            cooldown_shape=self.cooldown_shape,
         )
         heads = self.lr_lambda(
             self.warmup_steps_heads,
@@ -225,6 +249,7 @@ class FrozenWarmupConstantSchedulerConfig(LRSchedulerConfig):
             heads=True,
             post_freeze_scale=self.post_freeze_heads_scale,
             post_freeze_warmup=self.num_warmup_steps,
+            cooldown_shape=self.cooldown_shape,
         )
         n_groups = len(optimizer.param_groups)
         lambdas = [trunk] + [heads] * (n_groups - 1) if n_groups > 1 else trunk

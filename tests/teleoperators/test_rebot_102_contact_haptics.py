@@ -255,3 +255,100 @@ def test_hd_controller_overcurrent_faults_during_active_haptics() -> None:
     with pytest.raises(LeaderFeedbackError, match="elbow_flex remained at 1800 mA"):
         controller.read_positions()
     assert ctrl.stop_commands[-1] == (0xFF, STOP_UNLOAD, 0x00)
+
+
+def test_hd_controller_haptics_work_during_rtc_intervention_and_unload_on_resume() -> None:
+    controller, ctrl, _ = _controller(feedback_max_current_ma=1500, feedback_current_timeout_s=0.2)
+    damping_calls: list[tuple[int, int]] = []
+    ctrl.set_damping = lambda sid, power: damping_calls.append((sid, power))
+
+    # 1. Autonomous policy shadowing engaged -> apply_haptics is blocked (rigid shadowing owns servos).
+    controller.enable_torque()
+    ctrl.sync_commands.clear()
+    controller.apply_haptics(damping_mw={"shoulder_lift": 1100}, spring_targets={"gripper": (-44.0, 500)})
+    assert damping_calls == []
+    assert ctrl.sync_commands == []
+
+    # 2. Human presses '5' to intervene -> rigid torque unloads, and contact haptics become active!
+    controller._handle_key_char("5")
+    assert controller.is_intervening is True
+    assert controller._feedback_enabled is False
+    ctrl.stop_commands.clear()
+
+    controller.apply_haptics(damping_mw={"shoulder_lift": 1100}, spring_targets={"gripper": (-44.0, 500)})
+    assert damping_calls == [(controller.config.joint_ids["shoulder_lift"], 1100)]
+    assert len(ctrl.sync_commands) == 1
+
+    # 3. Human presses '5' again to hand back to policy -> haptics block immediately while resume is pending,
+    # and the next fresh read_positions() unloads active haptic joints before engaging hold torque!
+    damping_calls.clear()
+    ctrl.sync_commands.clear()
+    controller._handle_key_char("5")
+    assert controller._resume_requested is True
+    controller.apply_haptics(damping_mw={"shoulder_lift": 1100})
+    assert damping_calls == []
+
+    controller.read_positions()
+    assert controller.is_intervening is False
+    assert controller._feedback_enabled is True
+    unloaded_ids = [sid for sid, mode, _ in ctrl.stop_commands if mode == STOP_UNLOAD]
+    assert controller.config.joint_ids["shoulder_lift"] in unloaded_ids
+    assert controller.config.joint_ids["gripper"] in unloaded_ids
+
+
+def test_passive_observation_and_reset_intervention_preserve_bias_and_unwrap() -> None:
+    cfg = RebotArm102LeaderConfig(port="/dev/null", variant="102HD", contact_haptics=True)
+    haptics = RebotContactHaptics(cfg)
+    q = {
+        "shoulder_pan": 0.0,
+        "shoulder_lift": -45.0,
+        "elbow_flex": -90.0,
+        "wrist_flex": -30.0,
+        "wrist_yaw": 0.0,
+        "wrist_roll": 0.0,
+        "gripper": -30.0,
+    }
+    # Free-space motion (|vel| > 4 deg/s) with moderate stiction residual warms _adapt_bias
+    # and seeds torque unwrap state during autonomous policy execution.
+    act, obs_free = _pose_obs(q, vel={"wrist_yaw": 12.0}, torque={"wrist_flex": -9.2})
+    obs_free["wrist_yaw.torque"] += 0.30
+    for _ in range(15):
+        haptics.observe_passive(obs_free)
+    warm_bias = haptics._adapt_bias["wrist_yaw"]
+    assert abs(warm_bias) > 0.05
+    assert haptics._unwrapped_torque["wrist_flex"] == pytest.approx(-9.2)
+
+    # Handover reset clears leader velocity/onset counters WITHOUT wiping _adapt_bias or _unwrapped_torque.
+    haptics._stall_ticks["wrist_yaw"] = 3
+    haptics._prev_leader_pos["wrist_yaw"] = 10.0
+    haptics.reset_intervention()
+    assert haptics._stall_ticks["wrist_yaw"] == 0
+    assert "wrist_yaw" not in haptics._prev_leader_pos
+    assert haptics._adapt_bias["wrist_yaw"] == pytest.approx(warm_bias)
+    assert haptics._unwrapped_torque["wrist_flex"] == pytest.approx(-9.2)
+
+    # Takeover on a wrapped Damiao 4310 torque (+9.5 raw == -10.5 unwrapped) unwraps cleanly with right sign!
+    _, obs_wrapped = _pose_obs(q, torque={"wrist_flex": 9.5})
+    haptics.step(act, act, obs_wrapped, now=0.0)
+    out = haptics.step(act, act, obs_wrapped, now=1 / 30)
+    assert out.spring_targets["wrist_flex"][0] > act["wrist_flex.pos"]
+
+
+def test_takeover_confirms_per_joint_unload_on_first_haptic_tick() -> None:
+    controller, ctrl, _ = _controller()
+    ctrl.set_damping = lambda sid, power: None
+
+    controller.enable_torque()
+    controller._handle_key_char("5")
+    ctrl.stop_commands.clear()
+
+    # Even in free space (empty damping/springs), the first post-takeover apply_haptics confirms
+    # per-joint STOP_UNLOAD across all 7 joint servos so none stay mid-shadow-trajectory, then goes silent.
+    controller.apply_haptics({}, {})
+    assert [sid for sid, mode, _ in ctrl.stop_commands if mode == STOP_UNLOAD] == [
+        controller.config.joint_ids[name] for name in controller.motor_names
+    ]
+    ctrl.stop_commands.clear()
+    controller.apply_haptics({}, {})
+    assert ctrl.stop_commands == []
+

@@ -272,6 +272,11 @@ class RebotArm102Leader(Teleoperator):
         """Whether the last get_action call obtained a complete new monitor sample."""
         return self._action_is_fresh
 
+    @property
+    def is_intervening(self) -> bool:
+        """Side-effect-free check of live 102HD human intervention state (does not consume one-shot events)."""
+        return bool(self._hd_controller is not None and self._hd_controller.is_intervening)
+
     def send_feedback(self, feedback: dict[str, float]) -> None:
         if self.config.variant != "102HD":
             raise NotImplementedError("Feedback is only supported by the reBot Arm 102HD leader.")

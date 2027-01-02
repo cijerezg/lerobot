@@ -40,6 +40,7 @@ def init_rerun(
 
     batch_size = os.getenv("RERUN_FLUSH_NUM_BYTES", "8000")
     os.environ["RERUN_FLUSH_NUM_BYTES"] = batch_size
+    reset_rerun_session_state()
     rr.init(session_name)
     memory_limit = os.getenv("LEROBOT_RERUN_MEMORY_LIMIT", "10%")
     if ip and port:
@@ -54,10 +55,27 @@ def shutdown_rerun() -> None:
     require_package("rerun-sdk", extra="viz", import_name="rerun")
     import rerun as rr
 
+    reset_rerun_session_state()
     rr.rerun_shutdown()
 
 
 _blueprint_sent = False
+_has_camera_blueprint = False
+_last_rerun_time_s: float | None = None
+
+
+def reset_rerun_blueprint_state() -> None:
+    """Allow the next ``log_rerun_data`` call with images to re-send the full camera + plot blueprint."""
+    global _blueprint_sent
+    _blueprint_sent = False
+
+
+def reset_rerun_session_state() -> None:
+    """Reset per-recording Rerun blueprint and monotonic timeline state when starting a new session."""
+    global _blueprint_sent, _has_camera_blueprint, _last_rerun_time_s
+    _blueprint_sent = False
+    _has_camera_blueprint = False
+    _last_rerun_time_s = None
 
 
 def _is_scalar(x):
@@ -72,6 +90,7 @@ def log_rerun_data(
     compress_images: bool = False,
     static_images: bool = True,
     sidebar_view=None,
+    plot_start_time_s: float | None = None,
 ) -> None:
     """
     Logs observation and action data to Rerun for real-time visualization.
@@ -131,7 +150,22 @@ def log_rerun_data(
             # which also spawns an overlay view of the root because the images are flat siblings.
             import rerun.blueprint as rrb
 
-            views = [rrb.TimeSeriesView(origin="/")] + [rrb.Spatial2DView(name=k, origin=k) for k in image_keys]
+            ts_kwargs = {}
+            if (
+                plot_start_time_s is not None
+                and hasattr(rrb, "VisibleTimeRange")
+                and hasattr(rrb, "TimeRangeBoundary")
+            ):
+                ts_kwargs["time_ranges"] = [
+                    rrb.VisibleTimeRange(
+                        "time",
+                        start=rrb.TimeRangeBoundary.absolute(seconds=float(plot_start_time_s)),
+                        end=rrb.TimeRangeBoundary.infinite(),
+                    )
+                ]
+            views = [rrb.TimeSeriesView(origin="/", **ts_kwargs)] + [
+                rrb.Spatial2DView(name=k, origin=k) for k in image_keys
+            ]
             layout = (
                 rrb.Horizontal(rrb.Grid(*views), sidebar_view, column_shares=[3, 1])
                 if sidebar_view is not None
@@ -139,6 +173,8 @@ def log_rerun_data(
             )
             rr.send_blueprint(layout)
             _blueprint_sent = True
+            global _has_camera_blueprint
+            _has_camera_blueprint = True
 
     if action:
         for k, v in action.items():

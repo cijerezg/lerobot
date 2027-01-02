@@ -1,0 +1,605 @@
+{
+ "layout": "lego_marker_t3_round2_build_p1",
+ "tier": "lego_marker_t3",
+ "task": "build on the green board",
+ "eval_subtasks": [
+  "pick brown 2x4 by the tan marker",
+  "place brown 2x4 3 down and 1 left from the white marker",
+  "push in brown 2x4",
+  "pick grey 2x2 by the brown marker",
+  "place grey 2x2 4 down and 2 right from the orange marker",
+  "push in grey 2x2",
+  "pick brown 2x2 by the orange marker",
+  "place brown 2x2 on grey 2x2",
+  "push in brown 2x2",
+  "return home"
+ ],
+ "note": "Tier 3 (Round 2 3-piece build): brown 2x4 -> grey 2x2 -> brown 2x2 on grey 2x2 -> return home",
+ "generator": "scripts/sim_builders/lego/build_lego_marker_layouts.py",
+ "board": {
+  "xy": [
+   0.4109,
+   0.0141
+  ],
+  "yaw_deg": 93.05
+ },
+ "pre_seated": [],
+ "board_loose": [],
+ "objects": {
+  "lego_board": {
+   "xy": [
+    0.4109,
+    0.0141
+   ],
+   "z": 0.0005
+  },
+  "lego_brown_2x4": {
+   "xy": [
+    0.336,
+    0.014
+   ],
+   "z": 0.0053
+  },
+  "lego_grey_2x2": {
+   "xy": [
+    0.352,
+    -0.088
+   ],
+   "z": 0.0053
+  },
+  "lego_brown_2x2": {
+   "xy": [
+    0.432,
+    0.116
+   ],
+   "z": 0.0053
+  },
+  "lego_dist_tan_2x4": {
+   "xy": [
+    0.44,
+    -0.104
+   ],
+   "z": 0.0053
+  },
+  "lego_dist_yellow_2x2": {
+   "xy": [
+    0.34,
+    0.126
+   ],
+   "z": 0.0053
+  },
+  "lego_dist_green_2x4": {
+   "xy": [
+    0.3,
+    -0.118
+   ],
+   "z": 0.0053
+  }
+ },
+ "placements": [
+  {
+   "body": "lego_brown_2x4",
+   "piece": "brown 2x4",
+   "rows": [
+    3,
+    6
+   ],
+   "cols": [
+    13,
+    14
+   ],
+   "span": [
+    13,
+    1,
+    14,
+    4
+   ],
+   "layer": 1,
+   "pick_where": "by the tan marker",
+   "place_target": "3 down and 1 left from the white marker",
+   "on_top_of": null,
+   "support_body": null
+  },
+  {
+   "body": "lego_grey_2x2",
+   "piece": "grey 2x2",
+   "rows": [
+    4,
+    5
+   ],
+   "cols": [
+    2,
+    3
+   ],
+   "span": [
+    2,
+    2,
+    3,
+    3
+   ],
+   "layer": 1,
+   "pick_where": "by the brown marker",
+   "place_target": "4 down and 2 right from the orange marker",
+   "on_top_of": null,
+   "support_body": null
+  },
+  {
+   "body": "lego_brown_2x2",
+   "piece": "brown 2x2",
+   "rows": [
+    4,
+    5
+   ],
+   "cols": [
+    2,
+    3
+   ],
+   "span": [
+    2,
+    2,
+    3,
+    3
+   ],
+   "layer": 2,
+   "pick_where": "by the orange marker",
+   "place_target": "on grey 2x2",
+   "on_top_of": "grey 2x2",
+   "support_body": "lego_grey_2x2"
+  }
+ ],
+ "checks": {
+  "max_initial_penetration_mm": 0.0,
+  "settle": {
+   "moved_mm": {
+    "lego_board": 0.53,
+    "lego_brown_2x4": 0.51,
+    "lego_grey_2x2": 0.51,
+    "lego_brown_2x2": 0.51,
+    "lego_dist_tan_2x4": 0.51,
+    "lego_dist_yellow_2x2": 0.51,
+    "lego_dist_green_2x4": 0.51
+   },
+   "max_moved_mm": 0.53,
+   "contact_dist_mm": {
+    "lego_board": -0.35,
+    "lego_brown_2x4": -0.34,
+    "lego_grey_2x2": -0.34,
+    "lego_brown_2x2": -2.09,
+    "lego_dist_tan_2x4": -0.34,
+    "lego_dist_yellow_2x2": -0.34,
+    "lego_dist_green_2x4": -0.34
+   },
+   "worst_contact_dist_mm": -2.09
+  },
+  "scripted_moves": [
+   {
+    "body": "lego_brown_2x4",
+    "piece": "brown 2x4",
+    "span": [
+     13,
+     1,
+     14,
+     4
+    ],
+    "layer": 1,
+    "lift_mm": 68.1,
+    "hold_force_N": 10.0,
+    "rel_mm": [
+     -48.03,
+     8.32,
+     8.0
+    ],
+    "goal_mm": [
+     -48.0,
+     8.0,
+     8.0
+    ],
+    "seat_z_mm": -0.0,
+    "grid_err_mm": 0.32,
+    "board_moved_mm": 0.1
+   },
+   {
+    "body": "lego_grey_2x2",
+    "piece": "grey 2x2",
+    "span": [
+     2,
+     2,
+     3,
+     3
+    ],
+    "layer": 1,
+    "lift_mm": 68.2,
+    "hold_force_N": 10.0,
+    "rel_mm": [
+     40.09,
+     8.26,
+     8.0
+    ],
+    "goal_mm": [
+     40.0,
+     8.0,
+     8.0
+    ],
+    "seat_z_mm": -0.0,
+    "grid_err_mm": 0.28,
+    "board_moved_mm": 0.0
+   },
+   {
+    "body": "lego_brown_2x2",
+    "piece": "brown 2x2",
+    "span": [
+     2,
+     2,
+     3,
+     3
+    ],
+    "layer": 2,
+    "lift_mm": 68.6,
+    "hold_force_N": 10.0,
+    "rel_mm": [
+     39.94,
+     8.09,
+     17.6
+    ],
+    "goal_mm": [
+     40.0,
+     8.0,
+     17.6
+    ],
+    "seat_z_mm": -0.0,
+    "grid_err_mm": 0.11,
+    "board_moved_mm": 0.0
+   }
+  ],
+  "visited_cursors": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9
+  ],
+  "scorer": {
+   "reward": 1.0,
+   "cursor": 9,
+   "events": [
+    {
+     "t": 2.47,
+     "cursor": 0,
+     "stage": "lego_brown_2x4_approach",
+     "reward": 0.0333,
+     "why": "reached lego_brown_2x4_approach"
+    },
+    {
+     "t": 3.04,
+     "cursor": 0,
+     "stage": "lego_brown_2x4_contact",
+     "reward": 0.0667,
+     "why": "reached lego_brown_2x4_contact"
+    },
+    {
+     "t": 3.04,
+     "cursor": 1,
+     "stage": "lego_brown_2x4_contact",
+     "reward": 0.0667,
+     "why": "stage lego_brown_2x4_contact"
+    },
+    {
+     "t": 3.78,
+     "cursor": 1,
+     "stage": "lego_brown_2x4_lifted",
+     "reward": 0.1167,
+     "why": "reached lego_brown_2x4_lifted"
+    },
+    {
+     "t": 5.35,
+     "cursor": 1,
+     "stage": "lego_brown_2x4_at_target",
+     "reward": 0.2,
+     "why": "reached lego_brown_2x4_at_target"
+    },
+    {
+     "t": 8.18,
+     "cursor": 1,
+     "stage": "lego_brown_2x4_on_studs",
+     "reward": 0.2667,
+     "why": "reached lego_brown_2x4_on_studs"
+    },
+    {
+     "t": 8.18,
+     "cursor": 2,
+     "stage": "lego_brown_2x4_on_studs",
+     "reward": 0.2667,
+     "why": "stage lego_brown_2x4_on_studs"
+    },
+    {
+     "t": 8.72,
+     "cursor": 2,
+     "stage": "lego_brown_2x4_seated",
+     "reward": 0.3333,
+     "why": "reached lego_brown_2x4_seated"
+    },
+    {
+     "t": 8.72,
+     "cursor": 3,
+     "stage": "lego_brown_2x4_seated",
+     "reward": 0.3333,
+     "why": "stage lego_brown_2x4_seated"
+    },
+    {
+     "t": 13.51,
+     "cursor": 3,
+     "stage": "lego_grey_2x2_approach",
+     "reward": 0.3667,
+     "why": "reached lego_grey_2x2_approach"
+    },
+    {
+     "t": 14.08,
+     "cursor": 3,
+     "stage": "lego_grey_2x2_contact",
+     "reward": 0.4,
+     "why": "reached lego_grey_2x2_contact"
+    },
+    {
+     "t": 14.08,
+     "cursor": 4,
+     "stage": "lego_grey_2x2_contact",
+     "reward": 0.4,
+     "why": "stage lego_grey_2x2_contact"
+    },
+    {
+     "t": 14.83,
+     "cursor": 4,
+     "stage": "lego_grey_2x2_lifted",
+     "reward": 0.45,
+     "why": "reached lego_grey_2x2_lifted"
+    },
+    {
+     "t": 16.49,
+     "cursor": 4,
+     "stage": "lego_grey_2x2_at_target",
+     "reward": 0.5333,
+     "why": "reached lego_grey_2x2_at_target"
+    },
+    {
+     "t": 19.23,
+     "cursor": 4,
+     "stage": "lego_grey_2x2_on_studs",
+     "reward": 0.6,
+     "why": "reached lego_grey_2x2_on_studs"
+    },
+    {
+     "t": 19.23,
+     "cursor": 5,
+     "stage": "lego_grey_2x2_on_studs",
+     "reward": 0.6,
+     "why": "stage lego_grey_2x2_on_studs"
+    },
+    {
+     "t": 19.63,
+     "cursor": 5,
+     "stage": "lego_grey_2x2_seated",
+     "reward": 0.6667,
+     "why": "reached lego_grey_2x2_seated"
+    },
+    {
+     "t": 19.63,
+     "cursor": 6,
+     "stage": "lego_grey_2x2_seated",
+     "reward": 0.6667,
+     "why": "stage lego_grey_2x2_seated"
+    },
+    {
+     "t": 24.55,
+     "cursor": 6,
+     "stage": "lego_brown_2x2_approach",
+     "reward": 0.7,
+     "why": "reached lego_brown_2x2_approach"
+    },
+    {
+     "t": 25.12,
+     "cursor": 6,
+     "stage": "lego_brown_2x2_contact",
+     "reward": 0.7333,
+     "why": "reached lego_brown_2x2_contact"
+    },
+    {
+     "t": 25.12,
+     "cursor": 7,
+     "stage": "lego_brown_2x2_contact",
+     "reward": 0.7333,
+     "why": "stage lego_brown_2x2_contact"
+    },
+    {
+     "t": 25.87,
+     "cursor": 7,
+     "stage": "lego_brown_2x2_lifted",
+     "reward": 0.7833,
+     "why": "reached lego_brown_2x2_lifted"
+    },
+    {
+     "t": 27.44,
+     "cursor": 7,
+     "stage": "lego_brown_2x2_at_target",
+     "reward": 0.8667,
+     "why": "reached lego_brown_2x2_at_target"
+    },
+    {
+     "t": 30.27,
+     "cursor": 7,
+     "stage": "lego_brown_2x2_on_studs",
+     "reward": 0.9333,
+     "why": "reached lego_brown_2x2_on_studs"
+    },
+    {
+     "t": 30.27,
+     "cursor": 8,
+     "stage": "lego_brown_2x2_on_studs",
+     "reward": 0.9333,
+     "why": "stage lego_brown_2x2_on_studs"
+    },
+    {
+     "t": 30.74,
+     "cursor": 8,
+     "stage": "lego_brown_2x2_seated",
+     "reward": 1.0,
+     "why": "reached lego_brown_2x2_seated"
+    },
+    {
+     "t": 30.74,
+     "cursor": 9,
+     "stage": "lego_brown_2x2_seated",
+     "reward": 1.0,
+     "why": "stage lego_brown_2x2_seated"
+    }
+   ],
+   "carried_time_s": 10.5,
+   "objects": {
+    "lego_brown_2x4": {
+     "span": [
+      13,
+      1,
+      14,
+      4
+     ],
+     "layer": 1,
+     "carried_time_s": 3.27,
+     "drop": null,
+     "drops": 0,
+     "placed": true,
+     "currently_seated": true,
+     "raw": {
+      "level": 6,
+      "d_finger_surface_m": 0.1289,
+      "contact": false,
+      "pinched": false,
+      "lift_m": 0.0032,
+      "xy_err_mm": 0.32,
+      "seat_dz_mm": -0.0,
+      "yaw_err_deg": 0.0,
+      "upright": 1.0,
+      "on_studs": true,
+      "currently_seated": true,
+      "carried_time_s": 3.27,
+      "drops": 0,
+      "drop": null,
+      "off_desk": false,
+      "board_moved_m": 0.0001,
+      "displaced_m": 0.0844
+     }
+    },
+    "lego_grey_2x2": {
+     "span": [
+      2,
+      2,
+      3,
+      3
+     ],
+     "layer": 1,
+     "carried_time_s": 3.23,
+     "drop": null,
+     "drops": 0,
+     "placed": true,
+     "currently_seated": true,
+     "raw": {
+      "level": 6,
+      "d_finger_surface_m": 0.0994,
+      "contact": false,
+      "pinched": false,
+      "lift_m": 0.0032,
+      "xy_err_mm": 0.28,
+      "seat_dz_mm": -0.0,
+      "yaw_err_deg": 0.1,
+      "upright": 1.0,
+      "on_studs": true,
+      "currently_seated": true,
+      "carried_time_s": 3.23,
+      "drops": 0,
+      "drop": null,
+      "off_desk": false,
+      "board_moved_m": 0.0001,
+      "displaced_m": 0.1498
+     }
+    },
+    "lego_brown_2x2": {
+     "span": [
+      2,
+      2,
+      3,
+      3
+     ],
+     "layer": 2,
+     "carried_time_s": 4.0,
+     "drop": null,
+     "drops": 0,
+     "placed": true,
+     "currently_seated": true,
+     "raw": {
+      "level": 6,
+      "d_finger_surface_m": 0.0898,
+      "contact": false,
+      "pinched": false,
+      "lift_m": 0.0128,
+      "xy_err_mm": 0.11,
+      "seat_dz_mm": -0.0,
+      "yaw_err_deg": 0.3,
+      "upright": 1.0,
+      "on_studs": true,
+      "currently_seated": true,
+      "carried_time_s": 4.0,
+      "drops": 0,
+      "drop": null,
+      "off_desk": false,
+      "board_moved_m": 0.0001,
+      "displaced_m": 0.0698
+     }
+    }
+   },
+   "drop": null,
+   "drops": 0
+  },
+  "rl": {
+   "ret": 15.1296,
+   "return_per_obj": 5.0432,
+   "rate_per_s": 0.4571,
+   "time": 0.0,
+   "reach": -2.545,
+   "bonus": 17.6746,
+   "contact": 2.6875,
+   "lift": 4.8883,
+   "move": 4.0987,
+   "place": 6.0,
+   "progress": 15.1296,
+   "progress_per_obj": 5.0432,
+   "cost": -2.545,
+   "cost_per_s": -0.0769,
+   "torque": 0.0,
+   "table": 0.0,
+   "drop": 0.0,
+   "potential0": 0.0492,
+   "end_potential": 6.1,
+   "peak_potential": 6.1,
+   "n_objects": 3,
+   "placed": 3,
+   "placed_fraction": 1.0,
+   "drops": 0,
+   "off_desk": false,
+   "seconds": 33.1,
+   "min_d_tip_cm": 0.14,
+   "mean_d_tip_cm": 3.41,
+   "end_d_tip_cm": 2.85,
+   "contact_s": 16.3,
+   "lifted_s": 11.9,
+   "max_lift_cm": 7.11,
+   "min_d_goal_cm": 0.0,
+   "max_table_n": 0.0,
+   "table_contact_s": 0,
+   "max_torque_x_threshold": 1.23,
+   "success": true
+  }
+ }
+}

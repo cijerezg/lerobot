@@ -381,6 +381,25 @@ def validate_window(win_dir: Path, lego: bool = True, legacy_coords: bool = Fals
                         if not legacy_coords and tc:
                             errors.extend(_validate_target_body(tc, piece_u or None, f"Sub-episode {k} target_coords"))
 
+    cuts = doc.get("cuts", [])
+    if not isinstance(cuts, list):
+        errors.append("'cuts' must be a list of {'start': int, 'end': int, 'reason': str} objects when present")
+    else:
+        cuts_sorted = sorted(cuts, key=lambda c: c.get("start", -1) if isinstance(c, dict) else -1)
+        for ci, c in enumerate(cuts_sorted):
+            if not isinstance(c, dict):
+                errors.append(f"Cut {ci} must be a dict with 'start', 'end', and 'reason'")
+                continue
+            ca, cb = c.get("start"), c.get("end")
+            if not isinstance(ca, int) or not isinstance(cb, int) or not (w_start <= ca < cb <= w_end):
+                errors.append(f"Cut {ci} invalid range [{ca}, {cb}) within window [{w_start}, {w_end})")
+            if ci > 0 and isinstance(cuts_sorted[ci - 1], dict):
+                prev_end = cuts_sorted[ci - 1].get("end")
+                if isinstance(ca, int) and isinstance(prev_end, int) and ca < prev_end:
+                    errors.append(f"Cut {ci} [{ca}, {cb}) overlaps previous cut ending at {prev_end} (merge overlapping cuts)")
+            if not str(c.get("reason", "")).strip():
+                errors.append(f"Cut {ci} [{ca}, {cb}) must include a non-empty 'reason'")
+
     return errors
 
 

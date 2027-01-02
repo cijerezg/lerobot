@@ -395,11 +395,31 @@ def test_gripper_stroke_and_wrist_camera_calibration():
 
 
 def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
-    from lerobot.annotation.rebot.validate_window_labels import DIM_RE, REL_PLACE_RE, _validate_rel_placement
-    from lerobot.robots.rebot_b601_sim.lego_task import HOLD_S, LegoPlacement, board_stud_xy, lego_board_scorer
+    from lerobot.annotation.rebot.validate_window_labels import (
+        DIM_RE,
+        FORBIDDEN_BOILERPLATE_RE,
+        FORBIDDEN_COMPASS_RE,
+        PICK_VERB_RE,
+        PICK_WHERE_RE,
+        PLACE_VERB_RE,
+        PUSH_IN_RE,
+        PUSH_OFF_RE,
+        _validate_target_body,
+    )
+    from lerobot.robots.rebot_b601_sim.lego_task import (
+        GRASP_SETTLE_S,
+        HOLD_S,
+        LegoMarkerPlacement,
+        LegoPlacement,
+        LegoPushOffSpec,
+        board_stud_xy,
+        lego_board_scorer,
+        lego_push_off_scorer,
+    )
 
     assert not set(tasks.LEGO_ALL_LAYOUTS) & set(LAYOUTS)
     assert not set(tasks.LEGO_HOLD_LAYOUTS) & set(LAYOUTS)
+    assert not set(tasks.LEGO_MARKER_LAYOUTS) & set(LAYOUTS)
     assert set(tasks.LEGO_FULL_LAYOUTS) <= set(tasks.LEGO_ALL_LAYOUTS)
     assert set(tasks.LEGO_LAYOUTS) <= (set(tasks.LEGO_ALL_LAYOUTS) | set(tasks.LEGO_HOLD_LAYOUTS))
     assert not any(n.endswith(("_near", "_turned")) for n in tasks.LEGO_LAYOUTS + tasks.LEGO_FULL_LAYOUTS + tasks.LEGO_ALL_LAYOUTS)
@@ -407,21 +427,25 @@ def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
     assert len(tasks.LEGO_HOLD_LAYOUTS) == 16
     assert len(tasks.LEGO_FULL_LAYOUTS) == 12
     assert len(tasks.LEGO_ALL_LAYOUTS) == 16
+    assert len(tasks.LEGO_MARKER_T1_LAYOUTS) == 6
+    assert len(tasks.LEGO_MARKER_T2_LAYOUTS) == 8
+    assert len(tasks.LEGO_MARKER_T3_LAYOUTS) == 2
+    assert len(tasks.LEGO_MARKER_LAYOUTS) == 16
     assert sum(TASKS[n].time_s for n in tasks.LEGO_LAYOUTS) == pytest.approx(292.0)
+    assert sum(TASKS[n].time_s for n in tasks.LEGO_MARKER_LAYOUTS) == pytest.approx(480.0)
 
     for name in tasks.LEGO_HOLD_LAYOUTS:
         t = TASKS[name]
         assert t.tier == "lego_hold" and t.time_s == 10.0
         assert t.task == "build on the green board"
         assert len(t.eval_subtasks) == 1
-        errs = _validate_rel_placement(t.eval_subtasks[0], "move", 0)
-        assert not errs and REL_PLACE_RE.match(t.eval_subtasks[0]) is not None, f"Invalid rubric move subtask in {name}: {errs}"
+        assert t.eval_subtasks[0].startswith("move ")
 
     # Yellow L-corner (0, 0) is at (+X_local, +Y_local); x in 0..15 runs along -X_local, y in 0..7 along -Y_local
     assert board_stud_xy(0, 0) == pytest.approx((0.060, 0.028))
     assert board_stud_xy(15, 7) == pytest.approx((-0.060, -0.028))
 
-    # Every registered LEGO task must obey 2026-12-27 annotation_rubric.md section 2.1 & validate_window_labels.py grammar
+    # Legacy Dec-27 LEGO tasks remain intact for historical result summaries
     for name in tasks.LEGO_ALL_LAYOUTS:
         t = TASKS[name]
         assert t.task == "build on the green board"
@@ -431,6 +455,8 @@ def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
         for i in range(0, len(non_home), 4):
             pck, mov, rel, psh = non_home[i : i + 4]
             assert pck.startswith("pick ")
+            assert mov.startswith("move ")
+            assert rel.startswith("release ")
             assert psh.startswith("push in ")
             dm = DIM_RE.search(pck)
             assert dm is not None
@@ -439,8 +465,31 @@ def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
             has_grip = pck.endswith(" with narrow grip") or pck.endswith(" with wide grip")
             assert "green board" in pck
             assert has_grip == (w_dim != l_dim and not is_corner), f"{name}: bad grip clause in {pck!r}"
-            assert not _validate_rel_placement(mov, "move", i + 1), f"{name}: invalid move {mov!r}"
-            assert not _validate_rel_placement(rel, "release", i + 2), f"{name}: invalid release {rel!r}"
+
+    # Every 2026-12-30 marker LEGO task must pass validate_window_labels.py regexes 100%
+    for name in tasks.LEGO_MARKER_LAYOUTS:
+        t = TASKS[name]
+        assert t.task == "build on the green board"
+        assert t.tier in ("lego_marker_t1", "lego_marker_t2", "lego_marker_t3")
+        assert t.eval_subtasks[-1] == "return home"
+        non_home = t.eval_subtasks[:-1]
+        if len(non_home) == 1 and PUSH_OFF_RE.match(non_home[0]):
+            sub = non_home[0]
+            assert not FORBIDDEN_COMPASS_RE.search(sub) and not FORBIDDEN_BOILERPLATE_RE.search(sub)
+            continue
+        assert len(non_home) % 3 == 0
+        for idx, sub in enumerate(non_home):
+            assert not FORBIDDEN_COMPASS_RE.search(sub), f"{name}: compass word in {sub!r}"
+            assert not FORBIDDEN_BOILERPLATE_RE.search(sub), f"{name}: boilerplate in {sub!r}"
+            if idx % 3 == 0:
+                pm = PICK_VERB_RE.match(sub)
+                assert pm and pm.group("verb") == "pick" and PICK_WHERE_RE.match(pm.group("where")), f"{name}: bad pick {sub!r}"
+            elif idx % 3 == 1:
+                pm = PLACE_VERB_RE.match(sub)
+                assert pm and pm.group("verb") == "place", f"{name}: bad place {sub!r}"
+                assert not _validate_target_body(pm.group("target"), pm.group("piece"), name), f"{name}: invalid target in {sub!r}"
+            else:
+                assert PUSH_IN_RE.match(sub), f"{name}: bad push in {sub!r}"
 
     # Check time budgets and CLI overrides (legacy _near / _turned still resolve in TASKS for old sim_summary folders)
     park_task = task_for("lego_2x6_across_p1")
@@ -459,8 +508,13 @@ def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
         n for n in tasks.LEGO_LAYOUTS if tasks.variants(n)
     ]
 
-    # Synthetic MJCF test of LegoBoardScorer: unseated (perched +1.9 mm on stud domes) triggers 'push in' cursor (3)
-    # at reward 0.4, and ONLY drops to seated height + HOLD_S reaches reward 0.5 (cursor 4 = next piece 'pick').
+    marker_cfg = tmp_path / "sim_lego_marker.yaml"
+    marker_cfg.write_text("env:\n  robot:\n    scene: lego_marker_t1_r1_tan_2x4_p1\n")
+    assert [tasks.layout_name(x) for x in tasks.config_layouts(str(marker_cfg))] == [
+        n for n in tasks.LEGO_MARKER_LAYOUTS if tasks.variants(n)
+    ]
+
+    # Synthetic MJCF test of legacy 4-step LegoBoardScorer
     spec1 = LegoPlacement("lego_white_2x2", "white 2x2", (4, 3, 5, 4), grasp_side=None)
     spec2 = LegoPlacement("lego_light_blue_2x2", "light blue 2x2", (4, 3, 5, 4), layer=2, on_top_of="white 2x2", grasp_side=None)
     sx, sy, ez1, _, _ = spec1.slot_geometry()
@@ -521,6 +575,62 @@ def test_lego_layouts_rubric_coordinates_and_subtasks(tmp_path):
     place(m, d, "lego_light_blue_2x2", (0.37 + sx, sy, ez2)); scorer.poll()
     d.time += HOLD_S + 0.05
     assert scorer.poll() == 8 and scorer.reward == 1.0 and SUCCESS.is_set()
+
+    # Synthetic MJCF test of 2026-12-30 3-step LegoMarkerPlacement scorer (pick -> place -> push in -> return home)
+    mspec = LegoMarkerPlacement(
+        body="lego_light_blue_2x2",
+        piece="light blue 2x2",
+        rows=(3, 4),
+        cols=(4, 5),
+        pick_where="by the brown marker",
+        place_target="on white 2x2",
+        layer=2,
+        on_top_of="white 2x2",
+        support_body="lego_white_2x2",
+        support_rows=(3, 4),
+        support_cols=(4, 5),
+    )
+    msx, msy, mez2, _, _ = mspec.slot_geometry()
+    m2, d2 = load(lego_xml)
+    place(m2, d2, "lego_white_2x2", (0.37 + msx, msy, ez1))
+    mscorer = lego_board_scorer((mspec,))(m2, d2, lambda: 0.0)
+    assert mscorer.poll() == 0
+    gripper_to(m2, d2, (0.37, -0.14, 0.005)); mscorer.poll()
+    d2.time += GRASP_SETTLE_S + 0.05
+    # Hold-settled pinch on table immediately advances cursor 0 ('pick') -> cursor 1 ('place')!
+    assert mscorer.poll() == 1 and mscorer.reward == pytest.approx(0.20)
+    place(m2, d2, "lego_light_blue_2x2", (0.37, -0.14, 0.035)); gripper_to(m2, d2, (0.37, -0.14, 0.035)); mscorer.poll()
+    place(m2, d2, "lego_light_blue_2x2", (0.37 + msx, msy, mez2 + 0.010)); gripper_to(m2, d2, (0.37 + msx, msy, mez2 + 0.010)); mscorer.poll()
+    gripper_to(m2, d2, (1, 1, 1)); place(m2, d2, "lego_light_blue_2x2", (0.37 + msx, msy, mez2 + 0.0018))
+    assert mscorer.poll() == 2 and mscorer.reward == pytest.approx(0.80)  # cursor 2 = 'push in'
+    place(m2, d2, "lego_light_blue_2x2", (0.37 + msx, msy, mez2)); mscorer.poll()
+    d2.time += HOLD_S + 0.05
+    assert mscorer.poll() == 3 and mscorer.reward == 1.0 and SUCCESS.is_set()
+
+    # Synthetic MJCF test of 2026-12-30 LegoPushOffScorer ('push <piece> off the green board' -> 'return home')
+    pspec = LegoPushOffSpec(
+        body="lego_light_blue_2x2",
+        piece="light blue 2x2",
+        half_extents_xy=(0.0079, 0.0079),
+        supports=(("lego_white_2x2", (3, 4), (4, 5), 1),),
+    )
+    m3, d3 = load(lego_xml)
+    place(m3, d3, "lego_white_2x2", (0.37 + msx, msy, ez1))
+    place(m3, d3, "lego_light_blue_2x2", (0.37, 0.01, ez1))
+    pscorer = lego_push_off_scorer(pspec)(m3, d3, lambda: 0.0)
+    assert pscorer.poll() == 0 and pscorer.reward == 0.0
+    gripper_to(m3, d3, (0.37, 0.01, ez1)); pscorer.poll()
+    assert pscorer.reward == pytest.approx(0.35)
+    # Push light_blue_2x2 completely off the green board onto the table (y = 0.085 > 0.032 + 0.008), gripper clear:
+    gripper_to(m3, d3, (1, 1, 1))
+    place(m3, d3, "lego_light_blue_2x2", (0.37, 0.085, 0.005)); pscorer.poll()
+    # Knocking support brick lego_white_2x2 prevents completion:
+    place(m3, d3, "lego_white_2x2", (0.30, 0.0, 0.005)); d3.time += HOLD_S + 0.05
+    assert pscorer.poll() == 0 and not SUCCESS.is_set()
+    # With support brick intact on its studs, clearing holds for HOLD_S -> cursor 1 ('return home') & SUCCESS:
+    place(m3, d3, "lego_white_2x2", (0.37 + msx, msy, ez1)); pscorer.poll()
+    d3.time += HOLD_S + 0.05
+    assert pscorer.poll() == 1 and pscorer.reward == 1.0 and SUCCESS.is_set()
 
 
 

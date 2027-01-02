@@ -682,10 +682,11 @@ class TrainRLServerPipelineConfig(TrainPipelineConfig):
     val_freq: int = 1000
     val_on_start: bool = False
     val_step_on_start: int = 0  # Checkpoint step label for standalone validation.
-    # Held-out flow + FAST CE logged every log_freq alongside the train losses.
+    # Held-out flow + FAST CE / VAL_SWAP logged every val_loss_freq (falls back to log_freq when None).
     # Frames are packed once at startup, so the per-call cost is ceil(n / batch_size)
-    # forwards. 0 disables.
+    # forwards (+ VAL_SWAP rollouts when configured). 0 disables.
     val_loss_frames: int = 0
+    val_loss_freq: int | None = 100
     skip_critic: bool = False  # skip all critic training (forward+backward)
     # Source-native diverse corpus, mixed against the LeRobot (ReBot) sources.
     # Disabled by default, so an existing config behaves exactly as before.
@@ -693,11 +694,35 @@ class TrainRLServerPipelineConfig(TrainPipelineConfig):
     # Opt-in round-based online rollout/intervention collection + mixed-buffer flow training.
     # Disabled by default, so normal rl_offline runs are completely unaffected.
     online_rounds: OnlineRoundsConfig = field(default_factory=OnlineRoundsConfig)
+    # Opt-in optimizer/scheduler state persistence & resume for standalone rl_offline bursts
+    # (e.g. 100 steps -> collect & annotate -> resume to 150 -> 200 ... with intact AdamW moments).
+    save_optimizer_state: bool = False
+    keep_only_latest_optimizer_state: bool = True
+    resume_from_last: bool = False
+    resume_from_checkpoint: str | None = None
 
     def validate(self) -> None:
-        super().validate()
+        allow_existing_dir = bool(self.resume_from_last or self.resume_from_checkpoint)
+        saved_resume = self.resume
+        if allow_existing_dir and not self.resume and isinstance(self.output_dir, Path) and self.output_dir.is_dir():
+            # Prevent TrainPipelineConfig.validate() from rejecting an existing output_dir without
+            # triggering TrainPipelineConfig's train_config.json path rewrite.
+            saved_out = self.output_dir
+            self.output_dir = None
+            try:
+                super().validate()
+            finally:
+                self.output_dir = saved_out
+                self.resume = saved_resume
+        else:
+            super().validate()
         if self.cache_policy not in {"fallback", "require"}:
             raise ValueError(f"cache_policy must be 'fallback' or 'require', got {self.cache_policy!r}.")
+        if self.val_loss_freq is not None and int(self.val_loss_freq) <= 0:
+            raise ValueError(
+                f"val_loss_freq must be > 0 when set (got {self.val_loss_freq!r}); "
+                "use val_loss_frames=0 to disable held-out val_loss, or val_loss_freq=None to match log_freq."
+            )
         if self.diverse.enabled:
             self.diverse.validate()
         if self.online_rounds.enabled:

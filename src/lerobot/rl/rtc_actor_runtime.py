@@ -353,6 +353,7 @@ class RTCSharedState:
         # Operator freeze (console key f): the follower holds its last target, the leader
         # holds with it, the policy idles and nothing is recorded until the next press.
         self.frozen = False
+        self.contact_haptics_enabled = True
         # Resident policies (console keys o/p): the inference worker rebinds to
         # policies[active_policy] every cycle. A swap is accepted only while frozen, so
         # the unfreeze reset (policy.reset + queue clear) lands on the new model.
@@ -401,6 +402,7 @@ class RTCSharedState:
         self.inference_model_time = 0.0
         self.inference_postprocess_time = 0.0
         self.current_step = 0
+        self.rerun_step = 0
         self.cached_subtask_tokens: torch.Tensor | None = None
         self.cached_subtask_masks: torch.Tensor | None = None
         self.current_subtask_text = ""
@@ -554,6 +556,11 @@ class RTCSharedState:
         with self.lock:
             self.frozen = not self.frozen
             return self.frozen
+
+    def toggle_contact_haptics(self) -> bool:
+        with self.lock:
+            self.contact_haptics_enabled = not self.contact_haptics_enabled
+            return self.contact_haptics_enabled
 
     def select_policy(self, index: int) -> str:
         """Console keys o/p. Returns the operator log line."""
@@ -749,6 +756,100 @@ class RTCSharedState:
             self.sim_done += 1
             self.sim_cv.notify_all()
 
+    def get_rerun_step(self) -> int:
+        with self.lock:
+            return int(self.rerun_step)
+
+    def set_rerun_step(self, step: int) -> None:
+        with self.lock:
+            self.rerun_step = max(0, int(step))
+
+    def next_rerun_step(self) -> int:
+        with self.lock:
+            step = int(self.rerun_step)
+            self.rerun_step = step + 1
+            return step
+
+
+def _extract_rerun_camera_preview(online_env, cfg) -> dict | None:
+    """Read live RGB + depth frames from ``online_env`` without commanding the robot or logging scalars."""
+    read_raw = getattr(online_env, "read_raw_observation", None)
+    if not callable(read_raw):
+        return None
+    raw_obs = read_raw()
+    if not isinstance(raw_obs, dict):
+        return None
+    features_map = getattr(getattr(cfg, "env", None), "features_map", None) or {}
+    obs_log: dict = {}
+    pixels = raw_obs.get("pixels")
+    if isinstance(pixels, dict):
+        for cam_key, img in pixels.items():
+            if img is None:
+                continue
+            mapped_full = features_map.get(f"{OBS_IMAGES}.{cam_key}", f"{OBS_IMAGES}.{cam_key}")
+            role = mapped_full.removeprefix(f"{OBS_IMAGES}.")
+            obs_log[role] = img.detach().cpu().numpy() if isinstance(img, torch.Tensor) else np.asarray(img)
+    for key, val in raw_obs.items():
+        if isinstance(key, str) and key.endswith(".depth") and val is not None:
+            cam_key = key[: -len(".depth")]
+            mapped_full = features_map.get(f"{OBS_IMAGES}.{cam_key}", f"{OBS_IMAGES}.{cam_key}")
+            role = mapped_full.removeprefix(f"{OBS_IMAGES}.")
+            obs_log[f"{role}.depth"] = (
+                val.detach().cpu().numpy() if isinstance(val, torch.Tensor) else np.asarray(val)
+            )
+    return obs_log or None
+
+
+def _push_rerun_camera_preview(online_env, cfg, shared_state: RTCSharedState, rerun_queue) -> bool:
+    """Best-effort live camera preview frame during idle/reset/parked phases."""
+    if rerun_queue is None:
+        return False
+    try:
+        obs_preview = _extract_rerun_camera_preview(online_env, cfg)
+        if not obs_preview:
+            return False
+        fps = max(1.0, float(cfg.env.fps))
+        r_step = shared_state.next_rerun_step()
+        try:
+            rerun_queue.put_nowait((r_step, r_step / fps, obs_preview, None))
+        except queue.Full:
+            with contextlib.suppress(queue.Empty):
+                rerun_queue.get_nowait()
+            with contextlib.suppress(queue.Full):
+                rerun_queue.put_nowait((r_step, r_step / fps, obs_preview, None))
+        return True
+    except Exception:
+        logger.debug("[RERUN] idle camera preview skipped", exc_info=True)
+        return False
+
+
+def _enqueue_rerun_clear(rerun_queue, shared_state: RTCSharedState, fps: float) -> None:
+    """Drain stale frames and schedule a monotonic timeline Clear right before an episode rollout starts."""
+    if rerun_queue is None:
+        return
+    while True:
+        try:
+            rerun_queue.get_nowait()
+        except queue.Empty:
+            break
+    clear_step = shared_state.next_rerun_step()
+    with contextlib.suppress(queue.Full):
+        rerun_queue.put_nowait(("clear", clear_step / max(1.0, float(fps))))
+
+
+def _stop_rerun_worker(rerun_queue, rerun_thread: Thread | None, timeout: float = 2.0) -> None:
+    """Flush remaining queued Rerun events and stop the background log worker cleanly."""
+    if rerun_queue is not None:
+        try:
+            rerun_queue.put_nowait(None)
+        except queue.Full:
+            with contextlib.suppress(queue.Empty):
+                rerun_queue.get_nowait()
+            with contextlib.suppress(queue.Full):
+                rerun_queue.put_nowait(None)
+    if rerun_thread is not None:
+        rerun_thread.join(timeout=timeout)
+
 
 def _rerun_log_worker(q, shared_state=None, home_entry=None) -> None:
     """Daemon thread: drains the rerun queue and logs via log_rerun_data — same entity naming
@@ -758,27 +859,32 @@ def _rerun_log_worker(q, shared_state=None, home_entry=None) -> None:
     import rerun as rr
     import rerun.blueprint as rrb
 
-    from lerobot.utils.visualization_utils import log_rerun_data
+    import lerobot.utils.visualization_utils as viz_utils
+    from lerobot.utils.visualization_utils import log_rerun_data, reset_rerun_blueprint_state
 
+    reset_rerun_blueprint_state()
     has_subtask_hud = False
     if shared_state is not None:
         snap0 = subtask_hud_snapshot(shared_state)
         has_subtask_hud = bool(snap0[0] or snap0[2])
     subtask_view = rrb.TextDocumentView(origin="/subtask", name="Subtask") if has_subtask_hud else None
     last_snap = None
+    episode_start_t_s: float | None = viz_utils._last_rerun_time_s
+    time_offset: float = 0.0
 
     if has_subtask_hud:
         try:
             snap = subtask_hud_snapshot(shared_state)
             md = format_subtask_markdown(snap, home_entry=home_entry)
             rr.log("/subtask", rr.TextDocument(md, media_type=rr.MediaType.MARKDOWN), static=True)
-            rr.send_blueprint(subtask_view)
+            if not viz_utils._has_camera_blueprint:
+                rr.send_blueprint(subtask_view)
             last_snap = snap
         except Exception:
             logger.exception("[RERUN] initial subtask HUD log failed (worker keeps running)")
 
-    while shared_state is None or shared_state.running:
-        if has_subtask_hud:
+    while True:
+        if has_subtask_hud and (shared_state is None or shared_state.running):
             snap = subtask_hud_snapshot(shared_state)
             if snap != last_snap:
                 try:
@@ -790,25 +896,51 @@ def _rerun_log_worker(q, shared_state=None, home_entry=None) -> None:
         try:
             item = q.get(timeout=0.1)
         except queue.Empty:
+            if shared_state is not None and not shared_state.running:
+                break
             continue
         if item is None:
             break
-        if item == "clear":
+        is_clear = item == "clear" or (isinstance(item, tuple) and len(item) == 2 and item[0] == "clear")
+        if is_clear:
+            req_t = float(item[1]) if isinstance(item, tuple) else None
+            prev_t = viz_utils._last_rerun_time_s
+            if req_t is not None:
+                t_clear = req_t + time_offset
+                if prev_t is not None and t_clear <= prev_t:
+                    t_clear = prev_t + (1.0 / 30.0 if req_t < prev_t - 1e-9 else 1e-4)
+                    time_offset = t_clear - req_t
+            else:
+                t_clear = (prev_t + 1e-3) if prev_t is not None else 0.0
             try:
+                # rr.set_time is thread-local in Rerun SDK: set "time" explicitly on this worker
+                # thread before logging Clear so multi-round worker threads clear on "time".
+                rr.set_time("time", duration=t_clear)
                 rr.log("/", rr.Clear(recursive=True))
+                viz_utils._last_rerun_time_s = t_clear
+                episode_start_t_s = t_clear
+                reset_rerun_blueprint_state()
                 last_snap = None
             except Exception:
                 logger.exception("[RERUN] clear failed (worker keeps running)")
             continue
-        step, t_s, observation, action = item
+        step, raw_t_s, observation, action = item
+        raw_t = float(raw_t_s)
+        t_s = raw_t + time_offset
+        prev_t = viz_utils._last_rerun_time_s
+        if prev_t is not None and t_s <= prev_t:
+            t_s = prev_t + (1.0 / 30.0 if raw_t < prev_t - 1e-9 else 1e-4)
+            time_offset = t_s - raw_t
         try:
             rr.set_time("time", duration=t_s)  # seconds of control time: the viewer then plays at 1x (a bare step sequence played ~8x)
+            viz_utils._last_rerun_time_s = t_s
             log_rerun_data(
                 observation=observation,
                 action=action,
                 compress_images=True,
                 static_images=False,
                 sidebar_view=subtask_view,
+                plot_start_time_s=episode_start_t_s,
             )  # JPEG: a raw-image .rrd grew 26 GB in 3 sim episodes; time-indexed so a saved .rrd replays
         except Exception:
             logger.exception("[RERUN] logging failed for step %s (worker keeps running)", step)
@@ -1403,6 +1535,37 @@ def rtc_inference_worker(
         logger.error("[RTC_INFERENCE] Fatal:\n%s", traceback.format_exc())
 
 
+def _make_contact_haptics(online_env, teleop_device, shared_state: RTCSharedState):
+    """Build 102HD contact/stall haptics estimator for human interventions (matches lerobot_record)."""
+    robot = getattr(online_env, "robot", None)
+    t_cfg = getattr(teleop_device, "config", None)
+    if (
+        robot is not None
+        and teleop_device is not None
+        and getattr(t_cfg, "variant", None) == "102HD"
+        and callable(getattr(teleop_device, "apply_haptics", None))
+        and callable(getattr(teleop_device, "clear_haptics", None))
+    ):
+        initial_on = bool(getattr(t_cfg, "contact_haptics", True))
+        shared_state.contact_haptics_enabled = initial_on
+        from lerobot.teleoperators.rebot_102_leader.contact_haptics import RebotContactHaptics
+
+        r_cfg = getattr(robot, "config", None)
+        haptics = RebotContactHaptics(
+            t_cfg,
+            follower_position_kp=getattr(r_cfg, "position_kp", None),
+            follower_pos_vel_velocity=getattr(r_cfg, "pos_vel_velocity", None),
+        )
+        logger.info(
+            "[RTC_ENV] 102HD contact haptics ready for human intervention (enabled=%s, mode=%s, gain=%g; [c] toggles when motion keys are off).",
+            initial_on,
+            getattr(t_cfg, "haptic_mode", "hybrid"),
+            float(getattr(t_cfg, "haptic_gain", 1.0)),
+        )
+        return haptics
+    return None
+
+
 def rtc_env_worker(
     online_env,
     env_processor,
@@ -1435,6 +1598,67 @@ def rtc_env_worker(
         sim_clock = _sim_delay_steps(cfg) is not None
         action_dim = _action_dim(cfg)
         teleop_feedback_supported = _teleop_supports_feedback(teleop_device)
+        contact_haptics = _make_contact_haptics(online_env, teleop_device, shared_state)
+        haptics_was_active = False
+        haptics_applied_in_step = False
+        frozen = False
+
+        def _clear_active_haptics(*, full_reset: bool = True) -> None:
+            nonlocal haptics_was_active
+            if contact_haptics is None:
+                return
+            if haptics_was_active:
+                with contextlib.suppress(Exception):
+                    teleop_device.clear_haptics()
+                haptics_was_active = False
+            if full_reset:
+                contact_haptics.reset()
+            elif hasattr(contact_haptics, "reset_intervention"):
+                contact_haptics.reset_intervention()
+
+        def _apply_haptics_now(sent_targets: dict[str, float] | None, obs_for_haptics: dict | None) -> None:
+            nonlocal haptics_was_active, haptics_applied_in_step
+            if contact_haptics is None or frozen:
+                return
+            if not shared_state.contact_haptics_enabled:
+                _clear_active_haptics(full_reset=False)
+                haptics_applied_in_step = True
+                return
+            if not bool(getattr(teleop_device, "action_is_fresh", True)):
+                # Skip differentiation on an isolated 20 ms UART monitor miss without clearing active resistance.
+                haptics_applied_in_step = True
+                return
+            raw_leader_act = getattr(teleop_device, "last_action", None)
+            if not (isinstance(raw_leader_act, dict) and isinstance(obs_for_haptics, dict) and isinstance(sent_targets, dict)):
+                _clear_active_haptics(full_reset=False)
+                return
+            haptic_out = contact_haptics.step(
+                leader_action=raw_leader_act,
+                follower_action=sent_targets,
+                observation=obs_for_haptics,
+            )
+            try:
+                teleop_device.apply_haptics(
+                    damping_mw=haptic_out.damping_mw,
+                    spring_targets=haptic_out.spring_targets,
+                )
+                haptics_was_active = haptic_out.is_active
+                haptics_applied_in_step = True
+            except TeleopFeedbackError:
+                shared_state.contact_haptics_enabled = False
+                contact_haptics.reset()
+                haptics_was_active = False
+                haptics_applied_in_step = True
+                logger.exception(
+                    "[RTC_ENV] Leader contact haptics faulted; disabling haptics and continuing."
+                )
+
+        if contact_haptics is not None and hasattr(online_env, "post_send_action_callback"):
+            def _on_post_send_action(sent_targets: dict[str, float], pre_step_obs: dict | None) -> None:
+                if bool(getattr(teleop_device, "is_intervening", False)):
+                    _apply_haptics_now(sent_targets, pre_step_obs)
+
+            online_env.post_send_action_callback = _on_post_send_action
 
         was_intervening = False
         was_frozen = False
@@ -1451,15 +1675,26 @@ def rtc_env_worker(
         last_action: torch.Tensor | None = None
         episode_logging_freq = int(getattr(cfg, "episode_logging_freq", 0) or 0)
         shared_state.is_logging_episode = (episode_logging_freq > 0 and shared_state.episode_counter % episode_logging_freq == 0)
+        can_preview_idle = (
+            not sim_clock
+            and bool(getattr(cfg, "use_rerun", False))
+            and rerun_queue is not None
+            and callable(getattr(online_env, "read_raw_observation", None))
+            and bool(getattr(getattr(online_env, "robot", None), "cameras", None))
+        )
 
         while shared_state.running and not shared_state.policy_ready_event.wait(timeout=0.1):
             pass
         if not shared_state.running:
             return
         logger.info("[ACTOR] Press '2' to start episode.")
+        next_idle_preview_t = 0.0
         while shared_state.running:
             if teleop_device.get_teleop_events().get(TeleopEvents.START_EPISODE, False):
                 break
+            if can_preview_idle and time.monotonic() >= next_idle_preview_t:
+                _push_rerun_camera_preview(online_env, cfg, shared_state, rerun_queue)
+                next_idle_preview_t = time.monotonic() + 0.25
             time.sleep(0.1)
         if not shared_state.running:
             return
@@ -1467,6 +1702,8 @@ def rtc_env_worker(
         obs, info = online_env.reset()
         env_processor.reset()
         action_processor.reset()
+        if can_preview_idle:
+            _push_rerun_camera_preview(online_env, cfg, shared_state, rerun_queue)
 
         raw_obs = obs
         transition = create_transition(observation=obs, info=info)
@@ -1494,30 +1731,31 @@ def rtc_env_worker(
             leader_torqued = True
             _ramp_leader(teleop_device, online_env.get_raw_joint_positions(), cfg.env.fps)
         _wait_for_first_chunk(action_queue, shared_state, cfg.env.fps)
+        if getattr(cfg, "use_rerun", False) and rerun_queue is not None and shared_state.get_rerun_step() > 0:
+            _enqueue_rerun_clear(rerun_queue, shared_state, cfg.env.fps)
 
         while shared_state.running:
             if not shared_state.episode_active:
                 logger.info("[ACTOR] Episode ended. Press '2' on the keyboard to start the next episode...")
+                next_idle_preview_t = 0.0
                 while shared_state.running:
                     if teleop_device.get_teleop_events().get(TeleopEvents.START_EPISODE, False):
                         break
+                    if can_preview_idle and time.monotonic() >= next_idle_preview_t:
+                        _push_rerun_camera_preview(online_env, cfg, shared_state, rerun_queue)
+                        next_idle_preview_t = time.monotonic() + 0.25
                     time.sleep(0.1)
                 if not shared_state.running:
                     break
 
                 logger.info("[ACTOR] Starting next episode.")
-                if getattr(cfg, "use_rerun", False) and rerun_queue is not None:
-                    while True:
-                        try:
-                            rerun_queue.get_nowait()
-                        except queue.Empty:
-                            break
-                    with contextlib.suppress(queue.Full):
-                        rerun_queue.put_nowait("clear")
 
                 obs, info = online_env.reset()
                 env_processor.reset()
                 action_processor.reset()
+                _clear_active_haptics()
+                if can_preview_idle:
+                    _push_rerun_camera_preview(online_env, cfg, shared_state, rerun_queue)
                 action_queue.clear()
                 shared_state.clear_history()
                 shared_state.clear_gripper_torques()
@@ -1595,6 +1833,8 @@ def rtc_env_worker(
                     leader_torqued = True
                     _ramp_leader(teleop_device, online_env.get_raw_joint_positions(), cfg.env.fps)
                 _wait_for_first_chunk(action_queue, shared_state, cfg.env.fps)
+                if getattr(cfg, "use_rerun", False) and rerun_queue is not None and shared_state.get_rerun_step() > 0:
+                    _enqueue_rerun_clear(rerun_queue, shared_state, cfg.env.fps)
 
             grant_wait = 0.0
             if sim_clock:
@@ -1621,6 +1861,7 @@ def rtc_env_worker(
                 action_queue.clear()
                 _wait_for_first_chunk(action_queue, shared_state, cfg.env.fps)
             elif frozen and not was_frozen:
+                _clear_active_haptics()
                 logger.info("[RTC_ENV] Frozen: follower and leader hold, nothing is recorded. Press f to resume.")
             was_frozen = frozen
 
@@ -1644,6 +1885,10 @@ def rtc_env_worker(
             _t_step_start = time.perf_counter()
             _step_timings: dict = {}
             leader_fault: TeleopFeedbackError | None = None
+            haptics_applied_in_step = False
+            pre_step_raw_obs = (
+                online_env.get_raw_observation() if hasattr(online_env, "get_raw_observation") else None
+            )
             try:
                 new_transition = step_env_and_process_transition(
                     env=online_env,
@@ -1708,7 +1953,43 @@ def rtc_env_worker(
 
             if is_intervening:
                 episode_intervention_steps += 1
+                if contact_haptics is not None and not frozen and leader_fault is None and not haptics_applied_in_step:
+                    obs_for_haptics = (
+                        online_env.get_pre_step_raw_observation()
+                        if hasattr(online_env, "get_pre_step_raw_observation")
+                        else pre_step_raw_obs
+                    )
+                    if obs_for_haptics is None and hasattr(online_env, "get_raw_observation"):
+                        obs_for_haptics = online_env.get_raw_observation()
+                    sent_targets = (
+                        online_env.get_last_sent_joint_targets()
+                        if hasattr(online_env, "get_last_sent_joint_targets")
+                        else None
+                    )
+                    if sent_targets is None and hasattr(online_env, "get_last_requested_joint_targets"):
+                        req = online_env.get_last_requested_joint_targets()
+                        if isinstance(req, dict):
+                            sent_targets = {
+                                k: (float(v.item()) if isinstance(v, torch.Tensor) else float(v))
+                                for k, v in req.items()
+                            }
+                    if sent_targets is None and hasattr(getattr(online_env, "robot", None), "action_features"):
+                        act_vec = executed_action.detach().float().cpu().reshape(-1)
+                        sent_targets = {
+                            key: float(val)
+                            for key, val in zip(online_env.robot.action_features, act_vec, strict=False)
+                        }
+                    _apply_haptics_now(sent_targets, obs_for_haptics)
             elif not was_intervening:
+                if contact_haptics is not None:
+                    _clear_active_haptics(full_reset=False)
+                    obs_passive = (
+                        online_env.get_pre_step_raw_observation()
+                        if hasattr(online_env, "get_pre_step_raw_observation")
+                        else pre_step_raw_obs
+                    )
+                    if isinstance(obs_passive, dict) and hasattr(contact_haptics, "observe_passive"):
+                        contact_haptics.observe_passive(obs_passive)
                 # Skipped on the release tick: key 5 already re-torqued the leader holding its own
                 # pose, and the follower can sit past the per-step ceiling. Subsequent ticks slew
                 # leader_shadow_target smoothly onto the follower without blocking policy execution.
@@ -1864,8 +2145,9 @@ def rtc_env_worker(
                     obs_log.update({key: float(val) for key, val in raw.items() if key.endswith(".torque")})
                 act_np = executed_action.detach().float().cpu().numpy().reshape(-1)[:action_dim]
                 act_log = {name: float(v) for name, v in zip(_JOINT_ORDER, act_np, strict=False)}
+                r_step = shared_state.next_rerun_step()
                 with contextlib.suppress(queue.Full):
-                    rerun_queue.put_nowait((interaction_step, interaction_step / cfg.env.fps, obs_log, act_log))
+                    rerun_queue.put_nowait((r_step, r_step / cfg.env.fps, obs_log, act_log))
             _t_rerun_end = time.perf_counter()
 
             if not frozen:
@@ -1915,6 +2197,7 @@ def rtc_env_worker(
                         handover_blend_steps * 1000.0 / max(float(cfg.env.fps), 1.0),
                         action_queue.qsize(),
                     )
+                    _clear_active_haptics()
                 was_intervening = is_intervening
 
             shared_state.update_observation(
@@ -1974,6 +2257,7 @@ def rtc_env_worker(
                             videos.put(raw_obs)
                         raw_obs = online_env.read_raw_observation()
 
+                _clear_active_haptics()
                 _return_to_rest(
                     online_env,
                     teleop_device,
@@ -1984,6 +2268,8 @@ def rtc_env_worker(
                 )
                 leader_torqued = False
                 leader_shadow_target = None
+                if can_preview_idle:
+                    _push_rerun_camera_preview(online_env, cfg, shared_state, rerun_queue)
                 if recorder is not None:
                     recorder.save_episode(episode_success=bool(info_success))
                 if videos is not None:
@@ -2076,6 +2362,10 @@ def rtc_env_worker(
         logger.error("[RTC_ENV] Fatal exception: %s", exc)
         logger.error(traceback.format_exc())
     finally:
+        if contact_haptics is not None and haptics_was_active:
+            with contextlib.suppress(Exception):
+                teleop_device.clear_haptics()
+            haptics_was_active = False
         if shared_state.episode_active:
             try:
                 _return_to_rest(online_env, teleop_device, cfg.env.fps, leader_torqued)
@@ -2377,15 +2667,22 @@ def act_with_policy_rtc_inference(
     torch.backends.cuda.matmul.allow_tf32 = True
 
     rerun_queue = None
+    rerun_thread = None
     if getattr(cfg, "use_rerun", False):
         import rerun as rr
+        from lerobot.utils.visualization_utils import reset_rerun_session_state
+
+        reset_rerun_session_state()
+        os.environ.setdefault("RERUN_FLUSH_NUM_BYTES", "8000")
         # Fresh app id (was "lerobot_inference"): the viewer caches blueprints per app id, and the
         # old id's blueprint predates the teleop-style entity naming (would render black panels).
         if getattr(cfg, "rerun_save", False):
             rr.init("lerobot_rtc_inference", spawn=False)
             rr.save(str(Path(cfg.output_dir) / "rerun.rrd"))
         else:
-            rr.init("lerobot_rtc_inference", spawn=True)
+            memory_limit = os.getenv("LEROBOT_RERUN_MEMORY_LIMIT", "25%")
+            rr.init("lerobot_rtc_inference", spawn=False)
+            rr.spawn(memory_limit=memory_limit)
         rerun_queue = queue.Queue(maxsize=2)
 
     should_init_critic = not bool(getattr(cfg, "skip_critic", False)) and int(getattr(cfg, "episode_logging_freq", 0) or 0) > 0
@@ -2426,6 +2723,7 @@ def act_with_policy_rtc_inference(
 
         shared = RTCSharedState()
         shared.running = not shutdown_event.is_set()
+        shared.wrap_subtasks = bool(getattr(getattr(cfg, "online_rounds", None), "cycle_subtasks", False))
         shared.policy_names = policy_names
         memory_cfg = getattr(cfg.policy, "memory", None)
         history_offsets = _rig_history_offsets(
@@ -2461,12 +2759,13 @@ def act_with_policy_rtc_inference(
         # vocabulary where they match (else -1) for the buffer's subtask_index column.
         subtask_console = make_subtask_console(cfg, trainer, preprocessor, shared)
         if rerun_queue is not None:
-            Thread(
+            rerun_thread = Thread(
                 target=_rerun_log_worker,
                 args=(rerun_queue, shared, subtask_console.home if subtask_console is not None else None),
                 daemon=True,
                 name="rerun_log",
-            ).start()
+            )
+            rerun_thread.start()
         auto_subtasks = getattr(online_env.robot, "subtask_scorer", None)  # sim robot with auto_subtasks: no console keys needed
         if len(policies) > 1 and (subtask_console is None or auto_subtasks is not None):
             raise RuntimeError("inference_alt_checkpoint_path needs the operator console (policy.eval_subtasks) for the o/p keys")
@@ -2596,6 +2895,7 @@ def act_with_policy_rtc_inference(
             env_thread.join(timeout=10.0)
             if env_thread.is_alive():
                 logger.info("[RTC_INFERENCE] Waiting for the env worker (return to rest / episode save)...")
+        _stop_rerun_worker(rerun_queue, rerun_thread)
         _close_robot_hardware(online_env, teleop_device, "RTC_INFERENCE")
         logger.info("[RTC_INFERENCE] Shutdown complete.")
 

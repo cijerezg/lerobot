@@ -57,6 +57,21 @@ BRICK_H = 3 * PLATE_H  # 0.0096 m
 NAMES = ("approach", "contact", "lifted", "at_target", "on_studs", "seated")
 VALUES = (0.10, 0.20, 0.35, 0.60, 0.80, 1.00)
 CURSORS = (0, 0, 1, 2, 3, 4)
+# 2026-12-30 3-step marker rubric (pick -> place -> push in -> next/return home):
+# 'contact' (grasped / hold_settled on table or lifted) transitions pick (+0) -> place (+1);
+# 'on_studs' (released onto target studs) transitions place (+1) -> push in (+2);
+# 'seated' (flush past stud domes & held clear) transitions push in (+2) -> next pick / return home (+3).
+MARKER_CURSORS = (0, 1, 1, 1, 2, 3)
+GRASP_SETTLE_S = 0.18
+
+MARKER_BOARD_CELLS_RC: frozenset[tuple[int, int]] = frozenset({
+    (0, 0), (0, 1), (1, 0),        # orange corner (top-left in wrist)
+    (0, 7), (0, 8),                # black 1x2 (top-middle in wrist)
+    (0, 14), (0, 15), (1, 15),     # white corner (top-right in wrist)
+    (7, 0), (7, 1), (6, 0),        # yellow corner (bottom-left in wrist)
+    (7, 7), (7, 8),                # tan 1x2 (bottom-middle in wrist)
+    (7, 14), (7, 15), (6, 15),     # brown corner (bottom-right in wrist)
+})
 
 LIFT_M = 0.015
 AT_TARGET_XY_M = 0.014
@@ -258,6 +273,14 @@ class LegoPlacement:
         coords = f"{_format_signed_offset(d_ns, inward_ns)}, {_format_signed_offset(d_ew, inward_ew)} from {corner} corner of the green board"
         return f"to {coords}", f"at {coords}"
 
+    @property
+    def steps_per_piece(self) -> int:
+        return 4
+
+    @property
+    def support_check(self) -> tuple[str, tuple[int, int, int, int], int] | None:
+        return None
+
     def subtasks(self) -> tuple[str, str, str, str]:
         """Exact 4-step rubric section 2.1 (2026-12-27) simple-English subtask strings for this piece."""
         loc = f" {self.location}" if self.location else " north of the green board"
@@ -281,16 +304,135 @@ class LegoPlacement:
         )
 
 
+@dataclass(frozen=True)
+class LegoMarkerPlacement:
+    """2026-12-30 Robot-Perspective Marker Rubric placement specification (3 subtasks/piece: pick, place, push in).
+
+    ``rows = (r1, r2)`` in ``0..7`` (``r=0`` top edge in ``wrist`` / far ``+X``, ``r=7`` bottom edge in ``wrist`` / near ``-X``)
+    and ``cols = (c1, c2)`` in ``0..15`` (``c=0`` robot left ``+Y``, ``c=15`` robot right ``-Y``), mapped onto ``lego_board``
+    (placed at ``yaw ~ +93 deg``) via ``(ix, iy) = (c, 7 - r)``.
+    """
+
+    body: str
+    piece: str
+    rows: tuple[int, int]
+    cols: tuple[int, int]
+    pick_where: str
+    place_target: str
+    layer: int = 1
+    on_top_of: str | None = None
+    support_body: str | None = None
+    support_rows: tuple[int, int] | None = None
+    support_cols: tuple[int, int] | None = None
+    extra_supports: tuple[tuple[str, tuple[int, int], tuple[int, int], int], ...] = ()
+    pick_modifier: str | None = None
+
+    @property
+    def span(self) -> tuple[int, int, int, int]:
+        r1, r2 = self.rows
+        c1, c2 = self.cols
+        if not (0 <= r1 <= r2 < BOARD_NY and 0 <= c1 <= c2 < BOARD_NX):
+            raise ValueError(f"Out-of-bounds marker board rows={self.rows}, cols={self.cols} for {self.body}")
+        return (c1, BOARD_NY - 1 - r2, c2, BOARD_NY - 1 - r1)
+
+    @property
+    def open_xy(self) -> None:
+        return None
+
+    @property
+    def location(self) -> str:
+        return self.pick_where
+
+    @property
+    def grasp_side(self) -> str | None:
+        return None if self.is_square else "narrow"
+
+    @property
+    def is_corner(self) -> bool:
+        return "corner" in self.piece
+
+    @property
+    def is_square(self) -> bool:
+        r1, r2 = self.rows
+        c1, c2 = self.cols
+        return not self.is_corner and (r2 - r1) == (c2 - c1)
+
+    @property
+    def grip_mode(self) -> str:
+        return "narrow"
+
+    @property
+    def steps_per_piece(self) -> int:
+        return 3
+
+    @property
+    def support_checks(self) -> tuple[tuple[str, tuple[int, int, int, int], int], ...]:
+        out: list[tuple[str, tuple[int, int, int, int], int]] = []
+        if self.support_body is not None and self.support_rows is not None and self.support_cols is not None:
+            sr1, sr2 = self.support_rows
+            sc1, sc2 = self.support_cols
+            out.append((self.support_body, (sc1, BOARD_NY - 1 - sr2, sc2, BOARD_NY - 1 - sr1), max(1, self.layer - 1)))
+        for sb, (er1, er2), (ec1, ec2), elayer in self.extra_supports:
+            out.append((sb, (ec1, BOARD_NY - 1 - er2, ec2, BOARD_NY - 1 - er1), elayer))
+        return tuple(out)
+
+    def slot_geometry(self) -> tuple[float, float, float, float, float]:
+        """Return ``(slot_x, slot_y, expected_z, slot_yaw_rad, yaw_period_rad)`` in ``lego_board`` local frame."""
+        r1, r2 = self.rows
+        c1, c2 = self.cols
+        if self.layer == 1:
+            occ_rc = {(r, c) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)}
+            overlap = occ_rc & MARKER_BOARD_CELLS_RC
+            if overlap:
+                raise ValueError(f"Layer-1 placement {self.body} at rows={self.rows}, cols={self.cols} overlaps permanent marker {sorted(overlap)}")
+        x1, y1, x2, y2 = self.span
+        sx0, sy0 = board_stud_xy(x1, y1)
+        sx1, sy1 = board_stud_xy(x2, y2)
+        slot_x = 0.5 * (sx0 + sx1)
+        slot_y = 0.5 * (sy0 + sy1)
+        expected_z = BOARD_H + (self.layer - 1) * BRICK_H + BRICK_H / 2.0
+        if self.is_square:
+            yaw_deg = 0.0
+            period = 0.5 * np.pi
+        else:
+            dx = x2 - x1 + 1
+            dy = y2 - y1 + 1
+            yaw_deg = 0.0 if dx > dy else 90.0
+            period = np.pi
+        return (slot_x, slot_y, expected_z, float(np.radians(yaw_deg)), float(period))
+
+    def subtasks(self) -> tuple[str, str, str]:
+        """Exact 3-step 2026-12-30 marker rubric subtask strings (pick, place, push in)."""
+        mod = f"{self.pick_modifier} " if self.pick_modifier else ""
+        return (
+            f"pick {mod}{self.piece} {self.pick_where}",
+            f"place {self.piece} {self.place_target}",
+            f"push in {self.piece}",
+        )
+
+
 class LegoLadder:
     """One LEGO piece's 6-stage placement & stud-seating tracker."""
 
-    def __init__(self, scorer: TaskScorer, spec: LegoPlacement, board_name: str = "lego_board") -> None:
+    def __init__(self, scorer: TaskScorer, spec: LegoPlacement | LegoMarkerPlacement, board_name: str = "lego_board") -> None:
         self.s = scorer
         self.spec = spec
         m = scorer.model
         self.body = m.body(spec.body).id
         self.board = m.body(board_name).id
         self.slot_x, self.slot_y, self.expected_z, self.slot_yaw_rad, self.yaw_period_rad = spec.slot_geometry()
+        self.is_marker_rubric = getattr(spec, "steps_per_piece", 4) == 3
+        sup_list = getattr(spec, "support_checks", ())
+        self._support_infos: list[tuple[int, float, float, float]] = []
+        for sup_name, (sx1, sy1, sx2, sy2), sup_layer in sup_list:
+            sup_id = m.body(sup_name).id
+            p0, p1 = board_stud_xy(sx1, sy1), board_stud_xy(sx2, sy2)
+            self._support_infos.append((
+                sup_id,
+                0.5 * (p0[0] + p1[0]),
+                0.5 * (p0[1] + p1[1]),
+                BOARD_H + (sup_layer - 1) * BRICK_H + BRICK_H / 2.0,
+            ))
         self.reset()
 
     def reset(self) -> None:
@@ -301,6 +443,7 @@ class LegoLadder:
         self.d0: float | None = None
         self.d_slot_at_lift: float | None = None
         self.contacts: deque[bool] = deque(maxlen=CONTACT_WINDOW)
+        self.pinched_since: float | None = None
         self.lifted_ever = False
         self.carried_s = 0.0
         self.last_t: float | None = None
@@ -315,6 +458,21 @@ class LegoLadder:
         self.placed = False
         self.level = 0
         self.raw: dict = {}
+
+    def _support_still_seated(self) -> bool:
+        if not self._support_infos:
+            return True
+        d = self.s.data
+        Rb = d.xmat[self.board].reshape(3, 3)
+        for sup_id, sup_x, sup_y, sup_z in self._support_infos:
+            Rsup = d.xmat[sup_id].reshape(3, 3)
+            rel = Rb.T @ (d.xpos[sup_id] - d.xpos[self.board])
+            xy_err = float(np.hypot(rel[0] - sup_x, rel[1] - sup_y))
+            dz = abs(float(rel[2] - sup_z))
+            upright = float(Rsup[:, 2] @ Rb[:, 2])
+            if not (xy_err <= ON_STUDS_XY_M and dz <= SEAT_TOL_Z_M + 0.0005 and upright > UPRIGHT_SEATED):
+                return False
+        return True
 
     def update(self, *, support_ok: bool = True) -> tuple[dict[str, bool], dict[str, float]]:
         s, d = self.s, self.s.data
@@ -349,6 +507,10 @@ class LegoLadder:
         t = s.t
         dt = 0.0 if self.last_t is None else max(0.0, t - self.last_t)
         self.last_t = t
+        self.pinched_since = None if not pinched else (t if self.pinched_since is None else self.pinched_since)
+        pinch_hold = 0.0 if self.pinched_since is None else (t - self.pinched_since)
+        grasped_or_contact = ((pinched and pinch_hold >= GRASP_SETTLE_S) or lifted) if self.is_marker_rubric else contact
+        support_ok = support_ok and self._support_still_seated()
         if lifted:
             if not self.lifted_ever or self.d_slot_at_lift is None:
                 self.d_slot_at_lift = max(xy_err, 1e-2)
@@ -415,7 +577,7 @@ class LegoLadder:
 
         checks = (
             dist < APPROACH_M or contact,
-            contact,
+            grasped_or_contact,
             lifted,
             at_target,
             on_studs,
@@ -462,16 +624,18 @@ class LegoLadder:
         return pred, prog
 
 
-def lego_board_scorer(placements: tuple[LegoPlacement, ...]) -> type[DenseScorer]:
+def lego_board_scorer(placements: tuple[LegoPlacement | LegoMarkerPlacement, ...]) -> type[DenseScorer]:
     """Build a ``DenseScorer`` class grading exact stud-grid placement, ``push in`` seating, and multi-layer stacking."""
     n = len(placements)
     assert n >= 1
+    steps_per = getattr(placements[0], "steps_per_piece", 4)
+    cursors_table = MARKER_CURSORS if steps_per == 3 else CURSORS
 
     class LegoBoardScorer(DenseScorer):
         STAGES = [
-            (name if n == 1 else f"{p.body}_{name}", round((i + value) / n, 4), 4 * i + cursor)
+            (name if n == 1 else f"{p.body}_{name}", round((i + value) / n, 4), steps_per * i + cursor)
             for i, p in enumerate(placements)
-            for name, value, cursor in zip(NAMES, VALUES, CURSORS, strict=True)
+            for name, value, cursor in zip(NAMES, VALUES, cursors_table, strict=True)
         ]
         PLACEMENTS = placements
 
@@ -538,10 +702,10 @@ def lego_board_scorer(placements: tuple[LegoPlacement, ...]) -> type[DenseScorer
 
         def motion_oracle(self) -> str:
             """Sim motion oracle matching annotation_rubric.md section 3.1 for the active subtask."""
-            if self.cursor >= 4 * n:
+            if self.cursor >= steps_per * n:
                 return "up"
-            piece_idx = min(max(self.cursor // 4, 0), n - 1)
-            phase = self.cursor % 4
+            piece_idx = min(max(self.cursor // steps_per, 0), n - 1)
+            phase = self.cursor % steps_per
             lad = self.ladders[piece_idx]
             d = self.data
             mid = self.midpoint()
@@ -553,14 +717,29 @@ def lego_board_scorer(placements: tuple[LegoPlacement, ...]) -> type[DenseScorer
                 if np.hypot(target[0] - mid[0], target[1] - mid[1]) > 0.03:
                     target[2] = max(target[2] + 0.025, mid[2])
                 return _oracle_motion_from_delta(target - mid)
-            if phase == 1:  # move to target studs
+            if steps_per == 3:
+                if phase == 1:  # place (merged move + stud alignment + release)
+                    target = slot_world.copy()
+                    xy_d = float(np.hypot(target[0] - brick_p[0], target[1] - brick_p[1]))
+                    if xy_d > 0.025:
+                        target[2] += 0.015
+                        return _oracle_motion_from_delta(target - brick_p)
+                    if brick_p[2] > slot_world[2] + 0.006:
+                        return "down"
+                    return "neutral"
+                # phase == 2: push in
+                above_top = slot_world + np.array([0.0, 0.0, BRICK_H * 0.5])
+                if np.hypot(above_top[0] - mid[0], above_top[1] - mid[1]) > 0.018:
+                    return _oracle_motion_from_delta(above_top - mid)
+                return "down" if not lad.geom_seated else "neutral"
+            if phase == 1:  # legacy move to target studs
                 target = slot_world.copy()
                 if np.hypot(target[0] - brick_p[0], target[1] - brick_p[1]) > 0.025:
                     target[2] += 0.015
                 return _oracle_motion_from_delta(target - brick_p)
-            if phase == 2:  # release
+            if phase == 2:  # legacy release
                 return "neutral"
-            # phase == 3: push in
+            # phase == 3: legacy push in
             above_top = slot_world + np.array([0.0, 0.0, BRICK_H * 0.5])
             if np.hypot(above_top[0] - mid[0], above_top[1] - mid[1]) > 0.018:
                 return _oracle_motion_from_delta(above_top - mid)
@@ -684,3 +863,178 @@ def lego_hold_scorer(placement: LegoPlacement) -> type[DenseScorer]:
 
     LegoHoldScorer.__name__ = f"LegoHold_{placement.body}"
     return LegoHoldScorer
+
+
+@dataclass(frozen=True)
+class LegoPushOffSpec:
+    """2026-12-30 ``push <piece> off the green board`` specification (annotation_rubric.md section 2)."""
+
+    body: str
+    piece: str
+    half_extents_xy: tuple[float, float] = (0.0159, 0.0079)
+    supports: tuple[tuple[str, tuple[int, int], tuple[int, int], int], ...] = ()
+    modifier: str | None = None
+
+    def subtasks(self) -> tuple[str, str]:
+        mod = f"{self.modifier} " if self.modifier else ""
+        return (
+            f"push {mod}{self.piece} off the green board",
+            "return home",
+        )
+
+
+PUSH_OFF_NAMES = ("approach", "contact", "pushed", "cleared")
+PUSH_OFF_VALUES = (0.15, 0.35, 0.65, 1.00)
+PUSH_OFF_CURSORS = (0, 0, 0, 1)
+PUSH_OFF_MOVE_M = 0.012
+BOARD_HALF_X_M = 0.5 * (BOARD_NX * PITCH)  # 0.064 m
+BOARD_HALF_Y_M = 0.5 * (BOARD_NY * PITCH)  # 0.032 m
+
+
+def lego_push_off_scorer(spec: LegoPushOffSpec) -> type[DenseScorer]:
+    """Dense staged scorer for ``push <piece> off the green board`` -> ``return home``."""
+
+    class LegoPushOffScorer(DenseScorer):
+        STAGES = list(zip(PUSH_OFF_NAMES, PUSH_OFF_VALUES, PUSH_OFF_CURSORS, strict=True))
+        PUSH_OFF_SPEC = spec
+        PLACEMENTS = ()
+
+        def _setup(self) -> None:
+            m = self.model
+            self.body = m.body(spec.body).id
+            self.board = m.body("lego_board").id
+            self._support_infos: list[tuple[int, float, float, float]] = []
+            for sup_name, (sr1, sr2), (sc1, sc2), sup_layer in spec.supports:
+                sup_id = m.body(sup_name).id
+                p0 = board_stud_xy(sc1, BOARD_NY - 1 - sr2)
+                p1 = board_stud_xy(sc2, BOARD_NY - 1 - sr1)
+                self._support_infos.append((
+                    sup_id,
+                    0.5 * (p0[0] + p1[0]),
+                    0.5 * (p0[1] + p1[1]),
+                    BOARD_H + (sup_layer - 1) * BRICK_H + BRICK_H / 2.0,
+                ))
+
+        def _reset(self) -> None:
+            super()._reset()
+            d = self.data
+            Rb = d.xmat[self.board].reshape(3, 3)
+            self.rel0 = (Rb.T @ (d.xpos[self.body] - d.xpos[self.board]))[:2].copy()
+            self.board_xy0 = d.xpos[self.board][:2].copy()
+            self.d0: float | None = None
+            self.contacts: deque[bool] = deque(maxlen=CONTACT_WINDOW)
+            self.level = 0
+            self.last_t: float | None = None
+            self.last_p: np.ndarray | None = None
+            self.clear_since: float | None = None
+            self.raw: dict = {}
+
+        def _supports_ok(self) -> bool:
+            d = self.data
+            Rb = d.xmat[self.board].reshape(3, 3)
+            for sup_id, sup_x, sup_y, sup_z in self._support_infos:
+                Rsup = d.xmat[sup_id].reshape(3, 3)
+                rel = Rb.T @ (d.xpos[sup_id] - d.xpos[self.board])
+                xy_err = float(np.hypot(rel[0] - sup_x, rel[1] - sup_y))
+                dz = abs(float(rel[2] - sup_z))
+                upright = float(Rsup[:, 2] @ Rb[:, 2])
+                if not (xy_err <= ON_STUDS_XY_M and dz <= SEAT_TOL_Z_M + 0.0005 and upright > UPRIGHT_SEATED):
+                    return False
+            return True
+
+        def _brick_board_clearance_m(self) -> float:
+            """Signed clearance outside ``lego_board`` footprint (> 0 means brick's oriented footprint is completely off the board)."""
+            d = self.data
+            Rb = d.xmat[self.board].reshape(3, 3)
+            Rp = d.xmat[self.body].reshape(3, 3)
+            rel = Rb.T @ (d.xpos[self.body] - d.xpos[self.board])
+            rel_R = Rb.T @ Rp
+            hx_b, hy_b = spec.half_extents_xy
+            ext_x = abs(float(rel_R[0, 0])) * hx_b + abs(float(rel_R[0, 1])) * hy_b
+            ext_y = abs(float(rel_R[1, 0])) * hx_b + abs(float(rel_R[1, 1])) * hy_b
+            clear_x = abs(float(rel[0])) - (BOARD_HALF_X_M + ext_x)
+            clear_y = abs(float(rel[1])) - (BOARD_HALF_Y_M + ext_y)
+            return float(max(clear_x, clear_y))
+
+        def _predicates(self) -> dict[str, bool]:
+            d = self.data
+            p = d.xpos[self.body]
+            mid = self.midpoint()
+            dist = body_surface_distance(self.model, d, self.body, mid)
+            if self.d0 is None:
+                self.d0 = max(dist, 1e-3)
+
+            touching = self.touching(self.body)
+            gripper_touch = bool(touching & self.gripper)
+            self.contacts.append(gripper_touch)
+
+            Rb = d.xmat[self.board].reshape(3, 3)
+            rel = Rb.T @ (p - d.xpos[self.board])
+            moved_m = float(np.hypot(rel[0] - self.rel0[0], rel[1] - self.rel0[1]))
+            clearance_m = self._brick_board_clearance_m()
+
+            t = self.t
+            dt = 0.0 if self.last_t is None else max(0.0, t - self.last_t)
+            self.last_t = t
+            speed = 0.0 if self.last_p is None or dt <= 0 else float(np.linalg.norm(p - self.last_p) / dt)
+            self.last_p = p.copy()
+
+            on_desk = DESK_X[0] < p[0] < DESK_X[1] and DESK_Y[0] < p[1] < DESK_Y[1]
+            on_table_z = float(p[2]) < 0.018
+            sup_ok = self._supports_ok()
+
+            clear_now = sup_ok and on_desk and on_table_z and clearance_m >= 0.001 and not gripper_touch and speed < REST_SPEED
+            self.clear_since = None if not clear_now else (t if self.clear_since is None else self.clear_since)
+            hold = 0.0 if self.clear_since is None else (t - self.clear_since)
+            cleared = clear_now and hold >= HOLD_S
+
+            checks = (
+                dist < APPROACH_M or gripper_touch,
+                gripper_touch,
+                sup_ok and moved_m >= PUSH_OFF_MOVE_M,
+                cleared,
+            )
+            while self.level < len(PUSH_OFF_NAMES) and checks[self.level]:
+                self.level += 1
+            if cleared:
+                self.level = len(PUSH_OFF_NAMES)
+
+            self.frozen = not on_desk or not sup_ok
+            self.progress = dict(
+                approach=1.0 - min(dist / self.d0, 1.0),
+                contact=sum(self.contacts) / CONTACT_WINDOW,
+                pushed=float(np.clip(moved_m / 0.035, 0.0, 1.0)) if sup_ok else 0.0,
+                cleared=0.5 * float(np.clip((clearance_m + 0.025) / 0.026, 0.0, 1.0)) + 0.5 * min(hold / HOLD_S, 1.0),
+            )
+            self.raw = dict(
+                level=self.level,
+                d_finger_surface_m=round(dist, 4),
+                gripper_touch=gripper_touch,
+                moved_mm=round(moved_m * 1e3, 2),
+                board_clearance_mm=round(clearance_m * 1e3, 2),
+                supports_ok=sup_ok,
+                on_desk=on_desk,
+                cleared=cleared,
+            )
+            return {name: (self.level > k) for k, name in enumerate(PUSH_OFF_NAMES)}
+
+        def motion_oracle(self) -> str:
+            if self.cursor >= 1:
+                return "up"
+            if self._brick_board_clearance_m() >= 0.001:
+                return "up"
+            d = self.data
+            mid = self.midpoint()
+            brick_p = d.xpos[self.body]
+            behind = brick_p + np.array([0.020, 0.0, 0.004])
+            if np.hypot(behind[0] - mid[0], behind[1] - mid[1]) > 0.028 and mid[0] < brick_p[0] + 0.005:
+                target = behind.copy()
+                target[2] = max(target[2] + 0.025, mid[2])
+                return _oracle_motion_from_delta(target - mid)
+            return "backward"
+
+        def extra(self) -> dict:
+            return dict(raw=self.raw)
+
+    LegoPushOffScorer.__name__ = f"LegoPushOff_{spec.body}"
+    return LegoPushOffScorer

@@ -732,12 +732,35 @@ def run_offline_training(
 
     online_rounds_cfg = getattr(cfg, "online_rounds", None)
     online_rounds_enabled = bool(online_rounds_cfg is not None and online_rounds_cfg.enabled)
+    should_save_opt_state = bool(getattr(cfg, "save_optimizer_state", False)) or (
+        online_rounds_enabled and bool(getattr(online_rounds_cfg, "save_optimizer_state", True))
+    )
+    keep_only_latest_opt_state = (
+        bool(getattr(online_rounds_cfg, "keep_only_latest_optimizer_state", True))
+        if online_rounds_enabled
+        else bool(getattr(cfg, "keep_only_latest_optimizer_state", True))
+    )
+    explicit_resume_ckpt = getattr(cfg, "resume_from_checkpoint", None)
+    want_resume_last = bool(getattr(cfg, "resume_from_last", False)) or (
+        online_rounds_enabled and bool(getattr(online_rounds_cfg, "resume_from_last", False))
+    )
     resume_ckpt_dir: Path | None = None
-    if online_rounds_enabled and bool(getattr(online_rounds_cfg, "resume_from_last", False)):
+    if explicit_resume_ckpt:
+        cand = Path(explicit_resume_ckpt).expanduser()
+        if cand.name == "pretrained_model":
+            cand = cand.parent
+        if not (cand / "pretrained_model").is_dir():
+            raise FileNotFoundError(
+                f"resume_from_checkpoint={explicit_resume_ckpt!r} does not contain pretrained_model/."
+            )
+        resume_ckpt_dir = cand.resolve()
+        cfg.policy.pretrained_path = resume_ckpt_dir / "pretrained_model"
+        logging.info(f"[RL_OFFLINE] Resuming policy & optimizer state from {resume_ckpt_dir}")
+    elif want_resume_last:
         last_link = Path(cfg.output_dir) / CHECKPOINTS_DIR / "last"
         if not (last_link / "pretrained_model").is_dir():
             raise FileNotFoundError(
-                f"online_rounds.resume_from_last=True, but no saved checkpoint found at {last_link}."
+                f"resume_from_last=True, but no saved checkpoint found at {last_link}."
             )
         resume_ckpt_dir = last_link.resolve()
         cfg.policy.pretrained_path = resume_ckpt_dir / "pretrained_model"
@@ -868,6 +891,7 @@ def run_offline_training(
             resume_ckpt_dir,
             optimizers=optimizers,
             schedulers=schedulers,
+            respect_current_schedule=not online_rounds_enabled,
         )
 
     # Model creation was identically seeded and DDP has now synchronized weights.
@@ -1181,8 +1205,10 @@ def run_offline_training(
     val_freq = int(getattr(cfg, "val_freq", 0) or 0)
     val_on_start = bool(getattr(cfg, "val_on_start", False))
 
-    # Held-out validation loss at log_freq. Only rank 0 owns its packed CPU cache.
+    # Held-out validation loss at val_loss_freq (defaults to log_freq when None). Only rank 0 owns its packed CPU cache.
     val_loss_frames = int(getattr(cfg, "val_loss_frames", 0) or 0)
+    raw_val_loss_freq = getattr(cfg, "val_loss_freq", None)
+    val_loss_freq = int(raw_val_loss_freq) if raw_val_loss_freq is not None else max(1, int(log_freq))
     if hasattr(trainer, "warm_training_policy"):
         trainer.warm_training_policy(
             raw_policy,
@@ -1246,7 +1272,7 @@ def run_offline_training(
                     )
                     ckpt_dir = get_step_checkpoint_dir(Path(cfg.output_dir), offline_steps, optimization_step)
                     trainer.save_training_state(ckpt_dir / TRAINING_STATE_DIR)
-                    if online_rounds_enabled and bool(getattr(online_rounds_cfg, "save_optimizer_state", True)):
+                    if should_save_opt_state:
                         from lerobot.rl.online_rounds import save_online_optimizer_state
 
                         save_online_optimizer_state(
@@ -1255,9 +1281,7 @@ def run_offline_training(
                             optimizers=optimizers,
                             schedulers=schedulers,
                             online_lr_scaled=resumed_online_lr_scaled,
-                            keep_only_latest=bool(
-                                getattr(online_rounds_cfg, "keep_only_latest_optimizer_state", True)
-                            ),
+                            keep_only_latest=keep_only_latest_opt_state,
                         )
                     last_offline_saved_step = optimization_step
             runtime.wait_for_everyone()
@@ -1386,7 +1410,8 @@ def run_offline_training(
         step_hz = 1.0 / (step_time + 1e-9)
 
         # ── Logging ───────────────────────────────────────────────────────────
-        if optimization_step % log_freq == 0:
+        should_eval_val_loss = val_loss_frames > 0 and (optimization_step % val_loss_freq == 0)
+        if (optimization_step % log_freq == 0) or should_eval_val_loss:
             training_infos["offline_buffer_size"] = sum(len(b) for b in offline_buffers)
             if mixture_telemetry is not None and mixture_telemetry.samples:
                 # What the sampler actually produced, not what it was asked for.
@@ -1405,7 +1430,7 @@ def run_offline_training(
             training_infos["Optimization step"] = optimization_step
             training_infos = runtime.reduce_metrics(training_infos)
             runtime.wait_for_everyone()
-            if runtime.is_main_process and val_loss is not None:
+            if should_eval_val_loss and runtime.is_main_process and val_loss is not None:
                 training_infos.update(val_loss(raw_policy))
             runtime.wait_for_everyone()
             if runtime.is_main_process:
@@ -1443,7 +1468,7 @@ def run_offline_training(
                 )
                 ckpt_dir = get_step_checkpoint_dir(Path(cfg.output_dir), offline_steps, optimization_step)
                 trainer.save_training_state(ckpt_dir / TRAINING_STATE_DIR)
-                if online_rounds_enabled and bool(getattr(online_rounds_cfg, "save_optimizer_state", True)):
+                if should_save_opt_state:
                     from lerobot.rl.online_rounds import save_online_optimizer_state
 
                     save_online_optimizer_state(
@@ -1452,9 +1477,7 @@ def run_offline_training(
                         optimizers=optimizers,
                         schedulers=schedulers,
                         online_lr_scaled=resumed_online_lr_scaled,
-                        keep_only_latest=bool(
-                            getattr(online_rounds_cfg, "keep_only_latest_optimizer_state", True)
-                        ),
+                        keep_only_latest=keep_only_latest_opt_state,
                     )
                 last_offline_saved_step = optimization_step
                 gc.collect()

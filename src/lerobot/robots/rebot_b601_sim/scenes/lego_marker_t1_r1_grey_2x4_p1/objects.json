@@ -1,0 +1,260 @@
+{
+ "layout": "lego_marker_t1_r1_grey_2x4_p1",
+ "tier": "lego_marker_t1",
+ "task": "build on the green board",
+ "eval_subtasks": [
+  "pick grey 2x4 by the yellow marker",
+  "place grey 2x4 3 down and 2 left from the white marker",
+  "push in grey 2x4",
+  "return home"
+ ],
+ "note": "Tier 1 (Round 1 piece 3): grey 2x4 by yellow marker -> 3 down and 2 left from white marker (r=3..6, c=12..13)",
+ "generator": "scripts/sim_builders/lego/build_lego_marker_layouts.py",
+ "board": {
+  "xy": [
+   0.4109,
+   0.0141
+  ],
+  "yaw_deg": 93.05
+ },
+ "pre_seated": [],
+ "board_loose": [],
+ "objects": {
+  "lego_board": {
+   "xy": [
+    0.4109,
+    0.0141
+   ],
+   "z": 0.0005
+  },
+  "lego_grey_2x4": {
+   "xy": [
+    0.356,
+    0.116
+   ],
+   "z": 0.0053
+  },
+  "lego_dist_white_2x2": {
+   "xy": [
+    0.438,
+    0.122
+   ],
+   "z": 0.0053
+  },
+  "lego_dist_tan_2x4": {
+   "xy": [
+    0.344,
+    -0.086
+   ],
+   "z": 0.0053
+  }
+ },
+ "placements": [
+  {
+   "body": "lego_grey_2x4",
+   "piece": "grey 2x4",
+   "rows": [
+    3,
+    6
+   ],
+   "cols": [
+    12,
+    13
+   ],
+   "span": [
+    12,
+    1,
+    13,
+    4
+   ],
+   "layer": 1,
+   "pick_where": "by the yellow marker",
+   "place_target": "3 down and 2 left from the white marker",
+   "on_top_of": null,
+   "support_body": null
+  }
+ ],
+ "checks": {
+  "max_initial_penetration_mm": 0.0,
+  "settle": {
+   "moved_mm": {
+    "lego_board": 0.53,
+    "lego_grey_2x4": 0.51,
+    "lego_dist_white_2x2": 0.51,
+    "lego_dist_tan_2x4": 0.51
+   },
+   "max_moved_mm": 0.53,
+   "contact_dist_mm": {
+    "lego_board": -0.35,
+    "lego_grey_2x4": -0.34,
+    "lego_dist_white_2x2": -0.34,
+    "lego_dist_tan_2x4": -0.34
+   },
+   "worst_contact_dist_mm": -0.35
+  },
+  "scripted_moves": [
+   {
+    "body": "lego_grey_2x4",
+    "piece": "grey 2x4",
+    "span": [
+     12,
+     1,
+     13,
+     4
+    ],
+    "layer": 1,
+    "lift_mm": 68.2,
+    "hold_force_N": 10.0,
+    "rel_mm": [
+     -39.97,
+     8.38,
+     8.0
+    ],
+    "goal_mm": [
+     -40.0,
+     8.0,
+     8.0
+    ],
+    "seat_z_mm": -0.0,
+    "grid_err_mm": 0.38,
+    "board_moved_mm": 0.0
+   }
+  ],
+  "visited_cursors": [
+   0,
+   1,
+   2,
+   3
+  ],
+  "scorer": {
+   "reward": 1.0,
+   "cursor": 3,
+   "events": [
+    {
+     "t": 2.47,
+     "cursor": 0,
+     "stage": "approach",
+     "reward": 0.1,
+     "why": "reached approach"
+    },
+    {
+     "t": 3.04,
+     "cursor": 0,
+     "stage": "contact",
+     "reward": 0.2,
+     "why": "reached contact"
+    },
+    {
+     "t": 3.04,
+     "cursor": 1,
+     "stage": "contact",
+     "reward": 0.2,
+     "why": "stage contact"
+    },
+    {
+     "t": 3.78,
+     "cursor": 1,
+     "stage": "lifted",
+     "reward": 0.35,
+     "why": "reached lifted"
+    },
+    {
+     "t": 5.45,
+     "cursor": 1,
+     "stage": "at_target",
+     "reward": 0.6,
+     "why": "reached at_target"
+    },
+    {
+     "t": 8.18,
+     "cursor": 1,
+     "stage": "on_studs",
+     "reward": 0.8,
+     "why": "reached on_studs"
+    },
+    {
+     "t": 8.18,
+     "cursor": 2,
+     "stage": "on_studs",
+     "reward": 0.8,
+     "why": "stage on_studs"
+    },
+    {
+     "t": 8.68,
+     "cursor": 2,
+     "stage": "seated",
+     "reward": 1.0,
+     "why": "reached seated"
+    },
+    {
+     "t": 8.68,
+     "cursor": 3,
+     "stage": "seated",
+     "reward": 1.0,
+     "why": "stage seated"
+    }
+   ],
+   "carried_time_s": 3.27,
+   "drop": null,
+   "drops": 0,
+   "raw": {
+    "level": 6,
+    "d_finger_surface_m": 0.0993,
+    "contact": false,
+    "pinched": false,
+    "lift_m": 0.0032,
+    "xy_err_mm": 0.38,
+    "seat_dz_mm": -0.0,
+    "yaw_err_deg": 0.2,
+    "upright": 1.0,
+    "on_studs": true,
+    "currently_seated": true,
+    "carried_time_s": 3.27,
+    "drops": 0,
+    "drop": null,
+    "off_desk": false,
+    "board_moved_m": 0.0,
+    "displaced_m": 0.1504
+   }
+  },
+  "rl": {
+   "ret": 4.859,
+   "return_per_obj": 4.859,
+   "rate_per_s": 0.4413,
+   "time": 0.0,
+   "reach": -0.7786,
+   "bonus": 5.6376,
+   "contact": 0.87,
+   "lift": 1.5283,
+   "move": 1.2393,
+   "place": 2.0,
+   "progress": 4.859,
+   "progress_per_obj": 4.859,
+   "cost": -0.7786,
+   "cost_per_s": -0.0707,
+   "torque": 0.0,
+   "table": 0.0,
+   "drop": 0.0,
+   "potential0": 0.0397,
+   "end_potential": 2.1,
+   "peak_potential": 2.1,
+   "n_objects": 1,
+   "placed": 1,
+   "placed_fraction": 1.0,
+   "drops": 0,
+   "off_desk": false,
+   "seconds": 11.01,
+   "min_d_tip_cm": 0.25,
+   "mean_d_tip_cm": 3.69,
+   "end_d_tip_cm": 2.92,
+   "contact_s": 5.47,
+   "lifted_s": 3.73,
+   "max_lift_cm": 6.92,
+   "min_d_goal_cm": 0.0,
+   "max_table_n": 0.0,
+   "table_contact_s": 0,
+   "max_torque_x_threshold": 0.54,
+   "success": true
+  }
+ }
+}

@@ -48,6 +48,7 @@ import pandas as pd
 
 from lerobot.annotation.paths import WORKSPACE
 from lerobot.annotation.rebot.build_root import build as build_annotated_rebot_root
+from lerobot.annotation.rebot.jump_scan import scan_episode_policy_jumps
 from lerobot.annotation.rebot.validate_window_labels import validate_window
 from lerobot.rl.online_annotation import RoundAnnotationResult, _runs_from_bool
 from lerobot.rl.online_recorder import LABELS_FILE
@@ -218,6 +219,20 @@ def prepare_llm_work_dir(
         w_dir.mkdir(parents=True, exist_ok=True)
         (w_dir / "operator_hints.json").write_text(json.dumps(hints, indent=2))
         np.save(w_dir / "human_intervention_mask.npy", is_int)
+        w_meta = windows[win_name]
+        cands = scan_episode_policy_jumps(
+            raw_root,
+            int(w_meta["episode"]),
+            max_frames=int(w_meta["end"]),
+            out_dir=w_dir,
+        )
+        if cands:
+            logger.info(
+                "[ONLINE_LLM_ANNOT] jump_scan flagged %d policy jump/oscillation candidate(s) in %s: %s",
+                len(cands),
+                win_name,
+                [(c["id"], c["start"], c["end"], c["joints"]) for c in cands],
+            )
 
     return windows
 
@@ -258,8 +273,9 @@ def _build_agy_window_prompt(
         f"Mandatory steps:\n"
         f"1. Read `lerobot/src/lerobot/annotation/rebot/WINDOW_BRIEF.md` and "
         f"`lerobot/src/lerobot/annotation/rubrics/annotation_rubric.md`.\n"
-        f"2. Read `{win_dir}/window.json`, `{win_dir}/operator_hints.json`, all `{win_dir}/signals_*.png`, "
-        f"all `{win_dir}/sheet_*.jpg`, and all `{win_dir}/events/event_*.jpg`.\n"
+        f"2. Read `{win_dir}/window.json`, `{win_dir}/operator_hints.json`, `{win_dir}/jump_candidates.json`, "
+        f"all `{win_dir}/jumps/jump_*.png` (if any), all `{win_dir}/signals_*.png`, all `{win_dir}/sheet_*.jpg`, "
+        f"and all `{win_dir}/events/event_*.jpg`.\n"
         f"3. Render dense `--step 3` sheets whenever needed around grasps, releases, adjustments, pushes, and "
         f"policy->human takeover transitions to verify true `wrist` marker color (`orange` vs `yellow`, `white` vs `brown` "
         f"— remember `top` is rotated 180 deg relative to `wrist`!), brick orientation, stud offset, and seating:\n"
@@ -279,12 +295,21 @@ def _build_agy_window_prompt(
         f"`ejected`, `slip`, `drop`, `knock`, `other`) if it missed a grasp, fumbled, released crooked, twisted a brick, "
         f"or drifted off-target/stalled so badly that the human had to grab the leader arm to rescue it (mark the "
         f"pre-takeover policy failure span `[drift_start, takeover_frame]` in `mistakes`).\n"
-        f"6. Write ONLY `{win_dir}/labels.json` (plus any scratch `{win_dir}/segments.json` or `{win_dir}/fine/` sheets) "
+        f"6. CUT OUT POLICY JUMPING / OSCILLATION BEHAVIORS (`\"cuts\"` in `labels.json`):\n"
+        f"   - Review every candidate in `{win_dir}/jump_candidates.json` and its zoomed `q`-vs-`action` plot "
+        f"`{win_dir}/jumps/jump_*.png` alongside the video frames (plus any other jerky autonomous policy stretch).\n"
+        f"   - Whenever the autonomous policy exhibits back-and-forth joint oscillation, sawtooth chunking jitter "
+        f"(e.g. `wrist_roll` / `shoulder_pan` bouncing back and forth), or abrupt non-productive jumps, add "
+        f"`{{\"start\": <int>, \"end\": <int>, \"reason\": \"...\"}}` to a top-level `\"cuts\"` list in `{win_dir}/labels.json` "
+        f"(merge overlapping cuts; `segments` must still tile `[{start_f}, {end_f})` continuously — the assembler "
+        f"removes `\"cuts\"` automatically so those behaviors are NEVER reinforced in training). Only omit a candidate "
+        f"from `\"cuts\"` if the video clearly shows purposeful physical task motion (e.g. intentional vertical `push in` taps).\n"
+        f"7. Write ONLY `{win_dir}/labels.json` (plus any scratch `{win_dir}/segments.json` or `{win_dir}/fine/` sheets) "
         f"and run:\n"
         f"   `PYTHONPATH=lerobot/src ./.venv/bin/python -m lerobot.annotation.rebot.validate_window_labels {win_dir}`\n"
         f"   until it exits 0 printing `OK {win_name}`."
         f"{retry_block}{feedback_block}\n"
-        f"Reply concisely with the segment table and any mistakes found."
+        f"Reply concisely with the segment table, any mistakes, and which jump candidates were cut vs kept."
     )
 
 
@@ -479,6 +504,31 @@ def parse_cut_spans_spec(spec: str, default_win: str, win_lengths: dict[str, int
     return out
 
 
+def _collect_effective_cuts(
+    work_dir: Path,
+    windows: dict[str, dict[str, Any]],
+    manual_cuts: dict[str, list[tuple[int, int]]] | None,
+    *,
+    include_llm_cuts: bool = True,
+) -> dict[str, list[tuple[int, int]]]:
+    """Combine LLM-approved ``labels.json['cuts']`` with any interactive operator ``c <a-b>`` cutouts."""
+    out: dict[str, list[tuple[int, int]]] = {}
+    if include_llm_cuts:
+        for win_name in sorted(windows.keys()):
+            l_path = work_dir / win_name / "labels.json"
+            if not l_path.is_file():
+                continue
+            doc = json.loads(l_path.read_text())
+            for c in doc.get("cuts", []) or []:
+                if isinstance(c, dict) and isinstance(c.get("start"), int) and isinstance(c.get("end"), int):
+                    if c["start"] < c["end"]:
+                        out.setdefault(win_name, []).append((int(c["start"]), int(c["end"])))
+    if manual_cuts:
+        for win_name, spans in manual_cuts.items():
+            out.setdefault(win_name, []).extend(spans)
+    return out
+
+
 def assemble_and_build_llm_round(
     raw_root: Path,
     work_dir: Path,
@@ -486,6 +536,7 @@ def assemble_and_build_llm_round(
     *,
     cfg,
     cuts_by_window: dict[str, list[tuple[int, int]]] | None = None,
+    include_llm_cuts: bool = True,
 ) -> RoundAnnotationResult:
     """Run ``window_assemble`` (+ optional ``window_render``) and build ``annotated_root``."""
     rounds_cfg = cfg.online_rounds
@@ -534,7 +585,7 @@ def assemble_and_build_llm_round(
     subtasks_seen: set[str] = set()
 
     has_motion = {"fb", "lr", "ud", "motion"} <= set(frames.columns)
-    cuts_map = cuts_by_window or {}
+    cuts_map = _collect_effective_cuts(work_dir, windows, cuts_by_window, include_llm_cuts=include_llm_cuts)
     new_ep_idx = 0
 
     for win_name in sorted(windows.keys()):
@@ -864,8 +915,24 @@ def _print_llm_review_banner(
         print("\nMistakes flagged:")
         for m in mistakes_list:
             print(f"  - [{m['window']} {m['start']}..{m['event_frame']}] {m['type']}: {m.get('note', '')}")
+    for jc_path in sorted(work_dir.glob("*/jump_candidates.json")):
+        jc_doc = json.loads(jc_path.read_text())
+        cands = jc_doc.get("candidates", [])
+        if cands:
+            print(f"\nDeterministic jump_scan candidates ({jc_path.parent.name}):")
+            for c in cands:
+                print(
+                    f"  - {c['id']} [{c['start']}..{c['end']}) ({c['duration_s']}s) "
+                    f"joints={c['joints']} revs={c['reversals_2deg']} waste={c['wasted_travel_deg']}"
+                )
+    for lf in label_files:
+        ldoc = json.loads(lf.read_text())
+        if ldoc.get("cuts"):
+            print(f"\nLLM-approved cutouts in {lf.parent.name}/labels.json (removed from training):")
+            for c in ldoc["cuts"]:
+                print(f"  - [{c['start']}..{c['end']}): {c.get('reason', '')}")
     if cuts_by_window:
-        print(f"\nActive frame cutouts: {cuts_by_window}")
+        print(f"\nExtra manual frame cutouts: {cuts_by_window}")
     print(
         f"\nFrames kept: {result.num_frames_kept} ({result.num_episodes_kept} ep) | "
         f"high={result.num_high_quality_frames} | mistake={result.num_mistake_frames} | "
@@ -919,12 +986,14 @@ def annotate_online_round_with_llm(
         run_agy_on_window(work_dir / win_name, win_meta, cfg=cfg)
 
     cuts_by_window: dict[str, list[tuple[int, int]]] = {}
+    include_llm_cuts = True
     result = assemble_and_build_llm_round(
         raw_root_p,
         work_dir,
         Path(annotated_root).resolve(),
         cfg=cfg,
         cuts_by_window=cuts_by_window,
+        include_llm_cuts=include_llm_cuts,
     )
 
     if not bool(getattr(cfg.online_rounds, "llm_pause_for_review", True)):
@@ -1010,13 +1079,14 @@ def annotate_online_round_with_llm(
             spec = raw_choice[2:].strip()
             if spec.lower() == "reset":
                 cuts_by_window = {}
+                include_llm_cuts = False
             else:
                 try:
                     parsed = parse_cut_spans_spec(spec, default_win, win_lengths)
                     for w_k, spans in parsed.items():
                         cuts_by_window.setdefault(w_k, []).extend(spans)
                 except ValueError as exc:
-                    print(f"[CUT ERROR] {exc} (use 'c reset' to clear cuts)")
+                    print(f"[CUT ERROR] {exc} (use 'c reset' to clear all LLM + manual cuts)")
                     continue
             result = assemble_and_build_llm_round(
                 raw_root_p,
@@ -1024,6 +1094,7 @@ def annotate_online_round_with_llm(
                 Path(annotated_root).resolve(),
                 cfg=cfg,
                 cuts_by_window=cuts_by_window,
+                include_llm_cuts=include_llm_cuts,
             )
             continue
 

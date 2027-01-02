@@ -66,23 +66,61 @@ BOARD_REGION_INSET = 0.004
 BOARD_REGION_H = 0.035                  # covers up to 3 stacked brick layers
 CORNER_CELLS: frozenset[tuple[int, int]] = frozenset({(0, 0), (1, 0), (0, 1)})
 
+# 2026-12-30 6-marker 8x16 green board (annotation_rubric.md section 2.1):
+# In wrist/robot perspective (r in 0..7 from far +X to near -X; c in 0..15 from robot left +Y to right -Y),
+# mapped onto lego_board at yaw ~ +93 deg via (ix, iy) = (c, 7 - r):
+MARKER_SPECS_RC: tuple[tuple[str, str, tuple[tuple[int, int], ...]], ...] = (
+    ("orange", "marker_orange", ((0, 0), (0, 1), (1, 0))),
+    ("black",  "marker_black",  ((0, 7), (0, 8))),
+    ("white",  "marker_white",  ((0, 14), (0, 15), (1, 15))),
+    ("yellow", "marker_yellow", ((7, 0), (7, 1), (6, 0))),
+    ("tan",    "marker_tan",    ((7, 7), (7, 8))),
+    ("brown",  "marker_brown",  ((7, 14), (7, 15), (6, 15))),
+)
+
+
+def rc_to_stud(r: int, c: int) -> tuple[int, int]:
+    """Convert 2026-12-30 wrist-perspective (row r in 0..7, col c in 0..15) to lego_board (ix, iy)."""
+    if not (0 <= r < BOARD_NY and 0 <= c < BOARD_NX):
+        raise ValueError(f"(r={r}, c={c}) out of bounds for 8x16 green board")
+    return (c, BOARD_NY - 1 - r)
+
+
+def rc_span_to_board_span(r1: int, r2: int, c1: int, c2: int) -> tuple[int, int, int, int]:
+    """Convert wrist-perspective inclusive span (r1..r2, c1..c2) to lego_board (x1, y1, x2, y2)."""
+    if not (0 <= r1 <= r2 < BOARD_NY and 0 <= c1 <= c2 < BOARD_NX):
+        raise ValueError(f"Invalid (r1..r2, c1..c2) = ({r1}..{r2}, {c1}..{c2}) on 8x16 board")
+    return (c1, BOARD_NY - 1 - r2, c2, BOARD_NY - 1 - r1)
+
+
+MARKER_CELLS: frozenset[tuple[int, int]] = frozenset(
+    rc_to_stud(r, c) for _, _, cells in MARKER_SPECS_RC for r, c in cells
+)
+
 # Target slot box half-extents for StepReward (brick centre must be within +-3.2 mm xy and +-0.9 mm z of seated pose)
 TARGET_SLOT_XY_TOL = 0.0032
 TARGET_SLOT_Z_TOL = 0.0009
 
-# Calibrated LEGO colours sampled from 2026-12-13 lego-v1 top & wrist frames
+# Calibrated LEGO colours sampled from 2026-12-13..2026-12-31 top & wrist frames
 COLORS: dict[str, str] = {
-    "white":         "0.95 0.95 0.94 1",
-    "board_green":   "0.02 0.42 0.20 1",
+    "white":         "0.94 0.95 0.95 1",
+    "board_green":   "0.01 0.41 0.21 1",
     "yellow_corner": "0.92 0.80 0.28 1",
+    "marker_orange": "0.94 0.44 0.14 1",
+    "marker_black":  "0.06 0.07 0.07 1",
+    "marker_white":  "0.93 0.94 0.94 1",
+    "marker_yellow": "0.93 0.84 0.36 1",
+    "marker_tan":    "0.73 0.73 0.60 1",
+    "marker_brown":  "0.58 0.35 0.21 1",
+    "black":         "0.06 0.07 0.07 1",
     "light_blue":    "0.46 0.74 0.90 1",
-    "green":         "0.04 0.62 0.30 1",
-    "dark_brown":    "0.26 0.12 0.06 1",
-    "brown":         "0.56 0.33 0.21 1",
-    "grey":          "0.52 0.56 0.60 1",
-    "tan":           "0.78 0.74 0.58 1",
-    "orange":        "0.92 0.56 0.12 1",
-    "yellow":        "0.95 0.80 0.14 1",
+    "green":         "0.02 0.61 0.30 1",
+    "dark_brown":    "0.22 0.12 0.06 1",
+    "brown":         "0.58 0.35 0.21 1",
+    "grey":          "0.48 0.56 0.61 1",
+    "tan":           "0.73 0.73 0.59 1",
+    "orange":        "0.94 0.46 0.14 1",
+    "yellow":        "0.93 0.83 0.32 1",
     "red":           "0.82 0.12 0.10 1",
 }
 
@@ -94,6 +132,7 @@ PIECE_COLORS: tuple[str, ...] = (
     "white",
     "green",
     "brown",
+    "black",
     "grey",
     "tan",
     "red",
@@ -151,12 +190,15 @@ def _brick_mass(n_studs: int, plates: int) -> float:
 
 
 def parse_piece_name(name: str) -> tuple[str, str, str] | None:
-    """Parse ``lego_<color>_<shape>[_<k>]`` (target) or ``lego_dist_<color>_<shape>[_<k>]`` (distractor)."""
+    """Parse ``lego_<color>_<shape>[_<k>]`` (target), ``lego_base_<color>_<shape>[_<k>]`` (pre-seated support),
+    or ``lego_dist_<color>_<shape>[_<k>]`` (distractor)."""
     if name == "lego_board":
         return None
     base = re.sub(r"_\d+$", "", name)
     if base.startswith("lego_dist_"):
         kind, rest = "dist", base[len("lego_dist_"):]
+    elif base.startswith("lego_base_"):
+        kind, rest = "base", base[len("lego_base_"):]
     elif base.startswith("lego_"):
         kind, rest = "target", base[len("lego_"):]
     else:
@@ -228,6 +270,7 @@ def span_slot(
     *,
     open_xy: tuple[int, int] | None = None,
     layer: int = 1,
+    marker_board: bool = False,
 ) -> tuple[float, float, float, float]:
     """Convert rubric target coordinates ``(x1, y1)-(x2, y2)`` (+ optional ``open (xo, yo)`` and ``layer >= 1``)
     into board-local ``(slot_x, slot_y, expected_z, slot_yaw_deg)``.
@@ -264,8 +307,9 @@ def span_slot(
             raise ValueError(f"Non-corner shape {shape!r} must not specify open_xy")
         slot_yaw_deg = 0.0 if (nx == ny or dx == nx) else 90.0
 
-    if layer == 1 and (occupied & CORNER_CELLS):
-        raise ValueError(f"Layer-1 span ({x1}, {y1})-({x2}, {y2}) overlaps glued yellow corner {sorted(occupied & CORNER_CELLS)}")
+    blocked = MARKER_CELLS if marker_board else CORNER_CELLS
+    if layer == 1 and (occupied & blocked):
+        raise ValueError(f"Layer-1 span ({x1}, {y1})-({x2}, {y2}) overlaps permanent board marker {sorted(occupied & blocked)}")
 
     sx0, sy0 = board_stud_xy(x1, y1)
     sx1, sy1 = board_stud_xy(x2, y2)
@@ -278,8 +322,10 @@ def span_slot(
 def lego_board_body(
     name: str = "lego_board",
     target_markers: list[tuple[str, float, float, float]] | tuple[tuple[str, float, float, float], ...] = (),
+    *,
+    marker_board: bool = False,
 ) -> str:
-    """8x16 green LEGO baseplate with colliding stud domes, yellow L-corner at (0,0)-(1,0)/(0,1), and target slot markers."""
+    """8x16 green LEGO baseplate with colliding stud domes, permanent corner/edge markers, and target slot boxes."""
     hx, hy, hz = BOARD_X / 2.0, BOARD_Y / 2.0, BOARD_H / 2.0
     rgba = COLORS["board_green"]
     geoms = [
@@ -288,9 +334,10 @@ def lego_board_body(
     ]
     stud_vis_z = BOARD_H + STUD_H / 2.0
     stud_col_z = BOARD_H + 0.00005  # dome top at BOARD_H + 1.90 mm
+    blocked = MARKER_CELLS if marker_board else CORNER_CELLS
     for ix in range(BOARD_NX):
         for iy in range(BOARD_NY):
-            if (ix, iy) in CORNER_CELLS:
+            if (ix, iy) in blocked:
                 continue
             sx, sy = board_stud_xy(ix, iy)
             geoms.append(
@@ -301,36 +348,79 @@ def lego_board_body(
                 f'pos="{_v(sx, sy, stud_col_z)}" mass="0.00001" {COL_STUD}'
             )
 
-    # Glued yellow 2x2 L-corner marker on (0, 0), (1, 0), (0, 1) -> (+X_local, +Y_local) corner
-    yc = COLORS["yellow_corner"]
     cy_z = BOARD_H + PLATE_H / 2.0
-    s00x, s00y = board_stud_xy(0, 0)
-    s10x, s10y = board_stud_xy(1, 0)
-    s01x, s01y = board_stud_xy(0, 1)
-    # Leg 1 covers (0, 0) and (1, 0)
-    leg1_sz = (PITCH - CLEARANCE / 2, PITCH / 2 - CLEARANCE / 2, PLATE_H / 2)
-    leg1_pos = (0.5 * (s00x + s10x), s00y, cy_z)
-    geoms.append(
-        f'name="{name}_yellow_leg1" type="box" size="{_v(*leg1_sz)}" pos="{_v(*leg1_pos)}" '
-        f'mass="0.0004" rgba="{yc}" {BOARD_SOLID}'
-    )
-    # Leg 2 covers (0, 1)
-    leg2_sz = (PITCH / 2 - CLEARANCE / 2, PITCH / 2 - CLEARANCE / 2, PLATE_H / 2)
-    leg2_pos = (s01x, s01y, cy_z)
-    geoms.append(
-        f'name="{name}_yellow_leg2" type="box" size="{_v(*leg2_sz)}" pos="{_v(*leg2_pos)}" '
-        f'mass="0.0002" rgba="{yc}" {BOARD_SOLID}'
-    )
-    for ix, iy in sorted(CORNER_CELLS):
-        sx, sy = board_stud_xy(ix, iy)
+    if marker_board:
+        # 2026-12-30 6-marker board: 4 corners (orange, white, yellow, brown) + 2 center 1x2s (black, tan)
+        col_inset = 0.00028  # slight edge bevel on glued 3.2 mm marker plates so adjacent bricks slide smoothly into corner notches
+        vis_inset = CLEARANCE / 2.0
+        for mtag, ckey, rc_cells in MARKER_SPECS_RC:
+            mc = COLORS[ckey]
+            studs_ij = [rc_to_stud(r, c) for r, c in rc_cells]
+            # Group horizontal 2-stud bar (first two cells share row r -> share iy) + optional 3rd corner-leg stud
+            (ix0, iy0), (ix1, iy1) = studs_ij[0], studs_ij[1]
+            s0x, s0y = board_stud_xy(ix0, iy0)
+            s1x, s1y = board_stud_xy(ix1, iy1)
+            bar_pos = (0.5 * (s0x + s1x), 0.5 * (s0y + s1y), cy_z)
+            bar_col_sz = (PITCH - col_inset, PITCH / 2.0 - col_inset, PLATE_H / 2.0)
+            bar_vis_sz = (PITCH - vis_inset, PITCH / 2.0 - vis_inset, PLATE_H / 2.0)
+            geoms.append(
+                f'name="{name}_mk_{mtag}_bar" type="box" size="{_v(*bar_col_sz)}" pos="{_v(*bar_pos)}" '
+                f'mass="0.0004" group="3" contype="1" conaffinity="1" friction="1.25 0.010 0.0003" {CONTACT}'
+            )
+            geoms.append(
+                f'type="box" size="{_v(*bar_vis_sz)}" pos="{_v(*bar_pos)}" rgba="{mc}" {VIS}'
+            )
+            if len(studs_ij) == 3:
+                ix2, iy2 = studs_ij[2]
+                s2x, s2y = board_stud_xy(ix2, iy2)
+                leg_pos = (s2x, s2y, cy_z)
+                leg_col_sz = (PITCH / 2.0 - col_inset, PITCH / 2.0 - col_inset, PLATE_H / 2.0)
+                leg_vis_sz = (PITCH / 2.0 - vis_inset, PITCH / 2.0 - vis_inset, PLATE_H / 2.0)
+                geoms.append(
+                    f'name="{name}_mk_{mtag}_leg" type="box" size="{_v(*leg_col_sz)}" pos="{_v(*leg_pos)}" '
+                    f'mass="0.0002" group="3" contype="1" conaffinity="1" friction="1.25 0.010 0.0003" {CONTACT}'
+                )
+                geoms.append(
+                    f'type="box" size="{_v(*leg_vis_sz)}" pos="{_v(*leg_pos)}" rgba="{mc}" {VIS}'
+                )
+            for ix, iy in studs_ij:
+                sx, sy = board_stud_xy(ix, iy)
+                geoms.append(
+                    f'type="cylinder" size="{_v(STUD_R, STUD_H / 2.0)}" '
+                    f'pos="{_v(sx, sy, BOARD_H + PLATE_H + STUD_H / 2.0)}" rgba="{mc}" {VIS}'
+                )
+                geoms.append(
+                    f'name="{name}_stud_{ix}_{iy}" type="sphere" size="{STUD_COL_R:.5f}" '
+                    f'pos="{_v(sx, sy, BOARD_H + PLATE_H + 0.00005)}" mass="0.00001" {COL_STUD}'
+                )
+    else:
+        # Legacy 1-marker board: glued yellow 2x2 L-corner marker on (0, 0), (1, 0), (0, 1) -> (+X_local, +Y_local) corner
+        yc = COLORS["yellow_corner"]
+        s00x, s00y = board_stud_xy(0, 0)
+        s10x, s10y = board_stud_xy(1, 0)
+        s01x, s01y = board_stud_xy(0, 1)
+        leg1_sz = (PITCH - CLEARANCE / 2, PITCH / 2 - CLEARANCE / 2, PLATE_H / 2)
+        leg1_pos = (0.5 * (s00x + s10x), s00y, cy_z)
         geoms.append(
-            f'type="cylinder" size="{_v(STUD_R, STUD_H / 2.0)}" '
-            f'pos="{_v(sx, sy, BOARD_H + PLATE_H + STUD_H / 2.0)}" rgba="{yc}" {VIS}'
+            f'name="{name}_yellow_leg1" type="box" size="{_v(*leg1_sz)}" pos="{_v(*leg1_pos)}" '
+            f'mass="0.0004" rgba="{yc}" {BOARD_SOLID}'
         )
+        leg2_sz = (PITCH / 2 - CLEARANCE / 2, PITCH / 2 - CLEARANCE / 2, PLATE_H / 2)
+        leg2_pos = (s01x, s01y, cy_z)
         geoms.append(
-            f'name="{name}_stud_{ix}_{iy}" type="sphere" size="{STUD_COL_R:.5f}" '
-            f'pos="{_v(sx, sy, BOARD_H + PLATE_H + 0.00005)}" mass="0.00001" {COL_STUD}'
+            f'name="{name}_yellow_leg2" type="box" size="{_v(*leg2_sz)}" pos="{_v(*leg2_pos)}" '
+            f'mass="0.0002" rgba="{yc}" {BOARD_SOLID}'
         )
+        for ix, iy in sorted(CORNER_CELLS):
+            sx, sy = board_stud_xy(ix, iy)
+            geoms.append(
+                f'type="cylinder" size="{_v(STUD_R, STUD_H / 2.0)}" '
+                f'pos="{_v(sx, sy, BOARD_H + PLATE_H + STUD_H / 2.0)}" rgba="{yc}" {VIS}'
+            )
+            geoms.append(
+                f'name="{name}_stud_{ix}_{iy}" type="sphere" size="{STUD_COL_R:.5f}" '
+                f'pos="{_v(sx, sy, BOARD_H + PLATE_H + 0.00005)}" mass="0.00001" {COL_STUD}'
+            )
 
     # Group-5 board-wide region + per-piece exact target slot boxes for StepReward
     rx = hx - BOARD_REGION_INSET
@@ -339,21 +429,37 @@ def lego_board_body(
     geoms.append(
         f'name="{name}_region" type="box" size="{_v(rx, ry, rz)}" pos="{_v(0.0, 0.0, BOARD_H + rz)}" {REGION}'
     )
-    for marker_name, mx, my, mz in target_markers:
+    for marker in target_markers:
+        if len(marker) == 4:
+            marker_name, mx, my, mz = marker
+            msx, msy, msz = TARGET_SLOT_XY_TOL, TARGET_SLOT_XY_TOL, TARGET_SLOT_Z_TOL
+        else:
+            marker_name, mx, my, mz, msx, msy, msz = marker
         geoms.append(
-            f'name="{marker_name}" type="box" size="{_v(TARGET_SLOT_XY_TOL, TARGET_SLOT_XY_TOL, TARGET_SLOT_Z_TOL)}" '
+            f'name="{marker_name}" type="box" size="{_v(msx, msy, msz)}" '
             f'pos="{_v(mx, my, mz)}" {REGION}'
         )
     return _body(name, geoms)
 
 
-def brick_body(name: str, nx: int, ny: int, color: str, plates: int = 3, tile: bool = False) -> str:
+def brick_body(
+    name: str,
+    nx: int,
+    ny: int,
+    color: str,
+    plates: int = 3,
+    tile: bool = False,
+    *,
+    marker_palette: bool = False,
+) -> str:
     """Rectangular LEGO brick (hollow underside with walls + clutch tubes/pins + colliding top studs) or flat plate/tile."""
     lx = nx * PITCH - CLEARANCE
     ly = ny * PITCH - CLEARANCE
     h = plates * PLATE_H
     mass = _brick_mass(nx * ny, plates)
-    rgba = COLORS[color]
+    # In the 2026-12-30 real kit, 'brown 2x4' is dark chocolate brown while 'brown 2x2' is warm caramel medium-brown.
+    vis_color = "dark_brown" if (marker_palette and color == "brown" and (nx, ny) == (4, 2)) else color
+    rgba = COLORS[vis_color]
 
     if plates == 1:
         geoms = [
@@ -483,14 +589,16 @@ def corner_brick_body(name: str, color: str, plates: int = 3) -> str:
 def body_xml(
     name: str,
     target_markers: list[tuple[str, float, float, float]] | tuple[tuple[str, float, float, float], ...] = (),
+    *,
+    marker_board: bool = False,
 ) -> str:
     """Generate MJCF XML for any LEGO board or piece body name."""
     if name == "lego_board":
-        return lego_board_body(name, target_markers=target_markers)
+        return lego_board_body(name, target_markers=target_markers, marker_board=marker_board)
     parsed = parse_piece_name(name)
     assert parsed is not None
     _, color, shape = parsed
     nx, ny, plates, is_corner, is_tile = SHAPES[shape]
     if is_corner:
         return corner_brick_body(name, color, plates=plates)
-    return brick_body(name, nx, ny, color, plates=plates, tile=is_tile)
+    return brick_body(name, nx, ny, color, plates=plates, tile=is_tile, marker_palette=marker_board)

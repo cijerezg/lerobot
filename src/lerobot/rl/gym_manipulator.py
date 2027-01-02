@@ -166,6 +166,9 @@ class RobotEnv(gym.Env):
         self.reset_time_s = reset_time_s
         self.send_actions_to_robot = send_actions_to_robot
         self._last_requested_joint_targets: dict[str, Any] | None = None
+        self._last_sent_joint_targets: dict[str, float] | None = None
+        self._pre_step_raw_observation: RobotObservation | None = None
+        self.post_send_action_callback: Any = None
 
         self.use_gripper = use_gripper
 
@@ -289,15 +292,32 @@ class RobotEnv(gym.Env):
         obs = self._get_observation()
         self._raw_joint_positions = {f"{key}.pos": obs[f"{key}.pos"] for key in self._joint_names}
         self._raw_observation = obs
+        self._pre_step_raw_observation = obs
+        self._last_sent_joint_targets = None
         return obs, {TeleopEvents.IS_INTERVENTION: False}
 
     def step(self, action) -> tuple[RobotObservation, float, bool, bool, dict[str, Any]]:
         """Execute one environment step with given action."""
         joint_targets_dict = {f"{key}.pos": action[i] for i, key in enumerate(self._joint_names)}
         self._last_requested_joint_targets = joint_targets_dict
+        pre_step_obs = self._raw_observation
+        self._pre_step_raw_observation = pre_step_obs
 
+        sent_targets: dict[str, float] = {
+            k: (float(v.item()) if isinstance(v, torch.Tensor) else float(v))
+            for k, v in joint_targets_dict.items()
+        }
         if self.send_actions_to_robot:
-            self.robot.send_action(joint_targets_dict)
+            sent = self.robot.send_action(joint_targets_dict)
+            if isinstance(sent, dict):
+                sent_targets = {
+                    k: (float(v.item()) if isinstance(v, torch.Tensor) else float(v))
+                    for k, v in sent.items()
+                }
+        self._last_sent_joint_targets = sent_targets
+
+        if self.post_send_action_callback is not None:
+            self.post_send_action_callback(sent_targets, pre_step_obs)
 
         obs = self._get_observation()
 
@@ -356,6 +376,16 @@ class RobotEnv(gym.Env):
         if self._last_requested_joint_targets is None:
             return None
         return dict(self._last_requested_joint_targets)
+
+    def get_last_sent_joint_targets(self) -> dict[str, float] | None:
+        """Return the clipped float joint targets actually sent to the follower on the last step."""
+        if self._last_sent_joint_targets is None:
+            return None
+        return dict(self._last_sent_joint_targets)
+
+    def get_pre_step_raw_observation(self) -> RobotObservation | None:
+        """Return the settled follower observation captured right before the last send_action()."""
+        return self._pre_step_raw_observation
 
 
 def make_robot_env(

@@ -113,9 +113,11 @@ def _pooled_se_rl(se_dicts: list[dict | None], n_total: int) -> dict | None:
 
 _FAMILY_PREFIXES = (
     "screwdriver_case", "die_cup", "plug_box", "nut_peg", "tube_peg",
+    "lego_marker_t1", "lego_marker_t2", "lego_marker_t3",
     "lego_hold_h", "lego_hold_v", "lego_hold_off", "lego_hold_rot", "lego_hold_top",
     "lego_2x6", "lego_2x4", "lego_2x2", "lego_special",
     "2x6", "2x4", "2x2", "special",
+    "r1", "r2", "l7", "round1", "round2",
 )
 
 

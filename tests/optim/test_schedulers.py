@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
+
 import pytest
 import torch
 from packaging.version import Version
@@ -19,6 +21,7 @@ from torch.optim.lr_scheduler import LambdaLR
 from lerobot.optim.schedulers import (
     CosineDecayWithWarmupSchedulerConfig,
     DiffuserSchedulerConfig,
+    FrozenWarmupConstantSchedulerConfig,
     VQBeTSchedulerConfig,
     load_scheduler_state,
     save_scheduler_state,
@@ -106,3 +109,21 @@ def test_save_load_scheduler_state(scheduler, tmp_path):
     loaded_scheduler = load_scheduler_state(scheduler, tmp_path)
 
     assert scheduler.state_dict() == loaded_scheduler.state_dict()
+
+
+def test_frozen_warmup_constant_1_minus_sqrt_cooldown():
+    fn = FrozenWarmupConstantSchedulerConfig.lr_lambda(
+        warmup=100,
+        decay_steps=0,
+        frozen=0,
+        cooldown=1400,
+        total_steps=2000,
+        cooldown_shape="1_minus_sqrt",
+    )
+    assert fn(0) == 0.0
+    assert fn(50) == pytest.approx(0.5)
+    assert fn(100) == pytest.approx(1.0)
+    assert fn(600) == pytest.approx(1.0)
+    assert fn(800) == pytest.approx(1.0 - math.sqrt(200 / 1400))
+    assert fn(1000) == pytest.approx(1.0 - math.sqrt(400 / 1400))
+    assert fn(2000) == pytest.approx(0.0)

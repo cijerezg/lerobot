@@ -80,6 +80,7 @@ from lerobot.rl.rtc_actor_runtime import (
     _rerun_log_worker,
     _rig_history_offsets,
     _sim_delay_steps,
+    _stop_rerun_worker,
     _validate_inference_action_routing,
     rtc_env_worker,
     rtc_inference_worker,
@@ -169,24 +170,53 @@ def load_online_optimizer_state(
     *,
     optimizers: dict[str, torch.optim.Optimizer],
     schedulers: dict[str, Any],
+    respect_current_schedule: bool = False,
 ) -> tuple[int, bool]:
-    """Restore optimizer moments, stochastic-rounding RNG, scheduler state, and step from ``checkpoint_dir``."""
+    """Restore optimizer moments, stochastic-rounding RNG, scheduler state, and step from ``checkpoint_dir``.
+
+    When ``respect_current_schedule=True`` (standalone ``rl_offline`` step extensions like 100 -> 150 -> 200),
+    each scheduler keeps the newly configured ``base_lrs`` and ``lr_lambdas`` (reflecting updated
+    ``offline_steps``, ``scheduler_cooldown_steps``, or ``optimizer_lr``) and recomputes each param
+    group's active ``lr`` at the restored ``last_epoch``.
+    """
     state_dir = Path(checkpoint_dir) / TRAINING_STATE_DIR
     opt_path = state_dir / OPTIMIZER_STATE_FILENAME
     if opt_path.is_file():
         payload = torch.load(opt_path, map_location="cpu", weights_only=False)
         saved_step = int(payload["step"])
         online_lr_scaled = bool(payload.get("online_lr_scaled", False))
+        fresh_base_lrs = {
+            name: list(sch.base_lrs)
+            for name, sch in schedulers.items()
+            if sch is not None and hasattr(sch, "base_lrs")
+        }
+        fresh_opt_lrs = {
+            name: [float(pg["lr"]) for pg in opt.param_groups]
+            for name, opt in optimizers.items()
+        }
         for name, opt_sd in (payload.get("optimizers") or {}).items():
             if name in optimizers:
                 optimizers[name].load_state_dict(opt_sd)
+                if respect_current_schedule and name not in schedulers and name in fresh_opt_lrs:
+                    for pg, lr_val in zip(optimizers[name].param_groups, fresh_opt_lrs[name], strict=False):
+                        pg["lr"] = lr_val
         for name, gen_state in (payload.get("rng_generators") or {}).items():
             opt = optimizers.get(name)
             if opt is not None and hasattr(opt, "generator") and opt.generator is not None:
                 opt.generator.set_state(gen_state.cpu())
         for name, sch_sd in (payload.get("schedulers") or {}).items():
             if name in schedulers and schedulers[name] is not None:
-                schedulers[name].load_state_dict(sch_sd)
+                sch = schedulers[name]
+                sch.load_state_dict(sch_sd)
+                if respect_current_schedule and name in fresh_base_lrs and hasattr(sch, "lr_lambdas"):
+                    sch.base_lrs = fresh_base_lrs[name]
+                    values = [
+                        base_lr * lmbda(sch.last_epoch)
+                        for lmbda, base_lr in zip(sch.lr_lambdas, sch.base_lrs, strict=False)
+                    ]
+                    for pg, lr_val in zip(sch.optimizer.param_groups, values, strict=False):
+                        pg["lr"] = float(lr_val)
+                    sch._last_lr = [float(pg["lr"]) for pg in sch.optimizer.param_groups]
         logger.info(
             "[ONLINE_ROUNDS] Restored optimizer & scheduler state from %s (step=%d, online_lr_scaled=%s).",
             opt_path,
@@ -428,6 +458,7 @@ class OnlineRoundCollector:
         self.action_processor = None
         self.rerun_enabled = bool(getattr(cfg, "use_rerun", False))
         self._rerun_initialized = False
+        self._rerun_step: int = 0
         self._opened = False
 
     def open(self) -> None:
@@ -440,13 +471,19 @@ class OnlineRoundCollector:
 
         if self.rerun_enabled and not self._rerun_initialized:
             import rerun as rr
+            from lerobot.utils.visualization_utils import reset_rerun_session_state
 
+            reset_rerun_session_state()
+            os.environ.setdefault("RERUN_FLUSH_NUM_BYTES", "8000")
             if getattr(cfg, "rerun_save", False):
                 rr.init("lerobot_rtc_online_rounds", spawn=False)
                 rr.save(str(Path(cfg.output_dir) / "rerun.rrd"))
             else:
-                rr.init("lerobot_rtc_online_rounds", spawn=True)
+                memory_limit = os.getenv("LEROBOT_RERUN_MEMORY_LIMIT", "25%")
+                rr.init("lerobot_rtc_online_rounds", spawn=False)
+                rr.spawn(memory_limit=memory_limit)
             self._rerun_initialized = True
+            self._rerun_step = 0
 
         send_actions_to_robot = bool(getattr(cfg, "inference_send_actions_to_robot", True))
         if not send_actions_to_robot:
@@ -522,6 +559,7 @@ class OnlineRoundCollector:
         self._drain_stale_teleop_events()
 
         shared = RTCSharedState()
+        shared.set_rerun_step(self._rerun_step)
         shared.running = not (shutdown_event is not None and shutdown_event.is_set())
         shared.wrap_subtasks = bool(getattr(rounds_cfg, "cycle_subtasks", True))
         shared.policy_names = [f"online_round_{round_index:03d}"]
@@ -756,11 +794,8 @@ class OnlineRoundCollector:
                 env_thread.join(timeout=10.0)
                 if env_thread.is_alive():
                     logger.info("[ONLINE_ROUNDS] Waiting for env worker to finish parking / saving episode...")
-            if rerun_queue is not None:
-                with contextlib.suppress(queue.Full):
-                    rerun_queue.put_nowait(None)
-            if rerun_thread is not None:
-                rerun_thread.join(timeout=2.0)
+            _stop_rerun_worker(rerun_queue, rerun_thread)
+            self._rerun_step = max(self._rerun_step, shared.get_rerun_step())
             torch.backends.cudnn.benchmark = prev_cudnn_bench
             if bool(getattr(rounds_cfg, "close_hardware_between_rounds", True)) or hardware_fault:
                 logger.info(
@@ -974,6 +1009,8 @@ def run_online_rounds(
     online_grad_accum = int(rounds_cfg.online_gradient_accumulation_steps or orig_grad_accum)
     clip_grad_norm_value = float(getattr(cfg.policy, "optimizer_grad_clip_norm", 1.0))
     log_freq = max(1, int(cfg.log_freq))
+    raw_val_loss_freq = getattr(cfg, "val_loss_freq", None)
+    val_loss_freq = int(raw_val_loss_freq) if raw_val_loss_freq is not None else log_freq
 
     if not online_lr_already_scaled:
         _scale_optimizer_and_scheduler_lrs(optimizers, schedulers, float(rounds_cfg.online_lr_scale))
@@ -1396,7 +1433,13 @@ def run_online_rounds(
                         round_losses.append(float(training_infos["loss_actor"]))
 
                     is_round_first = round_steps == 0
-                    should_log = (optimization_step % log_freq == 0) or is_round_first or (round_steps % 10 == 0)
+                    should_eval_val_loss = val_loss is not None and (optimization_step % val_loss_freq == 0)
+                    should_log = (
+                        (optimization_step % log_freq == 0)
+                        or should_eval_val_loss
+                        or is_round_first
+                        or (round_steps % 10 == 0)
+                    )
                     if should_log:
                         training_infos["offline_buffer_size"] = sum(len(b) for b in offline_buffers)
                         training_infos["online_buffer_size"] = mixer.total_online_frames
@@ -1407,7 +1450,7 @@ def run_online_rounds(
                         if group_name_opt := optimizers.get("policy"):
                             training_infos.setdefault("lr/policy", float(group_name_opt.param_groups[0]["lr"]))
                         training_infos["Optimization step"] = optimization_step
-                        if val_loss is not None and (optimization_step % log_freq == 0):
+                        if should_eval_val_loss:
                             training_infos.update(val_loss(raw_policy))
                         trainer.log_metrics(
                             training_infos=training_infos,

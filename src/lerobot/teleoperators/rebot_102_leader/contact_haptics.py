@@ -235,6 +235,60 @@ class RebotContactHaptics:
             self._stall_ticks[name] = 0
             self._torque_ticks[name] = 0
 
+    def reset_intervention(self) -> None:
+        """Clear leader-side velocity/onset state on handover while keeping warm follower torque trim."""
+        self._last_time = None
+        self._prev_leader_pos.clear()
+        self._leader_vel_ema.clear()
+        for name in self.motor_names:
+            self._stall_ticks[name] = 0
+            self._torque_ticks[name] = 0
+
+    def observe_passive(self, observation: Mapping[str, Any]) -> None:
+        """Track follower torque unwrapping and free-space stiction trim while policy drives autonomously."""
+        for name in self.motor_names:
+            if (
+                f"{name}.pos" not in observation
+                or f"{name}.vel" not in observation
+                or f"{name}.torque" not in observation
+            ):
+                return
+        q = {name: float(observation[f"{name}.pos"]) for name in self.motor_names}
+        v = {name: float(observation[f"{name}.vel"]) for name in self.motor_names}
+        tau = {
+            name: self._unwrap_torque(name, float(observation[f"{name}.torque"]))
+            for name in self.motor_names
+        }
+        in_park_cradle = (
+            abs(q.get("elbow_flex", 0.0)) < _PARK_ELBOW_DEG
+            and abs(q.get("shoulder_lift", 0.0)) < _PARK_LIFT_DEG
+        )
+        p1 = -math.radians(q["shoulder_lift"])
+        p2 = p1 + math.radians(q["elbow_flex"])
+        p3 = p2 + math.radians(q["wrist_flex"])
+        phi = (
+            1.0,
+            math.sin(p1),
+            math.cos(p1),
+            math.sin(p2),
+            math.cos(p2),
+            math.sin(p3),
+            math.cos(p3),
+        )
+        for name in self.motor_names:
+            if name == "gripper":
+                continue
+            vel_j = v[name]
+            tau_dead = _TAU_DEAD_NM[name]
+            cg = _GRAV_COEFS[name]
+            cv0, cv1 = _VEL_COEFS[name]
+            tau_grav = sum(c * f for c, f in zip(cg, phi, strict=True))
+            tau_hat = tau_grav + cv0 * math.tanh(vel_j / 2.5) + cv1 * (vel_j / 25.0)
+            raw_res = tau[name] - tau_hat
+            bias = self._adapt_bias[name]
+            if not in_park_cradle and abs(vel_j) > 4.0 and abs(raw_res - bias) < 0.85 * tau_dead:
+                self._adapt_bias[name] = _clamp(0.96 * bias + 0.04 * raw_res, -0.75 * tau_dead, 0.75 * tau_dead)
+
     def _unwrap_torque(self, name: str, raw_torque: float) -> float:
         tmax = _TORQUE_WRAP_MAX_NM.get(name, 10.0)
         prev = self._unwrapped_torque.get(name)

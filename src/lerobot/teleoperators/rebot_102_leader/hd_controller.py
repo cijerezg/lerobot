@@ -102,6 +102,7 @@ class RebotArm102HDController:
         self._feedback_fault: str | None = None
         self._last_feedback_time: float | None = None
         self._last_raw_positions: dict[str, float] = {}
+        self._needs_joint_unload_confirm = False
         self._last_monitor_time: float | None = None
         self._monitor_read_fresh = False
         self.last_read_fresh = False
@@ -461,6 +462,11 @@ class RebotArm102HDController:
     def _enable_feedback_locked(self, send_hold: bool, raw: dict[str, float] | None = None) -> None:
         if raw is None:
             raw = self._read_raw_locked(require_fresh=True)
+        if self._haptic_active_joints and self.ctrl is not None:
+            for name in self.motor_names:
+                if name in self._haptic_active_joints:
+                    with contextlib.suppress(Exception):
+                        self.ctrl.stop_on_control_mode(self.config.joint_ids[name], STOP_UNLOAD, 0x00)
         self._last_raw_positions = raw
         self._last_sent_raw = raw
         self._raw_error_since.clear()
@@ -492,7 +498,7 @@ class RebotArm102HDController:
         springs = spring_targets or {}
         with self.io_lock:
             self._require_connected()
-            if self._feedback_enabled or self.is_intervening or self._feedback_fault is not None:
+            if self._feedback_enabled or self._resume_requested or self._feedback_fault is not None:
                 return
 
             overlap = set(damping) & set(springs)
@@ -541,16 +547,33 @@ class RebotArm102HDController:
 
             new_active = set(active_damping) | active_springs
             to_release = self._haptic_active_joints - new_active
-            if not new_active and not to_release:
+            confirm_unload = self._needs_joint_unload_confirm
+            if not new_active and not to_release and not confirm_unload:
                 return
 
+            # Each single-servo STOP_UNLOAD / set_damping packet elicits a ~2.3 ms reply on the
+            # 1 Mbaud single-wire half-duplex bus; wait 2.5 ms between single-servo writes so
+            # servo replies never collide with subsequent writes or sync position commands.
+            reply_wait_s = 0.0025 if self.uart is not None and getattr(self.uart, "port", None) not in (None, "/dev/null") else 0.0
             try:
-                for name in self.motor_names:
-                    if name in to_release:
-                        self.ctrl.stop_on_control_mode(self.config.joint_ids[name], STOP_UNLOAD, 0x00)
+                if confirm_unload:
+                    for name in self.motor_names:
+                        if name not in new_active:
+                            self.ctrl.stop_on_control_mode(self.config.joint_ids[name], STOP_UNLOAD, 0x00)
+                            if reply_wait_s > 0:
+                                time.sleep(reply_wait_s)
+                    self._needs_joint_unload_confirm = False
+                else:
+                    for name in self.motor_names:
+                        if name in to_release:
+                            self.ctrl.stop_on_control_mode(self.config.joint_ids[name], STOP_UNLOAD, 0x00)
+                            if reply_wait_s > 0:
+                                time.sleep(reply_wait_s)
                 for name in self.motor_names:
                     if name in active_damping:
                         self.ctrl.set_damping(self.config.joint_ids[name], active_damping[name])
+                        if reply_wait_s > 0:
+                            time.sleep(reply_wait_s)
                 if spring_payload:
                     self.ctrl.send_sync_multiturnanglebyinterval(
                         SYNC_MULTITURN_BY_INTERVAL, len(spring_payload), spring_payload
@@ -570,10 +593,13 @@ class RebotArm102HDController:
                 self._haptic_active_joints.clear()
                 self._last_haptic_time = None
                 return
+            reply_wait_s = 0.0025 if self.uart is not None and getattr(self.uart, "port", None) not in (None, "/dev/null") else 0.0
             try:
                 for name in self.motor_names:
                     if name in self._haptic_active_joints:
                         self.ctrl.stop_on_control_mode(self.config.joint_ids[name], STOP_UNLOAD, 0x00)
+                        if reply_wait_s > 0:
+                            time.sleep(reply_wait_s)
             finally:
                 self._haptic_active_joints.clear()
                 self._last_haptic_time = None
@@ -618,7 +644,7 @@ class RebotArm102HDController:
 
     def _evaluate_feedback_health_locked(self, raw: dict[str, float], now: float) -> None:
         shadowing = self._feedback_enabled and self._last_sent_raw is not None and not self.is_intervening
-        haptics_on = bool(self._haptic_active_joints) and not self.is_intervening
+        haptics_on = bool(self._haptic_active_joints) and not self._feedback_enabled
         if not shadowing:
             self._raw_error_since.clear()
         if not shadowing and not haptics_on:
@@ -702,8 +728,10 @@ class RebotArm102HDController:
         if char == "5":
             with self.io_lock:
                 if not self.is_intervening:
+                    was_torqued = self._feedback_enabled
                     self.is_intervening = True
                     self._unload_locked()
+                    self._needs_joint_unload_confirm = was_torqued
                     logger.info("Intervention enabled: leader torque unloaded for manual control.")
                 else:
                     self._resume_requested = not self._resume_requested

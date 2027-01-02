@@ -1,0 +1,211 @@
+{
+ "layout": "lego_marker_t2_push_off_brown_2x4_p1",
+ "tier": "lego_marker_t2",
+ "task": "build on the green board",
+ "eval_subtasks": [
+  "push brown 2x4 off the green board",
+  "return home"
+ ],
+ "note": "Tier 2 (Round 1 push off board clearing): pre-seated tan 2x4 at 3d black + loose upside-down brown 2x4 on board -> push brown 2x4 off the green board",
+ "generator": "scripts/sim_builders/lego/build_lego_marker_layouts.py",
+ "board": {
+  "xy": [
+   0.4109,
+   0.0141
+  ],
+  "yaw_deg": 93.05
+ },
+ "pre_seated": [
+  {
+   "body": "lego_base_tan_2x4",
+   "rows": [
+    3,
+    6
+   ],
+   "cols": [
+    7,
+    8
+   ],
+   "layer": 1
+  }
+ ],
+ "board_loose": [
+  {
+   "body": "lego_brown_2x4",
+   "r_center": 4.6,
+   "c_center": 11.2,
+   "upside_down": "side"
+  }
+ ],
+ "objects": {
+  "lego_board": {
+   "xy": [
+    0.4109,
+    0.0141
+   ],
+   "z": 0.0005
+  },
+  "lego_base_tan_2x4": {
+   "xy": [
+    0.4029,
+    0.0137
+   ],
+   "z": 0.0085
+  },
+  "lego_brown_2x4": {
+   "xy": [
+    0.4037,
+    -0.0159
+   ],
+   "z": 0.0136
+  },
+  "lego_dist_white_2x6": {
+   "xy": [
+    0.436,
+    0.122
+   ],
+   "z": 0.0053
+  },
+  "lego_dist_yellow_2x2": {
+   "xy": [
+    0.348,
+    0.12
+   ],
+   "z": 0.0053
+  }
+ },
+ "placements": [],
+ "checks": {
+  "max_initial_penetration_mm": 0.0,
+  "settle": {
+   "moved_mm": {
+    "lego_board": 0.53,
+    "lego_base_tan_2x4": 0.53,
+    "lego_brown_2x4": 0.64,
+    "lego_dist_white_2x6": 0.51,
+    "lego_dist_yellow_2x2": 0.51
+   },
+   "max_moved_mm": 0.64,
+   "contact_dist_mm": {
+    "lego_board": -0.35,
+    "lego_base_tan_2x4": -0.05,
+    "lego_brown_2x4": -0.03,
+    "lego_dist_white_2x6": -0.34,
+    "lego_dist_yellow_2x2": -0.34
+   },
+   "worst_contact_dist_mm": -0.35
+  },
+  "scripted_moves": [
+   {
+    "body": "lego_brown_2x4",
+    "piece": "brown 2x4",
+    "mode": "push_off",
+    "end_world_xy": [
+     0.3037,
+     -0.02
+    ],
+    "end_board_rel_mm": [
+     -28.41,
+     108.8,
+     7.92
+    ],
+    "seat_z_mm": 0.0,
+    "grid_err_mm": 0.0
+   }
+  ],
+  "visited_cursors": [
+   0,
+   1
+  ],
+  "scorer": {
+   "reward": 1.0,
+   "cursor": 1,
+   "events": [
+    {
+     "t": 2.05,
+     "cursor": 0,
+     "stage": "approach",
+     "reward": 0.15,
+     "why": "reached approach"
+    },
+    {
+     "t": 2.22,
+     "cursor": 0,
+     "stage": "contact",
+     "reward": 0.35,
+     "why": "reached contact"
+    },
+    {
+     "t": 2.45,
+     "cursor": 0,
+     "stage": "pushed",
+     "reward": 0.65,
+     "why": "reached pushed"
+    },
+    {
+     "t": 3.8,
+     "cursor": 0,
+     "stage": "cleared",
+     "reward": 1.0,
+     "why": "reached cleared"
+    },
+    {
+     "t": 3.8,
+     "cursor": 1,
+     "stage": "cleared",
+     "reward": 1.0,
+     "why": "stage cleared"
+    }
+   ],
+   "raw": {
+    "level": 4,
+    "d_finger_surface_m": 0.0976,
+    "gripper_touch": false,
+    "moved_mm": 100.01,
+    "board_clearance_mm": 60.9,
+    "supports_ok": true,
+    "on_desk": 1.0,
+    "cleared": true
+   }
+  },
+  "rl": {
+   "ret": 2.2608,
+   "return_per_obj": 2.2608,
+   "rate_per_s": 0.5161,
+   "time": 0.0,
+   "reach": -0.7142,
+   "bonus": 2.975,
+   "contact": 0.2,
+   "lift": 0.3617,
+   "move": 0.4133,
+   "place": 2.0,
+   "progress": 2.2608,
+   "progress_per_obj": 2.2608,
+   "cost": -0.7142,
+   "cost_per_s": -0.1631,
+   "torque": 0.0,
+   "table": 0.0,
+   "drop": 0.0,
+   "potential0": 0.0421,
+   "end_potential": 2.1,
+   "peak_potential": 2.1,
+   "n_objects": 1,
+   "placed": 1,
+   "placed_fraction": 1.0,
+   "drops": 0,
+   "off_desk": false,
+   "seconds": 4.38,
+   "min_d_tip_cm": 2.09,
+   "mean_d_tip_cm": 8.28,
+   "end_d_tip_cm": 5.12,
+   "contact_s": 0.8,
+   "lifted_s": 0,
+   "max_lift_cm": 0.06,
+   "min_d_goal_cm": 0.0,
+   "max_table_n": 0.0,
+   "table_contact_s": 0,
+   "max_torque_x_threshold": 3.66,
+   "success": true
+  }
+ }
+}

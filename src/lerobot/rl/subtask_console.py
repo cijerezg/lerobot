@@ -46,6 +46,8 @@ NEXT_KEY = "n"
 BACK_KEY = "b"
 HOME_KEY = "r"
 FREEZE_KEY = "f"
+HAPTICS_KEY = "c"
+HAPTICS_ALT_KEY = "h"  # used when caption_include_motion=True claims 'c' for UD-neutral
 MODEL_KEYS = {"o": 0, "p": 1}  # resident checkpoint to run; accepted only while frozen
 _INDEX_TO_MODEL_KEY = {v: k for k, v in MODEL_KEYS.items()}
 # Live 3D motion oracle keys (active when caption_include_motion=True, tap-to-latch per axis):
@@ -106,13 +108,15 @@ class SubtaskConsole:
         steps = "\n".join(
             f"  {i + 1}. {_describe(entry)}" for i, entry in enumerate(self.shared_state.subtask_script)
         )
+        haptics_key = HAPTICS_ALT_KEY if self.motion_enabled else HAPTICS_KEY
         logger.info(
-            "[SUBTASK] Operator console active — generation disabled. [%s] next, [%s] back, [%s] %s, [%s] freeze/unfreeze.\n%s",
+            "[SUBTASK] Operator console active — generation disabled. [%s] next, [%s] back, [%s] %s, [%s] freeze/unfreeze, [%s] haptics.\n%s",
             NEXT_KEY,
             BACK_KEY,
             HOME_KEY,
             _describe(self.home),
             FREEZE_KEY,
+            haptics_key,
             steps,
         )
         if self.motion_enabled:
@@ -148,6 +152,13 @@ class SubtaskConsole:
             logger.info("[FREEZE] %s", "freeze requested" if frozen else "unfreeze requested")
         elif char in MODEL_KEYS:
             logger.info("[MODEL] %s", self.shared_state.select_policy(MODEL_KEYS[char]))
+        elif (
+            isinstance(char, str)
+            and char.lower() == (HAPTICS_ALT_KEY if self.motion_enabled else HAPTICS_KEY)
+            and hasattr(self.shared_state, "toggle_contact_haptics")
+        ):
+            enabled = self.shared_state.toggle_contact_haptics()
+            logger.info("[HAPTICS] Contact haptics %s.", "enabled" if enabled else "disabled")
         elif self.motion_enabled and isinstance(char, str) and char.lower() == MOTION_ALL_NEUTRAL_KEY:
             prev = self.shared_state.subtask_metadata_snapshot().get("motion", "neutral")
             phrase = self.shared_state.set_motion_axes(0, 0, 0)

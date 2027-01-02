@@ -32,7 +32,7 @@ import torch
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import NormalizationMode
 from lerobot.optim.optimizers import AdamWConfig
-from lerobot.optim.schedulers import FrozenWarmupConstantSchedulerConfig
+from lerobot.optim.schedulers import COOLDOWN_SHAPES, FrozenWarmupConstantSchedulerConfig
 from lerobot.policies.flux3.f3 import packing
 from lerobot.policies.flux3.wrist_depth import (
     DEFAULT_CAM_TO_TOOL_R,
@@ -242,6 +242,7 @@ class Flux3Config(PreTrainedConfig):
     scheduler_post_freeze_heads_scale: float | None = None
     scheduler_decay_steps: int = 0
     scheduler_cooldown_steps: int = 0
+    scheduler_cooldown_shape: str = "linear"
 
     # --- selective freezing & encoder residency ---
     freeze_text_stem: bool = False  # txt_in, txt_mode_blocks, early_stream_modulations.txt
@@ -270,6 +271,10 @@ class Flux3Config(PreTrainedConfig):
             raise ValueError(f"sampler must be one of {SAMPLERS}, got {self.sampler!r}")
         if self.attn_mode not in ATTN_MODES:
             raise ValueError(f"attn_mode must be one of {ATTN_MODES}, got {self.attn_mode!r}")
+        if self.scheduler_cooldown_shape not in COOLDOWN_SHAPES:
+            raise ValueError(
+                f"scheduler_cooldown_shape must be one of {COOLDOWN_SHAPES}, got {self.scheduler_cooldown_shape!r}"
+            )
         if any(
             not math.isfinite(v) or v <= 0
             for v in (self.fps, self.fps if self.video_position_fps is None else self.video_position_fps)
@@ -670,6 +675,7 @@ class Flux3Config(PreTrainedConfig):
             post_freeze_heads_scale=self.scheduler_post_freeze_heads_scale,
             decay_steps=self.scheduler_decay_steps,
             cooldown_steps=self.scheduler_cooldown_steps,
+            cooldown_shape=self.scheduler_cooldown_shape,
         )
 
     @property

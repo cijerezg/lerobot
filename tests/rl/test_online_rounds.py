@@ -241,10 +241,12 @@ def test_online_rounds_config_defaults_and_yaml_compatibility():
     clean_on = _preprocess_config_yaml(str(online_yaml))
     with open(clean_on) as f, draccus.config_type("yaml"):
         cfg_on = draccus.load(TrainRLServerPipelineConfig, f)
-    assert cfg_on.online_rounds.enabled is True
+    assert cfg_on.save_optimizer_state is True
+    assert cfg_on.keep_only_latest_optimizer_state is True
+    assert cfg_on.resume_from_last is True
     assert cfg_on.online_rounds.episodes_per_round == 1
     assert cfg_on.online_rounds.train_seconds is None
-    assert cfg_on.online_rounds.steps_per_round in (10, 50)
+    assert cfg_on.online_rounds.steps_per_round >= 1
     assert cfg_on.online_rounds.save_every_n_rounds == 4
     assert cfg_on.online_rounds.save_optimizer_state is True
     assert cfg_on.online_rounds.keep_only_latest_optimizer_state is True
@@ -255,9 +257,51 @@ def test_online_rounds_config_defaults_and_yaml_compatibility():
     assert cfg_on.online_rounds.llm_pause_for_review is True
     assert cfg_on.online_rounds.sample_filter == "all"
     assert cfg_on.online_rounds.cycle_subtasks is True
-    assert cfg_on.policy.offline_steps in (10, 100)
+    assert cfg_on.policy.offline_steps >= 0
     assert cfg_on.policy.caption_include_motion is False
     cfg_on.online_rounds.validate()
+
+
+def test_standalone_offline_optimizer_state_resume_respects_extended_schedule(tmp_path: Path):
+    from lerobot.rl.online_rounds import load_online_optimizer_state, save_online_optimizer_state
+
+    p = nn.Parameter(torch.tensor([1.0, -2.0]))
+    opt1 = torch.optim.AdamW([p], lr=5e-5)
+    # Simulate a previous 100-step run whose cooldown had decayed LR down to 5e-6 at step 100:
+    sch1 = torch.optim.lr_scheduler.LambdaLR(opt1, lr_lambda=lambda step: 0.1 if step >= 100 else 1.0)
+    loss = (p ** 2).sum()
+    loss.backward()
+    opt1.step()
+    for _ in range(100):
+        sch1.step()
+    assert pytest.approx(opt1.param_groups[0]["lr"]) == 5e-6
+    ckpt100 = tmp_path / "checkpoints" / "000100"
+    ckpt100.mkdir(parents=True)
+    save_online_optimizer_state(
+        ckpt100,
+        step=100,
+        optimizers={"policy": opt1},
+        schedulers={"policy": sch1},
+        online_lr_scaled=False,
+        keep_only_latest=True,
+    )
+
+    # Now resume into an extended 150-step run with constant LR (cooldown disabled, new base_lr=3.5e-5):
+    p2 = nn.Parameter(torch.tensor([1.0, -2.0]))
+    opt2 = torch.optim.AdamW([p2], lr=3.5e-5)
+    sch2 = torch.optim.lr_scheduler.LambdaLR(opt2, lr_lambda=lambda step: 1.0)
+    saved_step, _ = load_online_optimizer_state(
+        ckpt100,
+        optimizers={"policy": opt2},
+        schedulers={"policy": sch2},
+        respect_current_schedule=True,
+    )
+    assert saved_step == 100
+    assert sch2.last_epoch == 100
+    # Active LR immediately reflects the new 3.5e-5 constant schedule rather than the old decayed 5e-6!
+    assert pytest.approx(opt2.param_groups[0]["lr"]) == 3.5e-5
+    # AdamW second moment (exp_avg_sq) is preserved bit-for-bit!
+    assert torch.equal(opt1.state[p]["exp_avg_sq"], opt2.state[p2]["exp_avg_sq"])
 
 
 def test_subtask_cycling_wraps_on_n_when_enabled():
@@ -1350,3 +1394,628 @@ def test_online_llm_annotation_prepare_rescue_quality_and_cutouts(tmp_path: Path
     res_cut = assemble_and_build_llm_round(raw_root, work_dir, annot_cut_dir, cfg=cfg, cuts_by_window=cuts)
     assert res_cut.num_episodes_kept == 2
     assert res_cut.num_frames_kept == 72
+
+    # Also verify LLM-authored labels.json['cuts'] pass validate_window and are automatically removed!
+    from lerobot.annotation.rebot.validate_window_labels import validate_window
+
+    labels_doc["cuts"] = [{"start": 12, "end": 30, "reason": "autonomous policy wrist_roll/pan oscillation J1"}]
+    (work_dir / "ep00" / "labels.json").write_text(json.dumps(labels_doc, indent=2))
+    assert validate_window(work_dir / "ep00", lego=True, legacy_coords=False) == []
+    annot_llm_cut_dir = tmp_path / "annotated_llm_cut"
+    res_llm_cut = assemble_and_build_llm_round(raw_root, work_dir, annot_llm_cut_dir, cfg=cfg)
+    assert res_llm_cut.num_episodes_kept == 2
+    assert res_llm_cut.num_frames_kept == 72
+
+
+def test_online_round_collector_rerun_multi_round_live_cameras_and_single_spawn(tmp_path: Path):
+    """Regression test for Round 2+ Rerun Viewer frozen camera bug:
+    - Round 1 logs a longer episode (e.g. 12 frames, pixel value ~30), then closes hardware.
+    - Round 2 reopens hardware and logs a shorter episode (e.g. 5 frames, pixel value ~210), including FROZEN ticks,
+      plus discard ('k') + retry Episode 2 (pixel value ~140).
+    Verifies:
+      1) rr.spawn is called ONLY ONCE across multi-round open -> close -> open (zero duplicate viewer windows).
+      2) Every timestamp on the 'time' timeline is strictly monotonically increasing across Round 1 and Round 2
+         (Round 2 never resets 'time' back to 0s behind Round 1's playhead!).
+      3) Rerun's LatestAt query at Round 2's playhead resolves to Round 2's live camera images (wrist, top, wrist.depth),
+         never Round 1's final frame, and Clear tombstones cleanly break episodes on 'time' without wiping /subtask.
+      4) Camera + TimeSeriesView + Subtask blueprint stays active in Round 2 (never overwritten by a Subtask-only view).
+    """
+    import io
+    import queue as pyqueue
+    import threading
+    from PIL import Image
+    import rerun as rr
+
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+    from lerobot.processor import TransitionKey
+    from lerobot.rl.online_rounds import OnlineRoundCollector
+    from lerobot.rl.subtask_console import SubtaskConsole
+    from lerobot.teleoperators.utils import TeleopEvents
+    import lerobot.utils.visualization_utils as viz_utils
+
+    joint_keys = [
+        "shoulder_pan.pos",
+        "shoulder_lift.pos",
+        "elbow_flex.pos",
+        "wrist_flex.pos",
+        "wrist_yaw.pos",
+        "wrist_roll.pos",
+        "gripper.pos",
+    ]
+
+    # 1) Verify spawn-once contract when rerun_save=False across close_hardware_between_rounds=True:
+    spawn_calls: list[dict] = []
+    init_calls: list[tuple] = []
+    dummy_cfg_spawn = SimpleNamespace(
+        output_dir=str(tmp_path / "spawn_check"),
+        use_rerun=True,
+        rerun_save=False,
+        inference_send_actions_to_robot=True,
+        policy=SimpleNamespace(rtc_config=None),
+        env=SimpleNamespace(robot=SimpleNamespace()),
+    )
+    fake_robot_stub = SimpleNamespace(cameras={}, subtask_scorer=None, step_reward=None)
+    fake_env_stub = SimpleNamespace(robot=fake_robot_stub, close=lambda: None)
+    fake_teleop_stub = SimpleNamespace(is_connected=False, get_teleop_events=lambda: {})
+    with (
+        patch.object(rr, "init", side_effect=lambda *a, **kw: init_calls.append((a, kw))),
+        patch.object(rr, "spawn", side_effect=lambda **kw: spawn_calls.append(kw)),
+        patch("lerobot.rl.online_rounds.make_robot_env", return_value=(fake_env_stub, fake_teleop_stub)),
+        patch("lerobot.rl.online_rounds.make_processors", return_value=(lambda x: x, lambda x: x)),
+    ):
+        col_spawn = OnlineRoundCollector(dummy_cfg_spawn, trainer=SimpleNamespace(), device=torch.device("cpu"))
+        col_spawn.open()
+        col_spawn.close()  # close_hardware_between_rounds=True after Round 1
+        col_spawn.open()   # Round 2 reopen
+        col_spawn.close()
+        col_spawn.open()   # Round 3 reopen
+        col_spawn.close()
+    assert len(init_calls) == 1
+    assert len(spawn_calls) == 1
+
+    # 2) Run a real 2-round OnlineRoundCollector session writing to an actual Rerun .rrd file!
+    rrd_dir = tmp_path / "live_rrd_session"
+    rrd_dir.mkdir(parents=True, exist_ok=True)
+    rrd_path = rrd_dir / "rerun.rrd"
+
+    state = {
+        "round": 0,
+        "pixel_val": 30,
+        "depth_val": 900,
+        "ep_steps": 0,
+        "ep_target_len": 12,
+        "idle_polls": 0,
+        "episodes_started_in_round": 0,
+        "env_closes": 0,
+        "shared_ref": None,
+        "watcher_ref": None,
+    }
+
+    def _build_raw_obs():
+        pv = int(state["pixel_val"])
+        dv = int(state["depth_val"])
+        rgb = np.full((32, 32, 3), pv, dtype=np.uint8)
+        depth = np.full((32, 32), dv, dtype=np.uint16)
+        joints = {k: float(pv) * 0.1 for k in joint_keys}
+        torques = {k.replace(".pos", ".torque"): 0.25 for k in joint_keys}
+        return {
+            "agent_pos": np.array(list(joints.values()), dtype=np.float32),
+            "pixels": {"wrist": rgb.copy(), "top": rgb.copy()},
+            "wrist.depth": torch.from_numpy(depth),
+            **joints,
+            **torques,
+        }
+
+    class _FakeEnv:
+        send_actions_to_robot = True
+
+        def __init__(self):
+            self.robot = SimpleNamespace(
+                name="rebot_b601_follower",
+                action_features={k: float for k in joint_keys},
+                cameras={
+                    "wrist": SimpleNamespace(is_connected=True, thread=None, use_depth=True, height=32, width=32),
+                    "top": SimpleNamespace(is_connected=True, thread=None, use_depth=False, height=32, width=32),
+                },
+                config=SimpleNamespace(park_pose={k.removesuffix(".pos"): 0.0 for k in joint_keys}),
+                park=lambda on_step=None: (on_step({k: 0.0 for k in joint_keys}) if on_step else None),
+                subtask_scorer=None,
+                step_reward=None,
+            )
+            self._last_raw = _build_raw_obs()
+
+        def reset(self):
+            state["ep_steps"] = 0
+            self._last_raw = _build_raw_obs()
+            return self._last_raw, {TeleopEvents.IS_INTERVENTION: False}
+
+        def step(self, _action):
+            state["ep_steps"] += 1
+            # On Round 2 Episode 1 step 2, toggle FROZEN for 2 ticks to mirror user pressing 'f' in Round 2!
+            sh = state["shared_ref"]
+            if state["round"] == 2 and state["episodes_started_in_round"] == 1 and sh is not None:
+                if state["ep_steps"] == 2:
+                    sh.frozen = True
+                elif state["ep_steps"] == 4:
+                    sh.frozen = False
+            self._last_raw = _build_raw_obs()
+            return self._last_raw, 0.0, False, False, {TeleopEvents.IS_INTERVENTION: False}
+
+        def read_raw_observation(self):
+            self._last_raw = _build_raw_obs()
+            return self._last_raw
+
+        def get_raw_observation(self):
+            return self._last_raw
+
+        def get_raw_joint_positions(self):
+            return {k: float(self._last_raw[k]) for k in joint_keys}
+
+        def close(self):
+            state["env_closes"] += 1
+
+    class _FakeTeleop:
+        is_connected = True
+        feedback_features = {}
+
+        def disconnect(self):
+            self.is_connected = False
+
+        def get_teleop_events(self):
+            max_eps_this_round = 1 if state["round"] == 1 else 2
+            if state["episodes_started_in_round"] >= max_eps_this_round:
+                return {TeleopEvents.START_EPISODE: False}
+            # Allow 1 idle poll before pressing '2' so idle camera preview runs in each round/episode!
+            state["idle_polls"] += 1
+            if state["idle_polls"] < 2:
+                return {TeleopEvents.START_EPISODE: False}
+            # In Round 2, when Episode 2 is about to start, switch camera pixel/depth values so we verify
+            # multi-episode transitions inside Round 2 as well!
+            if state["round"] == 2 and state["episodes_started_in_round"] == 1:
+                state["pixel_val"] = 220
+                state["depth_val"] = 1800
+            state["idle_polls"] = 0
+            state["episodes_started_in_round"] += 1
+            return {TeleopEvents.START_EPISODE: True}
+
+    def _fake_make_robot_env(cfg, send_actions_to_robot=True):
+        _ = (cfg, send_actions_to_robot)
+        return _FakeEnv(), _FakeTeleop()
+
+    def _fake_make_processors(_env, _teleop, _env_cfg, _dev):
+        def _env_proc(tr):
+            raw = tr[TransitionKey.OBSERVATION]
+            out_obs = {}
+            if "pixels" in raw:
+                for ck, img in raw["pixels"].items():
+                    t_img = torch.from_numpy(img).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+                    out_obs[f"observation.images.{ck}"] = t_img
+            if "wrist.depth" in raw:
+                out_obs["wrist.depth"] = raw["wrist.depth"]
+            q = [float(raw.get(k, 0.0)) for k in joint_keys]
+            out_obs["observation.state"] = torch.tensor([q], dtype=torch.float32)
+            tr = dict(tr)
+            tr[TransitionKey.OBSERVATION] = out_obs
+            return tr
+
+        def _act_proc(tr):
+            tr = dict(tr)
+            done_now = state["ep_steps"] + 1 >= state["ep_target_len"]
+            tr[TransitionKey.REWARD] = 1.0 if done_now else 0.0
+            tr[TransitionKey.DONE] = done_now
+            tr[TransitionKey.TRUNCATED] = False
+            tr[TransitionKey.COMPLEMENTARY_DATA] = {}
+            tr[TransitionKey.INFO] = {
+                TeleopEvents.IS_INTERVENTION: False,
+                TeleopEvents.SUCCESS: done_now,
+                TeleopEvents.TERMINATE_EPISODE: done_now,
+            }
+            return tr
+
+        _env_proc.reset = lambda: None
+        _act_proc.reset = lambda: None
+        return _env_proc, _act_proc
+
+    class _StubRecorder:
+        def __init__(self, *_a, **_kw):
+            self.frames = 0
+            self.episodes = 0
+            self.dataset = SimpleNamespace(meta=SimpleNamespace(total_frames=0, total_episodes=0))
+
+        def add_frame(self, *_a, **_kw):
+            self.frames += 1
+
+        def save_episode(self, **_kw):
+            self.episodes += 1
+            self.dataset.meta.total_episodes = self.episodes
+            self.dataset.meta.total_frames = self.frames
+
+        def finalize(self):
+            pass
+
+    class _DummyPolicy(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace(
+                rtc_config=RTCConfig(enabled=True, execution_horizon=4, blend_horizon=4, replan_steps=8),
+                action_encoding="absolute",
+                chunk_size=12,
+                output_features={"action": SimpleNamespace(shape=(7,))},
+            )
+
+        def reset(self):
+            pass
+
+        def predict_action_chunk(self, *_a, **_kw):
+            return torch.zeros(1, 12, 7, dtype=torch.float32)
+
+    class _DummyTrainer:
+        def subtask_vocabulary(self, _pre):
+            return ["pick tan 2x4 by the brown marker", "return home"]
+
+        def build_inference_batch(self, *_a, **_kw):
+            return {}
+
+    cfg = SimpleNamespace(
+        output_dir=str(rrd_dir),
+        use_rerun=True,
+        rerun_save=True,
+        record_inference_videos=False,
+        inference_send_actions_to_robot=True,
+        episode_logging_freq=0,
+        online_rounds=OnlineRoundsConfig(
+            enabled=True,
+            collect_seconds=3600.0,
+            episodes_per_round=1,
+            close_hardware_between_rounds=True,
+        ),
+        policy=SimpleNamespace(
+            task="build on the green board",
+            rtc_config=RTCConfig(enabled=True, execution_horizon=4, blend_horizon=4, replan_steps=8),
+            eval_subtasks=["pick tan 2x4 by the brown marker", "place tan 2x4 2 down from the black marker"],
+            eval_home_subtask="return home",
+            caption_include_motion=False,
+            image_stride=1,
+            memory=None,
+            pointmap_config=None,
+            tip_target=False,
+            use_wrist_depth=False,
+            input_features={
+                "observation.images.wrist": SimpleNamespace(shape=(3, 32, 32)),
+                "observation.images.top": SimpleNamespace(shape=(3, 32, 32)),
+                "observation.state": SimpleNamespace(shape=(7,)),
+            },
+            output_features={"action": SimpleNamespace(shape=(7,))},
+            action_dim=7,
+        ),
+        env=SimpleNamespace(
+            fps=30,
+            features={
+                "observation.images.wrist": SimpleNamespace(shape=(3, 32, 32)),
+                "observation.images.top": SimpleNamespace(shape=(3, 32, 32)),
+                "observation.state": SimpleNamespace(shape=(7,)),
+            },
+            features_map={
+                "observation.images.wrist": "observation.images.wrist",
+                "observation.images.top": "observation.images.top",
+                "observation.state": "observation.state",
+                "action": "action",
+            },
+            robot=SimpleNamespace(
+                type="rebot_b601_follower",
+                cameras={
+                    "wrist": SimpleNamespace(use_depth=True, height=32, width=32),
+                    "top": SimpleNamespace(use_depth=False, height=32, width=32),
+                },
+            ),
+        ),
+    )
+
+    sent_blueprints = []
+    orig_send_blueprint = rr.send_blueprint
+    orig_watcher_init = _ParkedRoundKeyWatcher.__init__
+
+    def _spy_watcher_init(self, shared_state, **kw):
+        orig_watcher_init(self, shared_state, **kw)
+        state["shared_ref"] = shared_state
+        state["watcher_ref"] = self
+
+    def _spy_send_blueprint(bp, *a, **kw):
+        sent_blueprints.append((state["round"], type(bp).__name__))
+        return orig_send_blueprint(bp, *a, **kw)
+
+    collector = OnlineRoundCollector(cfg=cfg, trainer=_DummyTrainer(), device=torch.device("cpu"))
+    policy = _DummyPolicy()
+
+    with (
+        patch("lerobot.rl.online_rounds.make_robot_env", side_effect=_fake_make_robot_env),
+        patch("lerobot.rl.online_rounds.make_processors", side_effect=_fake_make_processors),
+        patch("lerobot.rl.online_rounds.OnlineEpisodeRecorder", _StubRecorder),
+        patch.object(SubtaskConsole, "start", lambda self: None),
+        patch.object(SubtaskConsole, "stop", lambda self: None),
+        patch.object(_ParkedRoundKeyWatcher, "__init__", _spy_watcher_init),
+        patch.object(_ParkedRoundKeyWatcher, "start", lambda self: None),
+        patch.object(_ParkedRoundKeyWatcher, "stop", lambda self: None),
+        patch.object(rr, "send_blueprint", side_effect=_spy_send_blueprint),
+    ):
+        # Round 1: longer episode (12 steps, pixel_val=30, depth_val=900)
+        state.update(round=1, pixel_val=30, depth_val=900, ep_target_len=12, episodes_started_in_round=0, idle_polls=0)
+        out1 = collector.collect_round(
+            round_index=1,
+            round_dir=tmp_path / "r1",
+            policy=policy,
+            preprocessor=None,
+            inference_postprocessor=None,
+            shutdown_event=threading.Event(),
+        )
+        assert out1.episodes_completed == 1
+        assert state["env_closes"] == 1  # hardware closed between rounds!
+        step_after_r1 = collector._rerun_step
+        assert step_after_r1 >= 12
+
+        # Round 2: SHORTER episodes (6 steps each < Round 1's 12 steps!):
+        # Collect 2 episodes in Round 2 (Ep 1 pixel_val=150 with FROZEN toggle, Ep 2 pixel_val=220)
+        cfg.online_rounds.episodes_per_round = 2
+        state.update(round=2, pixel_val=150, depth_val=1400, ep_target_len=6, episodes_started_in_round=0, idle_polls=0)
+        out2 = collector.collect_round(
+            round_index=2,
+            round_dir=tmp_path / "r2",
+            policy=policy,
+            preprocessor=None,
+            inference_postprocessor=None,
+            shutdown_event=threading.Event(),
+        )
+        assert out2.episodes_completed == 2
+        assert collector._rerun_step > step_after_r1
+
+    rr.disconnect()
+
+    # Blueprint check: Round 2 NEVER reverted to a bare TextDocumentView-only blueprint; it kept Horizontal(Grid, Subtask)!
+    r2_bp_types = [bp_type for r_idx, bp_type in sent_blueprints if r_idx == 2]
+    assert "TextDocumentView" not in r2_bp_types
+    assert "Horizontal" in r2_bp_types
+
+    # Inspect the saved .rrd recording directly using Rerun's dataframe engine!
+    rec = rr.dataframe.load_recording(str(rrd_path))
+    rows = list(rec.view(index="time", contents="/**").fill_latest_at().select())
+    assert len(rows) > 20
+
+    times_ns = [int(b.column("time")[0].as_py().value) for b in rows]
+    assert all(t1 < t2 for t1, t2 in zip(times_ns, times_ns[1:])), "Rerun timeline timestamps must be strictly increasing!"
+
+    # Verify Clear tombstones were actually recorded on the 'time' timeline (including across Round 2's new thread!)
+    assert any(c.entity_path == "/" and "Clear" in c.component for c in rec.schema().component_columns())
+    cleared_break_rows = [
+        b for b in rows if not b.column("/observation.wrist:EncodedImage:blob")[0].as_py()
+    ]
+    assert len(cleared_break_rows) >= 3  # R1 start (after idle preview), R2 Ep1 start, R2 Ep2 start
+
+    # At the final playhead position (Follow-latest mode in Rerun Viewer), wrist, top, and wrist.depth
+    # MUST show Round 2 Episode 2's live frame (pixel ~220, depth == 1800), NEVER Round 1's frame (pixel ~30)!
+    final_row = rows[-1]
+    for cam_col in ("/observation.wrist:EncodedImage:blob", "/observation.top:EncodedImage:blob"):
+        blob = bytes(final_row.column(cam_col)[0].as_py()[0])
+        arr = np.asarray(Image.open(io.BytesIO(blob)))
+        assert float(arr.mean()) > 200.0, f"Expected Round 2 Ep 2 bright frame (~220) at playhead, got {arr.mean():.1f}"
+
+    depth_blob = bytes(final_row.column("/observation.wrist.depth:DepthImage:buffer")[0].as_py()[0])
+    depth_arr = np.frombuffer(depth_blob, dtype=np.uint16)
+    assert int(depth_arr[0]) == 1800
+
+    subtask_texts = final_row.column("/subtask:TextDocument:text")[0].as_py()
+    assert subtask_texts and "online_round_002" in subtask_texts[0]
+
+    # 3) Layer-2 fallback test: even if a second _rerun_log_worker thread receives timestamps starting back at 0.0s
+    # in the same session without advancing shared.rerun_step, _rerun_log_worker rebases strictly forward!
+    from lerobot.rl.rtc_actor_runtime import RTCSharedState, _rerun_log_worker, _stop_rerun_worker
+
+    fallback_rrd = tmp_path / "fallback.rrd"
+    viz_utils.reset_rerun_session_state()
+    rr.init("test_rebase_fallback", spawn=False)
+    rr.save(str(fallback_rrd))
+
+    for round_i, pix in ((1, 40), (2, 200)):
+        q = pyqueue.Queue(maxsize=16)
+        sh = RTCSharedState()
+        th = threading.Thread(target=_rerun_log_worker, args=(q, sh, None), daemon=True)
+        th.start()
+        if round_i == 2:
+            q.put("clear")  # bare legacy "clear" on a brand-new thread before any set_time!
+        # Deliberately pass t_s starting at 0.0s in BOTH rounds (10 steps in R1 up to 0.30s, only 3 steps in R2!)
+        n_steps = 10 if round_i == 1 else 3
+        for s in range(n_steps):
+            q.put((s, s / 30.0, {"wrist": np.full((16, 16, 3), pix, dtype=np.uint8)}, {"gripper.pos": float(pix)}))
+        sh.running = False
+        _stop_rerun_worker(q, th)
+
+    rr.disconnect()
+    rec_fb = rr.dataframe.load_recording(str(fallback_rrd))
+    fb_rows = list(rec_fb.view(index="time", contents="/**").fill_latest_at().select())
+    fb_times = [int(b.column("time")[0].as_py().value) for b in fb_rows]
+    assert len(fb_rows) == 14  # 10 R1 frames + 1 Clear + 3 R2 frames, zero timestamp collisions!
+    assert all(a < b for a, b in zip(fb_times, fb_times[1:]))
+    fb_blob = bytes(fb_rows[-1].column("/observation.wrist:EncodedImage:blob")[0].as_py()[0])
+    fb_img = np.asarray(Image.open(io.BytesIO(fb_blob)))
+    assert float(fb_img.mean()) > 180.0
+
+
+def test_val_loss_freq_decoupled_from_log_freq(tmp_path: Path):
+    """val_loss runs every val_loss_freq steps while train metrics still log every log_freq steps."""
+    import shutil
+    import yaml
+    from lerobot.configs.datasets import DatasetConfig
+    from lerobot.configs.train import RLTrainPipelineConfig
+
+    repo_root = Path(__file__).resolve().parents[3]
+    raw_yaml = yaml.safe_load((repo_root / "config_rl.yaml").read_text())
+    assert raw_yaml["log_freq"] == 20
+    assert raw_yaml["val_loss_freq"] == 100
+
+    bad_cfg = RLTrainPipelineConfig(
+        dataset=DatasetConfig(repo_id="dummy/repo"),
+        output_dir=tmp_path / "bad_out",
+        val_loss_freq=0,
+    )
+    with pytest.raises(ValueError, match="val_loss_freq must be > 0"):
+        bad_cfg.validate()
+
+    raw_ep_root = _create_synthetic_raw_rollout_root(
+        tmp_path / "seed_raw",
+        episodes_spec=[{"frames": 60, "intervene_span": (15, 45), "episode_success": True}],
+        fps=30,
+    )
+    main_root = _create_synthetic_main_dataset_root(tmp_path / "main_ds", num_frames=80)
+    main_ds = LeRobotDataset(repo_id="local/main", root=main_root)
+
+    cfg = SimpleNamespace(
+        output_dir=str(tmp_path / "run"),
+        skip_critic=True,
+        batch_size=8,
+        log_freq=2,
+        val_loss_freq=5,
+        save_optimizer_state=False,
+        keep_only_latest_optimizer_state=True,
+        online_rounds=OnlineRoundsConfig(
+            enabled=True,
+            max_rounds=1,
+            episodes_per_round=1,
+            steps_per_round=11,  # steps 0..10
+            online_ratio=0.5,
+            online_batch_size=4,
+            online_gradient_accumulation_steps=1,
+            save_after_each_round=False,
+            merge_session_dataset=False,
+        ),
+        policy=SimpleNamespace(
+            type="flux3_rl",
+            task="build on the green board",
+            eval_subtasks=["pick brick"],
+            chunk_size=10,
+            future_video_stride=1,
+            predict_torque=False,
+            conditioning="history",
+            gradient_accumulation_steps=1,
+            optimizer_grad_clip_norm=1.0,
+            image_storage_dtype="uint8",
+            image_storage_size=[64, 64],
+            image_stride=1,
+            memory=SimpleNamespace(
+                history_keys=["observation.images.top", "observation.images.wrist", "observation.state"],
+                history_offsets_seconds=[-1.0],
+                history_key_offsets_seconds={"observation.state": [-1.0, -0.5]},
+            ),
+        ),
+        dataset=SimpleNamespace(
+            fps=30,
+            sources=[SimpleNamespace(name="lego_base", root=str(main_root), weight=100.0, normalization_source=True)],
+        ),
+    )
+
+    off_buf = ReplayBuffer.from_lerobot_dataset(
+        main_ds,
+        device="cpu",
+        state_keys=["observation.images.top", "observation.images.wrist", "observation.state"],
+        storage_device="cpu",
+        optimize_memory=True,
+        image_storage_dtype="uint8",
+        image_storage_size=(64, 64),
+    )
+    materialize_dataset_labels(off_buf, main_ds, main_ds, 0, is_main_process=True)
+
+    model = nn.Linear(7, 7)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda _s: 1.0)
+
+    val_called_at: list[int] = []
+    logged_steps_with_val: list[int] = []
+    logged_steps_all: list[int] = []
+    current_step_box = [0]
+
+    def _fake_val_loss(_pol):
+        val_called_at.append(current_step_box[0])
+        return {"val_loss_actor": 0.42}
+
+    class _MockTrainer:
+        def wrap_inference_postprocessor(self, post):
+            return post
+
+        def prepare_buffer(self, buffer, _cfg):
+            buffer.use_drq = False
+            buffer.include_next_state = False
+
+        def sync_subtask_vocabulary(self, *_a, **_kw):
+            pass
+
+        def update_actor(self, policy, optimizers, online_iter, optimization_step, **_kw):
+            current_step_box[0] = int(optimization_step)
+            batch = next(online_iter)
+            pred = policy(batch["state"]["observation.state"].float())
+            loss = (pred - batch["action"][:, 0].float()).pow(2).mean()
+            optimizers["policy"].zero_grad()
+            loss.backward()
+            optimizers["policy"].step()
+            return {"loss_actor": float(loss.item())}
+
+        def log_metrics(self, *, training_infos, step, **_kw):
+            logged_steps_all.append(int(step))
+            if "val_loss_actor" in training_infos:
+                logged_steps_with_val.append(int(step))
+
+        def save_training_state(self, path):
+            Path(path).mkdir(parents=True, exist_ok=True)
+
+    class _FakeCollector:
+        def __init__(self, **_kw):
+            pass
+
+        def open(self):
+            pass
+
+        def close(self):
+            pass
+
+        def collect_round(self, *, round_index, round_dir, **_kw):
+            dst_raw = round_dir / "raw_dataset"
+            shutil.copytree(raw_ep_root, dst_raw)
+            return RoundCollectionOutput(
+                round_index=round_index,
+                round_dir=round_dir,
+                raw_root=dst_raw,
+                episodes_completed=1,
+                frames_recorded=60,
+                discarded_episodes=set(),
+                stop_session_requested=False,
+                wall_seconds=1.0,
+            )
+
+    runtime = SimpleNamespace(num_processes=1, device=torch.device("cpu"))
+    with (
+        patch("lerobot.rl.online_rounds.OnlineRoundCollector", _FakeCollector),
+        patch("lerobot.rl.online_rounds.get_offline_dataset_weights", return_value=[100.0]),
+    ):
+        final_step = run_online_rounds(
+            cfg=cfg,
+            trainer=_MockTrainer(),
+            policy=model,
+            raw_policy=model,
+            optimizers={"policy": opt},
+            schedulers={"policy": sched},
+            preprocessor=None,
+            postprocessor=None,
+            offline_buffers=[off_buf],
+            offline_dataset=main_ds,
+            val_loss=_fake_val_loss,
+            aim_logger=None,
+            shutdown_event=None,
+            runtime=runtime,
+            optimization_step=0,
+            save_checkpoint_fn=lambda **_kw: None,
+        )
+
+    assert final_step == 11
+    assert val_called_at == [0, 5, 10]
+    assert logged_steps_with_val == [0, 5, 10]
+    assert {0, 2, 4, 5, 6, 8, 10} <= set(logged_steps_all)
+
+

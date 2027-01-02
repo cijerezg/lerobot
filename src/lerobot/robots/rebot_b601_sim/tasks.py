@@ -59,7 +59,14 @@ import yaml
 
 from .choice_tasks import choice_scorer
 from .easy_tasks import BottleBasketScorer, CloseLidScorer, LiftBottleScorer
-from .lego_task import LegoPlacement, lego_board_scorer, lego_hold_scorer
+from .lego_task import (
+    LegoMarkerPlacement,
+    LegoPlacement,
+    LegoPushOffSpec,
+    lego_board_scorer,
+    lego_hold_scorer,
+    lego_push_off_scorer,
+)
 from .nail_task import NailTaskScorer
 from .scorer import TaskScorer
 from .tube_task import tube_peg_scorer
@@ -70,6 +77,7 @@ TIERS = (
     "tube", "choice", "tube_half", "tube_near",
     "small", "small_near", "small_turned", "small_neutral",
     "lego", "lego_near", "lego_turned", "lego_hold",
+    "lego_marker_t1", "lego_marker_t2", "lego_marker_t3",
 )
 TWIN_TIERS = TIERS[2:6]
 TIER_TIME_S = {
@@ -77,7 +85,8 @@ TIER_TIME_S = {
     "tube": 45.0, "choice": 30.0,
     "small": 25.0, "small_near": 15.0, "small_turned": 15.0, "small_neutral": 30.0,
     "lego": 22.0, "lego_near": 20.0, "lego_turned": 20.0, "lego_hold": 10.0,
-}  # episode budget per tier; small/nut and multi-object lego overridden in _small_task / _lego_task
+    "lego_marker_t1": 25.0, "lego_marker_t2": 25.0, "lego_marker_t3": 65.0,
+}  # episode budget per tier; small/nut and multi-object lego overridden in _small_task / _lego_task / _lego_marker_task
 # res600 run at 60 s: L1 successes finished by 25 s, L2 by 50 s (one), L4 sequences cannot finish in 60 s. Old tiers keep the config's value.
 SCENES_DIR = Path(__file__).resolve().parent / "scenes"
 
@@ -541,6 +550,314 @@ LEGO_LAYOUTS = (
     "lego_hold_top_same_left", "lego_hold_top_same_right",
 )
 
+# 2026-12-30 Robot-Perspective 6-Marker LEGO Benchmark Suite (annotation_rubric.md section 2.1):
+# 16 progressive scenes on the calibrated 6-marker 8x16 green board (orange/black/white top edge, yellow/tan/brown bottom edge in wrist),
+# matching the 2026-12-30/31 real-robot top & wrist views, full 10-brick palette, and 2026-12-30 marker rubric:
+# - Tier 1 (lego_marker_t1, 6 scenes, 25 s each): single-piece pick -> bare-board marker placement -> push in
+# - Tier 2 (lego_marker_t2, 8 scenes, 25 s each): pre-seated support bricks + 1-to-1 stacking, top/middle/bottom partial stacking
+#   on 2x4 & 2x6, left-vs-right duplicate support disambiguation, and 'push <piece> off the green board' board clearing
+# - Tier 3 (lego_marker_t3, 2 scenes, 65 s each): full 3-piece multi-step episodes (Round 2 & Round 1 builds)
+
+
+def _lego_marker_task(*placements: LegoMarkerPlacement, tier: str) -> Task:
+    n = len(placements)
+    steps = tuple(step for p in placements for step in p.subtasks()) + ("return home",)
+    time_s = 25.0 + (n - 1) * 20.0
+    return Task(
+        tier=tier,
+        task="build on the green board",
+        sheet_id=None,
+        eval_subtasks=steps,
+        eval_subtask_precisions=(4, 4, 3) * n + (1,),
+        eval_subtask_contacts=("top-pinch", "insert", "press") * n + ("na",),
+        scorer=lego_board_scorer(placements),
+        time_s=time_s,
+        robot=_SMALL_ROBOT,
+    )
+
+
+def _lego_push_off_task(spec: LegoPushOffSpec, *, tier: str = "lego_marker_t2", time_s: float = 25.0) -> Task:
+    return Task(
+        tier=tier,
+        task="build on the green board",
+        sheet_id=None,
+        eval_subtasks=spec.subtasks(),
+        eval_subtask_precisions=(3, 1),
+        eval_subtask_contacts=("push", "na"),
+        scorer=lego_push_off_scorer(spec),
+        time_s=time_s,
+        robot=_SMALL_ROBOT,
+    )
+
+
+_LEGO_MARKER_T1_PLACEMENTS: dict[str, tuple[LegoMarkerPlacement, ...]] = {
+    # 1. Round 1 piece 1: tan 2x4 by brown marker -> 3 down from black marker (r=3..6, c=7..8)
+    "lego_marker_t1_r1_tan_2x4": (
+        LegoMarkerPlacement(
+            body="lego_tan_2x4",
+            piece="tan 2x4",
+            rows=(3, 6),
+            cols=(7, 8),
+            pick_where="by the brown marker",
+            place_target="3 down from the black marker",
+        ),
+    ),
+    # 2. Round 1 piece 2: white 2x6 by orange marker -> 1 down and 1 right from orange marker (r=1..6, c=1..2)
+    "lego_marker_t1_r1_white_2x6": (
+        LegoMarkerPlacement(
+            body="lego_white_2x6",
+            piece="white 2x6",
+            rows=(1, 6),
+            cols=(1, 2),
+            pick_where="by the orange marker",
+            place_target="1 down and 1 right from the orange marker",
+        ),
+    ),
+    # 3. Round 2 piece 1: brown 2x4 by tan marker -> 3 down and 1 left from white marker (r=3..6, c=13..14)
+    "lego_marker_t1_r2_brown_2x4": (
+        LegoMarkerPlacement(
+            body="lego_brown_2x4",
+            piece="brown 2x4",
+            rows=(3, 6),
+            cols=(13, 14),
+            pick_where="by the tan marker",
+            place_target="3 down and 1 left from the white marker",
+        ),
+    ),
+    # 4. Round 2 piece 2: grey 2x2 by brown marker -> 4 down and 2 right from orange marker (r=4..5, c=2..3)
+    "lego_marker_t1_r2_grey_2x2": (
+        LegoMarkerPlacement(
+            body="lego_grey_2x2",
+            piece="grey 2x2",
+            rows=(4, 5),
+            cols=(2, 3),
+            pick_where="by the brown marker",
+            place_target="4 down and 2 right from the orange marker",
+        ),
+    ),
+    # 5. Round 1 piece 3: grey 2x4 by yellow marker -> 3 down and 2 left from white marker (r=3..6, c=12..13)
+    "lego_marker_t1_r1_grey_2x4": (
+        LegoMarkerPlacement(
+            body="lego_grey_2x4",
+            piece="grey 2x4",
+            rows=(3, 6),
+            cols=(12, 13),
+            pick_where="by the yellow marker",
+            place_target="3 down and 2 left from the white marker",
+        ),
+    ),
+    # 6. lego7 piece 2: brown 2x2 by yellow marker -> 4 down and 2 right from black marker (r=4..5, c=9..10)
+    "lego_marker_t1_l7_brown_2x2": (
+        LegoMarkerPlacement(
+            body="lego_brown_2x2",
+            piece="brown 2x2",
+            rows=(4, 5),
+            cols=(9, 10),
+            pick_where="by the yellow marker",
+            place_target="4 down and 2 right from the black marker",
+        ),
+    ),
+}
+
+_LEGO_MARKER_T2_PLACEMENTS: dict[str, tuple[LegoMarkerPlacement, ...]] = {
+    # 7. Round 2 piece 3: brown 2x2 by orange marker -> on grey 2x2 (pre-seated at 4 down and 2 right from orange, r=4..5, c=2..3)
+    "lego_marker_t2_r2_stack_2x2": (
+        LegoMarkerPlacement(
+            body="lego_brown_2x2",
+            piece="brown 2x2",
+            rows=(4, 5),
+            cols=(2, 3),
+            pick_where="by the orange marker",
+            place_target="on grey 2x2",
+            layer=2,
+            on_top_of="grey 2x2",
+            support_body="lego_base_grey_2x2",
+            support_rows=(4, 5),
+            support_cols=(2, 3),
+        ),
+    ),
+    # 8. Round 1 1-to-1 2x4 stack: brown 2x4 by yellow marker -> on tan 2x4 (pre-seated at 3 down from black, r=3..6, c=7..8)
+    "lego_marker_t2_r1_stack_2x4": (
+        LegoMarkerPlacement(
+            body="lego_brown_2x4",
+            piece="brown 2x4",
+            rows=(3, 6),
+            cols=(7, 8),
+            pick_where="by the yellow marker",
+            place_target="on tan 2x4",
+            layer=2,
+            on_top_of="tan 2x4",
+            support_body="lego_base_tan_2x4",
+            support_rows=(3, 6),
+            support_cols=(7, 8),
+        ),
+    ),
+    # 9. Round 1 partial stack: white 2x2 by yellow marker -> in the middle of grey 2x4 (pre-seated at 3d 2l white, r=3..6, c=12..13)
+    "lego_marker_t2_r1_mid_2x2_on_2x4": (
+        LegoMarkerPlacement(
+            body="lego_white_2x2",
+            piece="white 2x2",
+            rows=(4, 5),
+            cols=(12, 13),
+            pick_where="by the yellow marker",
+            place_target="in the middle of grey 2x4",
+            layer=2,
+            on_top_of="grey 2x4",
+            support_body="lego_base_grey_2x4",
+            support_rows=(3, 6),
+            support_cols=(12, 13),
+        ),
+    ),
+    # 10. Partial stack on top end: brown 2x2 by tan marker -> on the top of tan 2x4 (pre-seated at 2d 1r orange, r=2..5, c=1..2)
+    "lego_marker_t2_top_2x2_on_2x4": (
+        LegoMarkerPlacement(
+            body="lego_brown_2x2",
+            piece="brown 2x2",
+            rows=(2, 3),
+            cols=(1, 2),
+            pick_where="by the tan marker",
+            place_target="on the top of tan 2x4",
+            layer=2,
+            on_top_of="tan 2x4",
+            support_body="lego_base_tan_2x4",
+            support_rows=(2, 5),
+            support_cols=(1, 2),
+        ),
+    ),
+    # 11. Partial stack on bottom end + green 2x4 & yellow 2x2: yellow 2x2 by yellow marker -> on the bottom of green 2x4 (2d 2l black, r=2..5, c=5..6)
+    "lego_marker_t2_bot_2x2_on_green_2x4": (
+        LegoMarkerPlacement(
+            body="lego_yellow_2x2",
+            piece="yellow 2x2",
+            rows=(4, 5),
+            cols=(5, 6),
+            pick_where="by the yellow marker",
+            place_target="on the bottom of green 2x4",
+            layer=2,
+            on_top_of="green 2x4",
+            support_body="lego_base_green_2x4",
+            support_rows=(2, 5),
+            support_cols=(5, 6),
+        ),
+    ),
+    # 12. Partial stack in middle of 2x6 + green 2x2 (lego7): green 2x2 by brown marker -> in the middle of white 2x6 (1d 3l black, r=1..6, c=4..5)
+    "lego_marker_t2_mid_2x2_on_white_2x6": (
+        LegoMarkerPlacement(
+            body="lego_green_2x2",
+            piece="green 2x2",
+            rows=(3, 4),
+            cols=(4, 5),
+            pick_where="by the brown marker",
+            place_target="in the middle of white 2x6",
+            layer=2,
+            on_top_of="white 2x6",
+            support_body="lego_base_white_2x6",
+            support_rows=(1, 6),
+            support_cols=(4, 5),
+        ),
+    ),
+    # 13. Left vs right duplicate support disambiguation (Round 2): two grey 2x4s on board (left at 2d 1r black r=2..5 c=8..9,
+    #     right at 3d 1l white r=3..6 c=13..14) -> place white 2x2 in the middle of left grey 2x4 (r=3..4, c=8..9)
+    "lego_marker_t2_disambig_left_grey_2x4": (
+        LegoMarkerPlacement(
+            body="lego_white_2x2",
+            piece="white 2x2",
+            rows=(3, 4),
+            cols=(8, 9),
+            pick_where="by the brown marker",
+            place_target="in the middle of left grey 2x4",
+            layer=2,
+            on_top_of="left grey 2x4",
+            support_body="lego_base_grey_2x4",
+            support_rows=(2, 5),
+            support_cols=(8, 9),
+            extra_supports=(("lego_base_grey_2x4_2", (3, 6), (13, 14), 1),),
+        ),
+    ),
+}
+
+_LEGO_MARKER_T2_PUSH_OFF_SPECS: dict[str, LegoPushOffSpec] = {
+    # 14. Board-clearing 'push off' subtask (Round 1): pre-seated tan 2x4 at 3d black (r=3..6, c=7..8) + loose upside-down
+    #     brown 2x4 resting on the green board right of tan 2x4 -> push brown 2x4 off the green board -> return home
+    "lego_marker_t2_push_off_brown_2x4": LegoPushOffSpec(
+        body="lego_brown_2x4",
+        piece="brown 2x4",
+        half_extents_xy=(0.0159, 0.0079),
+        supports=(("lego_base_tan_2x4", (3, 6), (7, 8), 1),),
+    ),
+}
+
+_LEGO_MARKER_T3_PLACEMENTS: dict[str, tuple[LegoMarkerPlacement, ...]] = {
+    # 11. Round 2 3-piece full episode: brown 2x4 -> grey 2x2 -> brown 2x2 on grey 2x2 -> return home
+    "lego_marker_t3_round2_build": (
+        LegoMarkerPlacement(
+            body="lego_brown_2x4",
+            piece="brown 2x4",
+            rows=(3, 6),
+            cols=(13, 14),
+            pick_where="by the tan marker",
+            place_target="3 down and 1 left from the white marker",
+        ),
+        LegoMarkerPlacement(
+            body="lego_grey_2x2",
+            piece="grey 2x2",
+            rows=(4, 5),
+            cols=(2, 3),
+            pick_where="by the brown marker",
+            place_target="4 down and 2 right from the orange marker",
+        ),
+        LegoMarkerPlacement(
+            body="lego_brown_2x2",
+            piece="brown 2x2",
+            rows=(4, 5),
+            cols=(2, 3),
+            pick_where="by the orange marker",
+            place_target="on grey 2x2",
+            layer=2,
+            on_top_of="grey 2x2",
+            support_body="lego_grey_2x2",
+            support_rows=(4, 5),
+            support_cols=(2, 3),
+        ),
+    ),
+    # 12. Round 1 3-piece full episode: tan 2x4 -> white 2x6 -> grey 2x4 -> return home
+    "lego_marker_t3_round1_build": (
+        LegoMarkerPlacement(
+            body="lego_tan_2x4",
+            piece="tan 2x4",
+            rows=(3, 6),
+            cols=(7, 8),
+            pick_where="by the brown marker",
+            place_target="3 down from the black marker",
+        ),
+        LegoMarkerPlacement(
+            body="lego_white_2x6",
+            piece="white 2x6",
+            rows=(1, 6),
+            cols=(1, 2),
+            pick_where="by the orange marker",
+            place_target="1 down and 1 right from the orange marker",
+        ),
+        LegoMarkerPlacement(
+            body="lego_grey_2x4",
+            piece="grey 2x4",
+            rows=(3, 6),
+            cols=(12, 13),
+            pick_where="by the yellow marker",
+            place_target="3 down and 2 left from the white marker",
+        ),
+    ),
+}
+
+TASKS.update({name: _lego_marker_task(*ps, tier="lego_marker_t1") for name, ps in _LEGO_MARKER_T1_PLACEMENTS.items()})
+TASKS.update({name: _lego_marker_task(*ps, tier="lego_marker_t2") for name, ps in _LEGO_MARKER_T2_PLACEMENTS.items()})
+TASKS.update({name: _lego_push_off_task(sp, tier="lego_marker_t2") for name, sp in _LEGO_MARKER_T2_PUSH_OFF_SPECS.items()})
+TASKS.update({name: _lego_marker_task(*ps, tier="lego_marker_t3") for name, ps in _LEGO_MARKER_T3_PLACEMENTS.items()})
+LEGO_MARKER_T1_LAYOUTS = tuple(_LEGO_MARKER_T1_PLACEMENTS)
+LEGO_MARKER_T2_LAYOUTS = tuple(_LEGO_MARKER_T2_PLACEMENTS) + tuple(_LEGO_MARKER_T2_PUSH_OFF_SPECS)
+LEGO_MARKER_T3_LAYOUTS = tuple(_LEGO_MARKER_T3_PLACEMENTS)
+LEGO_MARKER_LAYOUTS = LEGO_MARKER_T1_LAYOUTS + LEGO_MARKER_T2_LAYOUTS + LEGO_MARKER_T3_LAYOUTS
+
 # The eval set (run_sim_eval.sh): the twin levels in order; a layout runs through its placements twin_<...>_p<k> on disk (``variants``).
 LAYOUTS = tuple(name for name in TASKS if name.startswith("twin_"))
 
@@ -580,6 +897,8 @@ def config_layouts(config_path: str) -> list[str]:
         return eval_layouts(TUBE_LAYOUTS)
     if tier == "choice":
         return eval_layouts(CHOICE_LAYOUTS)
+    if tier.startswith("lego_marker"):
+        return eval_layouts(LEGO_MARKER_LAYOUTS)
     if tier == "lego_hold":
         return eval_layouts(LEGO_HOLD_LAYOUTS)
     if tier.startswith("lego"):
@@ -616,6 +935,14 @@ def main() -> None:
         print(" ".join(eval_layouts(LEGO_ALL_LAYOUTS)))
     elif sys.argv[1] == "lego_hold_layouts":
         print(" ".join(eval_layouts(LEGO_HOLD_LAYOUTS)))
+    elif sys.argv[1] == "lego_marker_layouts":
+        print(" ".join(eval_layouts(LEGO_MARKER_LAYOUTS)))
+    elif sys.argv[1] == "lego_marker_t1_layouts":
+        print(" ".join(eval_layouts(LEGO_MARKER_T1_LAYOUTS)))
+    elif sys.argv[1] == "lego_marker_t2_layouts":
+        print(" ".join(eval_layouts(LEGO_MARKER_T2_LAYOUTS)))
+    elif sys.argv[1] == "lego_marker_t3_layouts":
+        print(" ".join(eval_layouts(LEGO_MARKER_T3_LAYOUTS)))
     elif sys.argv[1] == "overrides":
         print("\n".join(task_for(sys.argv[2]).overrides()))
 
